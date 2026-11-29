@@ -975,6 +975,26 @@
             },
             "region": {
               "type": "string"
+            },
+            "serverSideEncryption": {
+              "type": "string",
+              "enum": ["", "AES256", "aws:kms"],
+              "description": "Server-side encryption rclone requests and expects on dump uploads; aws:kms makes rclone skip the ETag-vs-MD5 check that fails on SSE-KMS objects (#398)"
+            },
+            "sseKmsKeyId": {
+              "type": "string",
+              "description": "KMS key id sent with serverSideEncryption=aws:kms (#398)"
+            }
+          }
+        },
+        "extraEnv": {
+          "type": "array",
+          "description": "Extra env for the backup and backup-validation containers (#398)",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string" }
             }
           }
         },

@@ -194,6 +194,26 @@ these variables. Nothing injects or reads them any more:
 | `PGBACKREST_STANZA` | string | yes | `pgbackrest.stanza` | entrypoint, pgbackrest sidecar |
 | `PGBACKREST_REPO1_S3_*` | string | yes | `pgbackrest.existingSecret` | pgbackrest sidecar |
 
+## pg_dump backup Jobs (when `backup.enabled=true`)
+
+Set on the `backup` container (CronJob) and, except `POSTGRES_*` and `RETENTION_DAYS`, on the
+`backup-validation` container. `backup.extraEnv` (#398) is appended to both; names in this
+table, the variables the scripts assign, other spellings of the rclone options the scripts set,
+and every `PG*` name fail the render. Every entry also reaches the validation Job's throwaway restore, so
+locale or timezone settings (`LC_*`, `LANG`, `TZ`) apply to its `initdb` as well.
+
+| Variable | Type | Required | Default / source | Consumer |
+|----------|------|----------|------------------|----------|
+| `POSTGRES_HOST` | string | yes | `<fullname>.<namespace>.svc.cluster.local` | backup.sh (`pg_dump`) |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | string | yes | release Secret | backup.sh (`pg_dump`) |
+| `S3_ENDPOINT` / `S3_BUCKET` | string | yes | `backup.s3.endpoint` / `.bucket` | backup.sh, validate.sh (rclone remote) |
+| `S3_PREFIX` | string | yes | `backup.s3.prefix` (`backups`) | backup.sh, validate.sh |
+| `S3_PROVIDER` / `S3_REGION` | string | no | `backup.s3.provider` (`Other`) / `.region` (`""`) | backup.sh, validate.sh (#353) |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | string | yes | `backup.existingSecret` | backup.sh, validate.sh (rclone env, never argv) |
+| `S3_SERVER_SIDE_ENCRYPTION` | string | no | `backup.s3.serverSideEncryption` (`AES256` or `aws:kms`); emitted only when set | backup.sh, validate.sh (rclone `server_side_encryption`, #398) |
+| `S3_SSE_KMS_KEY_ID` | string | no | `backup.s3.sseKmsKeyId`; emitted only when set | backup.sh, validate.sh (rclone `sse_kms_key_id`, #398) |
+| `RETENTION_DAYS` | number | yes | `backup.retentionDays` (`7`) | backup.sh |
+
 ## pgpool init containers (when `pgpool.enabled=true`)
 
 | Variable | Type | Required | Default / source | Consumer |

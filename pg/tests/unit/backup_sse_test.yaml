@@ -1,0 +1,229 @@
+suite: pg_dump backup SSE settings and extraEnv (#398)
+templates:
+  - templates/backup-cronjob.yaml
+  - templates/backup-validation-cronjob.yaml
+  - templates/statefulset.yaml
+set:
+  backup.enabled: true
+  backup.validation.enabled: true
+  backup.s3.endpoint: https://s3.example
+  backup.s3.bucket: b
+  backup.existingSecret.name: s
+tests:
+  - it: no SSE env on the backup container by default
+    template: templates/backup-cronjob.yaml
+    asserts:
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: S3_SERVER_SIDE_ENCRYPTION
+          any: true
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: S3_SSE_KMS_KEY_ID
+          any: true
+
+  - it: no SSE env on the validation container by default
+    template: templates/backup-validation-cronjob.yaml
+    asserts:
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: S3_SERVER_SIDE_ENCRYPTION
+          any: true
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: S3_SSE_KMS_KEY_ID
+          any: true
+
+  - it: the backup container gets the SSE settings and extraEnv
+    set:
+      backup.s3.serverSideEncryption: aws:kms
+      backup.s3.sseKmsKeyId: 0b2c-key
+      backup.extraEnv:
+        - name: RCLONE_LOW_LEVEL_RETRIES
+          value: "20"
+    template: templates/backup-cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: S3_SERVER_SIDE_ENCRYPTION
+            value: aws:kms
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: S3_SSE_KMS_KEY_ID
+            value: 0b2c-key
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: RCLONE_LOW_LEVEL_RETRIES
+            value: "20"
+
+  - it: the validation container gets the same
+    set:
+      backup.s3.serverSideEncryption: aws:kms
+      backup.s3.sseKmsKeyId: 0b2c-key
+      backup.extraEnv:
+        - name: RCLONE_LOW_LEVEL_RETRIES
+          value: "20"
+    template: templates/backup-validation-cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: S3_SERVER_SIDE_ENCRYPTION
+            value: aws:kms
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: S3_SSE_KMS_KEY_ID
+            value: 0b2c-key
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: RCLONE_LOW_LEVEL_RETRIES
+            value: "20"
+
+  - it: sseKmsKeyId without aws:kms fails the render
+    set:
+      backup.s3.sseKmsKeyId: 0b2c-key
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.s3.sseKmsKeyId is set .* but backup.s3.serverSideEncryption is \"\""
+
+  - it: an unknown serverSideEncryption is refused by the schema
+    set:
+      backup.s3.serverSideEncryption: kms
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "serverSideEncryption"
+
+  - it: extraEnv may not set a name the script exports
+    set:
+      backup.extraEnv:
+        - name: RCLONE_CONFIG_S3_SERVER_SIDE_ENCRYPTION
+          value: aws:kms
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.extraEnv\\[0\\]: \"RCLONE_CONFIG_S3_SERVER_SIDE_ENCRYPTION\" is set by the chart or by the backup/validation script"
+
+  - it: extraEnv may not shadow a chart env name
+    set:
+      backup.extraEnv:
+        - name: S3_BUCKET
+          value: other
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.extraEnv\\[0\\]: \"S3_BUCKET\" is set by the chart"
+
+  - it: extraEnv rejects a duplicate name
+    set:
+      backup.extraEnv:
+        - name: RCLONE_IGNORE_CHECKSUM
+          value: "true"
+        - name: RCLONE_IGNORE_CHECKSUM
+          value: "false"
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.extraEnv\\[1\\]: duplicate env name \"RCLONE_IGNORE_CHECKSUM\""
+
+  - it: extraEnv with backup disabled fails the render
+    set:
+      backup.enabled: false
+      backup.extraEnv:
+        - name: RCLONE_IGNORE_CHECKSUM
+          value: "true"
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.extraEnv is set but backup.enabled is false"
+
+  - it: extraEnv may not set a libpq connection variable (it would break the restore test)
+    set:
+      backup.extraEnv:
+        - name: PGUSER
+          value: app
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.extraEnv\\[0\\]: \"PGUSER\" is a PostgreSQL variable"
+
+  - it: extraEnv may not set a name the script assigns
+    set:
+      backup.extraEnv:
+        - name: S3_DIR
+          value: other
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.extraEnv\\[0\\]: \"S3_DIR\" is set by the chart"
+
+  - it: an unquoted extraEnv value fails the render
+    set:
+      backup.extraEnv:
+        - name: RCLONE_IGNORE_CHECKSUM
+          value: true
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.extraEnv\\[0\\] \\(RCLONE_IGNORE_CHECKSUM\\): value must be a string, got bool"
+
+  - it: a valueFrom extraEnv entry is accepted
+    set:
+      backup.extraEnv:
+        - name: RCLONE_S3_SSE_CUSTOMER_KEY
+          valueFrom:
+            secretKeyRef:
+              name: sse
+              key: k
+    template: templates/backup-cronjob.yaml
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: RCLONE_S3_SSE_CUSTOMER_KEY
+            valueFrom:
+              secretKeyRef:
+                name: sse
+                key: k
+
+  - it: extraEnv may not reach an rclone option the script sets through another spelling
+    set:
+      backup.extraEnv:
+        - name: RCLONE_S3_SSE_KMS_KEY_ID
+          value: k
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.extraEnv\\[0\\]: \"RCLONE_S3_SSE_KMS_KEY_ID\" is set by the chart"
+
+  - it: extraEnv rejects value together with valueFrom
+    set:
+      backup.extraEnv:
+        - name: X
+          value: a
+          valueFrom:
+            secretKeyRef:
+              name: s
+              key: k
+    template: templates/statefulset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.extraEnv\\[0\\] \\(X\\) sets both value and valueFrom"
+
+  - it: SSE settings are not checked while backups are disabled
+    set:
+      backup.enabled: false
+      backup.s3.sseKmsKeyId: k
+    template: templates/statefulset.yaml
+    asserts:
+      - notFailedTemplate: {}

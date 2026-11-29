@@ -1326,6 +1326,7 @@ cat > "${bk_dir}/bin/rclone" <<'SHIM'
 # argv is logged verbatim: an assertion below proves the secret never appears in it.
 printf '%s\n' "$*" >> "${SHIM_LOG}"
 printf '%s\n' "${RCLONE_CONFIG_S3_SECRET_ACCESS_KEY:-unset}" > "${SHIM_ENVSEEN}"
+printf '%s|%s\n' "${RCLONE_CONFIG_S3_SERVER_SIDE_ENCRYPTION-unset}" "${RCLONE_CONFIG_S3_SSE_KMS_KEY_ID-unset}" > "${SHIM_ENVSEEN}.sse"
 obj() { printf '%s' "${SHIM_STORE}/$(printf '%s' "${1#s3:}" | tr '/' '_')"; }
 case "$1" in
   rcat)       cat > "$(obj "$2")" ;;
@@ -1371,6 +1372,23 @@ assert_contains "#353 shim: ... the EXIT trap removed the stage" "$(tail -1 "${b
 bk_run SHIM_MOVETO_FAIL=1
 assert_eq "#353 shim: a moveto error with the canonical present is a warning, not a failure" "0" "${bk_rc}"
 assert_contains "#353 shim: ... and says so" "${bk_out}" "WARN: rclone moveto reported an error but the canonical dump is present"
+assert_eq "#398 shim: no SSE option reaches rclone unless set" "unset|unset" "$(cat "${bk_dir}/envseen.sse")"
+bk_run S3_SERVER_SIDE_ENCRYPTION=aws:kms S3_SSE_KMS_KEY_ID=0b2c-key
+assert_eq "#398 shim: an SSE-KMS run exits 0" "0" "${bk_rc}"
+assert_eq "#398 shim: ... with aws:kms and the key id in rclone's environment" "aws:kms|0b2c-key" "$(cat "${bk_dir}/envseen.sse")"
+
+# #398: SSE settings and backup.extraEnv reach BOTH the writer and the validation container,
+# and the validation script exports the same SSE options as the writer.
+bk_sse=$(helm template test-pg "${CHART_DIR}" "${bk_args[@]}" --set backup.s3.serverSideEncryption=aws:kms --set backup.s3.sseKmsKeyId=0b2c-key \
+  --set 'backup.extraEnv[0].name=RCLONE_IGNORE_CHECKSUM' --set-string 'backup.extraEnv[0].value=true' 2>&1)
+assert_eq "#398: S3_SERVER_SIDE_ENCRYPTION on both Jobs" "2" "$(grep -c 'name: S3_SERVER_SIDE_ENCRYPTION$' <<< "${bk_sse}")"
+assert_eq "#398: S3_SSE_KMS_KEY_ID on both Jobs" "2" "$(grep -c 'name: S3_SSE_KMS_KEY_ID$' <<< "${bk_sse}")"
+assert_eq "#398: backup.extraEnv on both Jobs" "2" "$(grep -c 'name: RCLONE_IGNORE_CHECKSUM$' <<< "${bk_sse}")"
+assert_eq "#398: both scripts export the SSE options" "2" "$(grep -c 'export RCLONE_CONFIG_S3_SERVER_SIDE_ENCRYPTION="$S3_SERVER_SIDE_ENCRYPTION"' <<< "${bk_sse}")"
+assert_not_contains "#398: no SSE env in the default render" "${bk_all}" 'name: S3_SERVER_SIDE_ENCRYPTION\|name: S3_SSE_KMS_KEY_ID'
+bk_kms=$(helm template test-pg "${CHART_DIR}" "${bk_args[@]}" --set backup.s3.sseKmsKeyId=k 2>&1) && bk_kms_rc=0 || bk_kms_rc=$?
+assert_eq "#398: a KMS key id without aws:kms fails the render" "1" "${bk_kms_rc}"
+assert_contains "#398: ... naming the fix" "${bk_kms}" "Set backup.s3.serverSideEncryption=aws:kms"
 
 # Test: pgpool deployment has pod securityContext
 assert_contains "full: pgpool has runAsNonRoot" "${full}" "runAsNonRoot: true"

@@ -1,5 +1,22 @@
 # pgvector chart changelog
 
+## Unreleased
+
+### Added
+
+- **SSE-KMS buckets for the `pg_dump` backup (#398).** `backup.s3.serverSideEncryption`
+  (`""`, `AES256`, `aws:kms`) and `backup.s3.sseKmsKeyId` reach rclone in both the backup and
+  the backup-validation Job. On a bucket that encrypts with KMS, by default or on request, an
+  object's ETag is not its MD5, and rclone failed every run with `corrupted on transfer: md5
+  hash differ`; `aws:kms` tells it to skip that comparison. On AWS an empty key id means
+  `aws/s3`, so a bucket whose default is a customer-managed key sets that key's id too. A key
+  id without `aws:kms` fails the render.
+- **`backup.extraEnv` (#398)**, rendered on the backup and backup-validation containers, for
+  rclone options the chart does not model. Names the chart or the scripts set, the libpq
+  variables (every `PG*` name: one list reaches the validation Job's throwaway restore too),
+  duplicates, unquoted non-string values, and a non-empty list with `backup.enabled=false`
+  fail the render.
+
 ## 2.8.0 - 2026-11-24
 
 ### Changed

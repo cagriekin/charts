@@ -2377,6 +2377,80 @@ port=$(sed -n "s/^backend_port0 = \(.*\)$/\1/p" /usr/local/etc/pgpool.conf)
 {{- end -}}
 {{- end -}}
 
+{{- /* #398: backup.s3.serverSideEncryption / sseKmsKeyId and backup.extraEnv, for the pg_dump
+       backup CronJob and the backup-validation CronJob (one list feeds both containers).
+       Nothing here runs with backup.enabled=false except the refusal of a set extraEnv:
+       nothing renders to read it, as for pgbackrest.extraEnv (#323).
+        - sseKmsKeyId without serverSideEncryption=aws:kms is refused: rclone sends the key
+          id but still compares the ETag with the MD5, so the SSE-KMS failure this setting
+          exists to fix would come straight back. extraEnv cannot route around it, since every
+          spelling of both options is reserved below.
+        - extraEnv: same shape guards as pg.validateExtraPassthrough (#262). Reserved:
+          * both containers' env, which a last-wins duplicate would shadow;
+          * every variable backup.sh / validate.sh assign, which the script would overwrite
+            (configured and inert);
+          * each rclone option the script sets, in all three spellings rclone reads
+            (RCLONE_CONFIG_S3_<OPT>, RCLONE_S3_<OPT>, RCLONE_<OPT>): the script's
+            RCLONE_CONFIG_S3_* outranks the other two, so they would be inert. The SSE options
+            are exported only when backup.s3.* sets them; their other spellings are reserved
+            anyway so that backup.s3.* stays the one place SSE is configured (and the
+            key-id-needs-aws:kms guard above cannot be bypassed);
+          * every PG* name. One list feeds both containers, and validate.sh's
+            createdb/pg_restore/psql reach the throwaway trust-auth cluster over a unix socket
+            with no -U, so PGUSER, PGCHANNELBINDING=require, PGREQUIREAUTH and the like, meant
+            for pg_dump, would fail every restore test while the dump itself is fine.
+        - A literal value must be a string, and value and valueFrom are exclusive: both
+          render cleanly and the API server rejects the CronJob at apply time. */ -}}
+{{- define "pg.validateBackupPassthrough" -}}
+{{- $b := .Values.backup -}}
+{{- $env := $b.extraEnv -}}
+{{- if and $env (not (kindIs "slice" $env)) -}}
+  {{- fail (printf "backup.extraEnv must be a list of objects, got %s. Use a YAML sequence of entries, each with a name (e.g. `backup.extraEnv: [{name: RCLONE_IGNORE_CHECKSUM, value: \"true\"}]`), not a map." (kindOf $env)) -}}
+{{- end -}}
+{{- if and $env (not $b.enabled) -}}
+  {{- fail "backup.extraEnv is set but backup.enabled is false, so neither the backup nor the backup-validation container is rendered and nothing would use it. Set backup.enabled=true, or remove backup.extraEnv." -}}
+{{- end -}}
+{{- if $b.enabled -}}
+{{- $s3 := $b.s3 | default dict -}}
+{{- $sse := ($s3.serverSideEncryption | default "") | toString -}}
+{{- $kmsKey := ($s3.sseKmsKeyId | default "") | toString -}}
+{{- if and $kmsKey (ne $sse "aws:kms") -}}
+  {{- fail (printf "backup.s3.sseKmsKeyId is set (%q) but backup.s3.serverSideEncryption is %q. rclone sends the key id, but skips its ETag-vs-MD5 upload check only when serverSideEncryption is aws:kms, so the backup would still fail with \"corrupted on transfer: md5 hash differ\". Set backup.s3.serverSideEncryption=aws:kms, or remove sseKmsKeyId." $kmsKey $sse) -}}
+{{- end -}}
+{{- $reserved := list
+      "POSTGRES_HOST" "POSTGRES_USER" "POSTGRES_PASSWORD" "POSTGRES_DB"
+      "S3_ENDPOINT" "S3_BUCKET" "S3_PREFIX" "S3_PROVIDER" "S3_REGION" "S3_ACCESS_KEY"
+      "S3_SECRET_KEY" "S3_SERVER_SIDE_ENCRYPTION" "S3_SSE_KMS_KEY_ID" "RETENTION_DAYS"
+      "PATH" "SSL_CERT_FILE" "RCLONE_CONFIG" "RCLONE_CACHE_DIR" "RCLONE_CONFIG_S3_TYPE"
+      "TIMESTAMP" "S3_DIR" "S3_PATH" "S3_TMP" "UPLOADED_SIZE" "RECENT_COUNT" "WORK"
+      "LISTING" "LATEST" "RELS" "ROWS" "SUMMARY" "rc" "rc_cat" "rc_restore" "var" -}}
+{{- range $opt := list "PROVIDER" "ENDPOINT" "REGION" "ACCESS_KEY_ID" "SECRET_ACCESS_KEY"
+      "ENV_AUTH" "NO_CHECK_BUCKET" "SERVER_SIDE_ENCRYPTION" "SSE_KMS_KEY_ID" -}}
+  {{- $reserved = concat $reserved (list (printf "RCLONE_CONFIG_S3_%s" $opt) (printf "RCLONE_S3_%s" $opt) (printf "RCLONE_%s" $opt)) -}}
+{{- end -}}
+{{- $names := list -}}
+{{- range $i, $e := ($env | default list) -}}
+  {{- if not (kindIs "map" $e) -}}{{- fail (printf "backup.extraEnv[%d] must be an object with a name, got %s. Write it as {name: VAR, value: \"...\"}." $i (kindOf $e)) -}}{{- end -}}
+  {{- $n := ($e.name | default "") | toString -}}
+  {{- if not $n -}}{{- fail (printf "backup.extraEnv[%d]: name is required. Add a name: to the entry, or remove it." $i) -}}{{- end -}}
+  {{- if hasPrefix "PG" $n -}}
+    {{- fail (printf "backup.extraEnv[%d]: %q is a PostgreSQL variable and may not be set here -- backup.extraEnv reaches the backup-validation Job too, whose throwaway restore connects over a local socket with trust auth, so a libpq setting meant for pg_dump (PGUSER, PGCHANNELBINDING, PGREQUIREAUTH, ...) fails every restore test. The pg_dump connection comes from the release Secret; remove this entry." $i $n) -}}
+  {{- end -}}
+  {{- if has $n $reserved -}}
+    {{- fail (printf "backup.extraEnv[%d]: %q is set by the chart or by the backup/validation script and may not be set here: a chart env name is last-wins and would shadow the chart or Secret value, a script-internal name would be overwritten by the script, and the rclone S3 options the chart manages (provider, endpoint, region, credentials, env_auth, no_check_bucket, server_side_encryption, sse_kms_key_id) are configured only through backup.s3.* and backup.existingSecret, in any spelling. Remove this entry, and set the option through backup.s3.* if it is one of those." $i $n) -}}
+  {{- end -}}
+  {{- if and (hasKey $e "value") (not (kindIs "invalid" $e.value)) (not (kindIs "string" $e.value)) -}}
+    {{- fail (printf "backup.extraEnv[%d] (%s): value must be a string, got %s (%v). The API server rejects a non-string env value at apply time; quote it, e.g. value: \"%v\"." $i $n (kindOf $e.value) $e.value $e.value) -}}
+  {{- end -}}
+  {{- if and $e.value $e.valueFrom -}}
+    {{- fail (printf "backup.extraEnv[%d] (%s) sets both value and valueFrom; the API server rejects that at apply time. Keep one of them." $i $n) -}}
+  {{- end -}}
+  {{- if has $n $names -}}{{- fail (printf "backup.extraEnv[%d]: duplicate env name %q. Remove one of the entries." $i $n) -}}{{- end -}}
+  {{- $names = append $names $n -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "pg.validateRemovedBackupMc" -}}
 {{- /* backup.mc.* was the MinIO client image for the pg_dump backup Jobs. MinIO withdrew
        its images from Docker Hub and quay.io and took dl.min.io down, so no value under this
