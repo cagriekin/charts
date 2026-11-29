@@ -1305,10 +1305,31 @@ backup:
     # rclone does not auto-detect it the way the old MinIO client did.
     provider: Other
     region: ""
+    # Server-side encryption for the dump uploads (#398): "", "AES256" or "aws:kms". Set
+    # aws:kms whenever the bucket encrypts with KMS, including by default: an SSE-KMS object's
+    # ETag is not its MD5, and rclone fails every upload with "corrupted on transfer: md5 hash
+    # differ" unless it is told. The validation Job's download uses the same settings.
+    serverSideEncryption: ""
+    # KMS key id sent with aws:kms (requires serverSideEncryption=aws:kms). Empty means the
+    # provider's managed key, which on AWS is aws/s3 and NOT the bucket's default key: a bucket
+    # whose default is a customer-managed key must set that key's id here, or uploads are
+    # either denied by a bucket policy that requires it or encrypted under the wrong key.
+    # Huawei OBS takes the bare key UUID only; the full <region>:<project>:key/<id> form is
+    # rejected with 400 InvalidArgument.
+    sseKmsKeyId: ""
   existingSecret:
     name: ""
     accessKeyIdKey: access-key-id
     secretAccessKeyKey: secret-access-key
+  # Extra env for the backup and backup-validation containers (#398), for rclone settings the
+  # chart does not model (any RCLONE_* global flag or RCLONE_CONFIG_S3_* backend option).
+  # Names the chart or the scripts set, and every PG* name, are refused at render time; use
+  # backup.s3.* for those. Every entry also reaches the validation Job's throwaway initdb, so a
+  # locale (LC_*, LANG) the postgres image lacks fails that Job.
+  #   extraEnv:
+  #     - name: RCLONE_IGNORE_CHECKSUM
+  #       value: "true"
+  extraEnv: []
   # The backup and validation Jobs copy the rclone binary and its CA bundle out of this
   # image into the postgres-image container that runs pg_dump/pg_restore (#353). rclone
   # replaced the MinIO client: MinIO withdrew its images from Docker Hub and quay.io and

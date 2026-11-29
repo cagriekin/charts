@@ -98,6 +98,20 @@ spec:
                     secretKeyRef:
                       name: {{ include "pg.backupSecretName" . }}
                       key: {{ include "pg.backupSecretAccessKeyKey" . }}
+                {{- with .Values.backup.s3.serverSideEncryption }}
+                - name: S3_SERVER_SIDE_ENCRYPTION
+                  value: {{ . | quote }}
+                {{- end }}
+                {{- with .Values.backup.s3.sseKmsKeyId }}
+                - name: S3_SSE_KMS_KEY_ID
+                  value: {{ . | quote }}
+                {{- end }}
+                {{- /* backup.extraEnv (#398): appended after the chart's block; the names the
+                       chart or the script sets are refused in pg.validateBackupPassthrough, so
+                       nothing here can shadow them. */}}
+                {{- with .Values.backup.extraEnv }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
               resources:
                 {{- toYaml .Values.backup.validation.resources | nindent 16 }}
               volumeMounts:

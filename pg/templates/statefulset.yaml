@@ -33,6 +33,7 @@
 {{- include "pg.validateNativePreloadRepmgr" . }}
 {{- include "pg.validateRemovedRepmgrdValues" . }}
 {{- include "pg.validateRemovedBackupMc" . }}
+{{- include "pg.validateBackupPassthrough" . }}
 {{- include "pg.validateListenAddresses" . }}
 {{- include "pg.validateLagGateImage" . }}
 {{- include "pg.validateLeaseTimings" . }}

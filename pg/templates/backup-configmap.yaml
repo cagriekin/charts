@@ -59,6 +59,18 @@ data:
     export RCLONE_CONFIG_S3_SECRET_ACCESS_KEY="$S3_SECRET_KEY"
     export RCLONE_CONFIG_S3_ENV_AUTH=false
     export RCLONE_CONFIG_S3_NO_CHECK_BUCKET=true
+    # backup.s3.serverSideEncryption / sseKmsKeyId (#398). On an SSE-KMS (or SSE-C) object the
+    # ETag is not the content MD5, so rclone's post-upload hash check fails every run with
+    # "corrupted on transfer: md5 hash differ" -- even when the bucket encrypts by default and
+    # the request asks for nothing. Declaring aws:kms is what tells rclone to skip that ETag
+    # comparison; the key id is sent with the upload when set. Exported only when set, so a
+    # bucket without SSE keeps rclone's defaults.
+    if [ -n "${S3_SERVER_SIDE_ENCRYPTION:-}" ]; then
+      export RCLONE_CONFIG_S3_SERVER_SIDE_ENCRYPTION="$S3_SERVER_SIDE_ENCRYPTION"
+    fi
+    if [ -n "${S3_SSE_KMS_KEY_ID:-}" ]; then
+      export RCLONE_CONFIG_S3_SSE_KMS_KEY_ID="$S3_SSE_KMS_KEY_ID"
+    fi
 
     # Stage to a .tmp object and publish (rclone moveto) to the canonical backup_<ts>.dump
     # name ONLY after integrity is verified (#159). A mid-stream pg_dump failure leaves a
@@ -205,6 +217,14 @@ data:
     export RCLONE_CONFIG_S3_SECRET_ACCESS_KEY="$S3_SECRET_KEY"
     export RCLONE_CONFIG_S3_ENV_AUTH=false
     export RCLONE_CONFIG_S3_NO_CHECK_BUCKET=true
+    # Same SSE settings as backup.sh (#398): a download of an SSE-KMS object faces the same
+    # ETag-is-not-MD5 check.
+    if [ -n "${S3_SERVER_SIDE_ENCRYPTION:-}" ]; then
+      export RCLONE_CONFIG_S3_SERVER_SIDE_ENCRYPTION="$S3_SERVER_SIDE_ENCRYPTION"
+    fi
+    if [ -n "${S3_SSE_KMS_KEY_ID:-}" ]; then
+      export RCLONE_CONFIG_S3_SSE_KMS_KEY_ID="$S3_SSE_KMS_KEY_ID"
+    fi
 
     echo "Finding the latest backup under s3:${S3_DIR}/ ..."
     # Separate the listing from the parse so a real S3/rclone error fails the Job

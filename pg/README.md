@@ -2521,6 +2521,9 @@ kubectl create job --from=cronjob/my-postgres-pg-backup manual-backup
 | `backup.existingSecret.secretAccessKeyKey` | Key for secret access key in secret | `secret-access-key` |
 | `backup.s3.provider` | rclone S3 provider name (#353): `Other` for MinIO/Ceph/Wasabi-style endpoints, `AWS` for Amazon S3 (then set `region`, which rclone does not auto-detect) | `Other` |
 | `backup.s3.region` | S3 region, required with `provider: AWS` | `""` |
+| `backup.s3.serverSideEncryption` | `""`, `AES256` or `aws:kms` (#398). Set `aws:kms` whenever the bucket encrypts with KMS, including by default: an SSE-KMS object's ETag is not its MD5, and rclone otherwise fails every upload with `corrupted on transfer: md5 hash differ`. Applies to the validation Job's download too | `""` |
+| `backup.s3.sseKmsKeyId` | KMS key id sent with `aws:kms` (requires it). Empty means the provider's managed key, on AWS `aws/s3`, not the bucket's default key: a bucket whose default is a customer-managed key must set that key's id here. Huawei OBS takes the bare key UUID only | `""` |
+| `backup.extraEnv` | Extra env for the backup and backup-validation containers (#398), for rclone options the chart does not model (`RCLONE_*` global flags, `RCLONE_CONFIG_S3_*` backend options). Names the chart or the scripts set fail the render | `[]` |
 | `backup.rclone.image.repository` | rclone image; the Jobs copy the `rclone` binary and its CA bundle out of it (#353). `backup.mc.*` was removed and fails the render | `rclone/rclone` |
 | `backup.rclone.image.tag` | rclone image tag | `1.71.2` |
 | `backup.rclone.image.pullPolicy` | rclone image pull policy | `IfNotPresent` |
@@ -2550,9 +2553,13 @@ your release's fullname):
 
 ```bash
 rclone lsf s3:pg-backups/backups/<release>-pg/
-rclone copyto s3:pg-backups/backups/<release>-pg/backup_20250101_020000.dump /tmp/backup.dump
+rclone copyto ${SSE_FLAG:-} s3:pg-backups/backups/<release>-pg/backup_20250101_020000.dump /tmp/backup.dump
 pg_restore -h localhost -U postgres -d postgres /tmp/backup.dump
 ```
+
+On a bucket that encrypts with KMS (`backup.s3.serverSideEncryption: aws:kms`, #398), set
+`SSE_FLAG=--s3-server-side-encryption=aws:kms` first: an SSE-KMS object's ETag is not its MD5,
+and without the flag rclone refuses the download with `corrupted on transfer: md5 hash differ`.
 
 Dumps taken before the per-release-path change live at the **old flat path**
 `s3/<bucket>/<prefix>/backup_*.dump` (no `<release-fullname>/` segment). They are not
@@ -3029,9 +3036,13 @@ The StatefulSet recreates the pod, and its agent clones from the current primary
 ### Restore from pg_dump Backup
 
 ```bash
-rclone copyto s3:<bucket>/<prefix>/<release-fullname>/backup_<timestamp>.dump /tmp/backup.dump
+rclone copyto ${SSE_FLAG:-} s3:<bucket>/<prefix>/<release-fullname>/backup_<timestamp>.dump /tmp/backup.dump
 pg_restore -h <host> -U <user> -d <database> --clean --if-exists /tmp/backup.dump
 ```
+
+On a bucket that encrypts with KMS (`backup.s3.serverSideEncryption: aws:kms`, #398), set
+`SSE_FLAG=--s3-server-side-encryption=aws:kms` first: an SSE-KMS object's ETag is not its MD5,
+and without the flag rclone refuses the download with `corrupted on transfer: md5 hash differ`.
 
 ### Point-in-Time Recovery (pgBackRest)
 

@@ -880,6 +880,9 @@ kubectl create job --from=cronjob/my-pgvector-backup manual-backup
 | `backup.existingSecret.secretAccessKeyKey` | Key for secret access key in secret | `secret-access-key` |
 | `backup.s3.provider` | rclone S3 provider name (#353): `Other` for MinIO/Ceph/Wasabi-style endpoints, `AWS` for Amazon S3 (then set `region`, which rclone does not auto-detect) | `Other` |
 | `backup.s3.region` | S3 region, required with `provider: AWS` | `""` |
+| `backup.s3.serverSideEncryption` | `""`, `AES256` or `aws:kms` (#398). Set `aws:kms` whenever the bucket encrypts with KMS, including by default: an SSE-KMS object's ETag is not its MD5, and rclone otherwise fails every upload with `corrupted on transfer: md5 hash differ`. Applies to the validation Job's download too | `""` |
+| `backup.s3.sseKmsKeyId` | KMS key id sent with `aws:kms` (requires it). Empty means the provider's managed key, on AWS `aws/s3`, not the bucket's default key: a bucket whose default is a customer-managed key must set that key's id here. Huawei OBS takes the bare key UUID only | `""` |
+| `backup.extraEnv` | Extra env for the backup and backup-validation containers (#398), for rclone options the chart does not model (`RCLONE_*` global flags, `RCLONE_CONFIG_S3_*` backend options). Names the chart or the scripts set fail the render | `[]` |
 | `backup.rclone.image.repository` | rclone image; the Jobs copy the `rclone` binary and its CA bundle out of it (#353). `backup.mc.*` was removed and fails the render | `rclone/rclone` |
 | `backup.rclone.image.tag` | rclone image tag | `1.71.2` |
 | `backup.rclone.image.pullPolicy` | rclone image pull policy | `IfNotPresent` |
@@ -908,15 +911,19 @@ release's own backups, then restore the chosen one (replace `<release>-pgvector`
 with your release's fullname):
 
 ```bash
-mc ls s3/pgvector-backups/backups/<release>-pgvector/
-mc cp s3/pgvector-backups/backups/<release>-pgvector/backup_20250101_020000.dump /tmp/backup.dump
+rclone lsf s3:pgvector-backups/backups/<release>-pgvector/
+rclone copyto ${SSE_FLAG:-} s3:pgvector-backups/backups/<release>-pgvector/backup_20250101_020000.dump /tmp/backup.dump
 pg_restore -h localhost -U postgres -d postgres /tmp/backup.dump
 ```
+
+On a bucket that encrypts with KMS (`backup.s3.serverSideEncryption: aws:kms`, #398), set
+`SSE_FLAG=--s3-server-side-encryption=aws:kms` first: an SSE-KMS object's ETag is not its MD5,
+and without the flag rclone refuses the download with `corrupted on transfer: md5 hash differ`.
 
 Dumps taken before the per-release-path change live at the **old flat path**
 `s3/<bucket>/<prefix>/backup_*.dump` (no `<release-fullname>/` segment). They are not
 migrated and are no longer covered by automatic retention, so list and restore them
-directly there (`mc ls s3/pgvector-backups/backups/`), and delete them manually once obsolete.
+directly there (`rclone lsf s3:pgvector-backups/backups/`), and delete them manually once obsolete.
 
 ## pgBackRest (PITR)
 
