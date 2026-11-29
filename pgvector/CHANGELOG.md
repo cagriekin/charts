@@ -1,6 +1,6 @@
 # pgvector chart changelog
 
-## Unreleased
+## 2.9.0 - 2026-11-29
 
 ### Added
 
