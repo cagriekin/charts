@@ -364,8 +364,11 @@ type agent struct {
 	// postmaster); snap is the per-tick state the API serves, so a request costs no
 	// probes; pgbr reads the pgBackRest repository and the restore outcome file.
 	intents chan intentRequest
-	snap    atomic.Pointer[control.Snapshot]
-	pgbr    pgbackrest.Client
+	// kick asks the reconcile loop for a tick now instead of at the next interval. One
+	// slot, sent without blocking: a pending kick already covers any number of later ones.
+	kick chan struct{}
+	snap atomic.Pointer[control.Snapshot]
+	pgbr pgbackrest.Client
 
 	// rehashedManagedUsers latches once the md5->scram managed-user re-hash has
 	// succeeded on this node as primary (#199). It runs once per process on the first
@@ -466,6 +469,7 @@ func newAgent(cfg *config.Config, log *slog.Logger) (*agent, error) {
 		// One slot: a second concurrent node-local operation waits on the channel rather
 		// than queueing up behind an unbounded backlog of restarts.
 		intents: make(chan intentRequest, 1),
+		kick:    make(chan struct{}, 1),
 		pgbr:    newPgbackrest(cfg.PGBackrestStanza, cfg.RestoreStatusPath()),
 	}, nil
 }
@@ -535,6 +539,9 @@ func (a *agent) run() {
 			OnAcquired: func(context.Context) {
 				a.metr.SetLeader(true)
 				a.log.Info("acquired leadership")
+				// A fresh cluster's initdb, and a cold boot's promote, wait on exactly this:
+				// act on it now rather than up to a full ReconcileInterval later.
+				a.requestTick()
 			},
 			// Involuntary loss only (never Release or shutdown): the chart's
 			// PGHAAgentLeaseRenewFailing alert rates this counter, and until it was wired
@@ -619,8 +626,12 @@ func (a *agent) run() {
 		a.log.Error("boot", "err", err)
 	}
 
-	ticker := time.NewTicker(a.cfg.ReconcileInterval)
-	defer ticker.Stop()
+	// A timer, not a ticker: the next tick is due ReconcileInterval after the last one
+	// STARTED (the ticker's cadence), but sooner after a state change (followUpDelay) or a
+	// kick. The first tick runs as soon as boot returns instead of one interval later.
+	next := time.NewTimer(0)
+	defer next.Stop()
+	followUps := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -688,8 +699,18 @@ func (a *agent) run() {
 			}
 			ccancel()
 			return
-		case <-ticker.C:
-			a.tick(ctx)
+		case <-a.kick:
+			if !next.Stop() {
+				select {
+				case <-next.C:
+				default:
+				}
+			}
+			next.Reset(0)
+		case <-next.C:
+			start := time.Now()
+			changed := a.tick(ctx)
+			next.Reset(nextTickDelay(changed, &followUps, time.Since(start), a.cfg.ReconcileInterval))
 		case req := <-a.intents:
 			// Control-API node-local operations run HERE, in the reconcile goroutine, so
 			// they cannot interleave with a tick: the loop owns the postmaster, and a stop
@@ -826,7 +847,57 @@ func (a *agent) boot(ctx context.Context) error {
 // built so that a future caller on another goroutine could only ever queue a read behind a
 // read, never behind a long write (#371). Keep it that way: a probe added to a control handler
 // or a background ticker is fine, a cached write path is not.
-func (a *agent) tick(ctx context.Context) {
+// followUpDelay and maxFollowUps bound the quick re-tick after a state change (#401). Bootstrap
+// is a chain of one action per tick (initdb, then start, then a tick that observes the
+// running postmaster and reports Ready), and each link used to wait out a full
+// ReconcileInterval. Only a SUCCESSFUL state change earns a follow-up, and at most
+// maxFollowUps in a row, so a failing action retries at the normal interval and nothing
+// counted in ticks (standbyStallTicks) is shortened by more than that.
+const (
+	followUpDelay = time.Second
+	maxFollowUps  = 3
+)
+
+// followUpActions are the decisions after which the next tick has something new to see.
+// One-shot transitions only: Follow and StayPrimary are what a healthy standby and primary
+// decide on EVERY tick, so listing them would run the loop at followUpDelay forever.
+var followUpActions = map[reconcile.Action]bool{
+	reconcile.BootstrapInitdb: true,
+	reconcile.BootstrapClone:  true,
+	reconcile.Promote:         true,
+	reconcile.RejoinForward:   true,
+	reconcile.StartLocal:      true,
+	reconcile.RestartLocal:    true,
+	reconcile.StartRecovery:   true,
+}
+
+// nextTickDelay is how long the loop waits before the next tick, measured from the end of
+// the one that just ran (which took elapsed). A state change earns a follow-up after
+// followUpDelay, at most maxFollowUps in a row; otherwise the next tick is due interval
+// after the last one started, or at once if that tick ran longer than interval.
+func nextTickDelay(changed bool, followUps *int, elapsed, interval time.Duration) time.Duration {
+	if changed && *followUps < maxFollowUps {
+		*followUps++
+		return followUpDelay
+	}
+	*followUps = 0
+	if d := interval - elapsed; d > 0 {
+		return d
+	}
+	return 0
+}
+
+// requestTick asks the reconcile loop for a tick now. Never blocks.
+func (a *agent) requestTick() {
+	select {
+	case a.kick <- struct{}{}:
+	default:
+	}
+}
+
+// tick runs one reconcile pass. It reports whether it completed a state change that the
+// next tick should observe soon (followUpActions).
+func (a *agent) tick(ctx context.Context) bool {
 	a.metr.Beat()
 	if !a.refreshNodeCount(ctx) {
 		// No node count from any source yet: not the StatefulSet, not the env. Acting on
@@ -837,7 +908,7 @@ func (a *agent) tick(ctx context.Context) {
 		// slots. A read of spec.replicas: 0 keeps the last known count (see
 		// refreshNodeCount), so an unknown count is the only way to reach zero; skip the
 		// tick and try again next interval (#373).
-		return
+		return false
 	}
 	// Sampled BEFORE observe() so deriveServingRW can tell whether a demote completed while
 	// this tick was looking (#298 review; see the fenceGen field).
@@ -980,6 +1051,7 @@ func (a *agent) tick(ctx context.Context) {
 	if a.cfg.ControlEnabled {
 		a.publishSnapshot(ctx, obs, dec)
 	}
+	return err == nil && followUpActions[dec.Action]
 }
 
 // localRestoredAt returns the FinishedAt of the last SUCCESSFUL restore on this volume, or ""

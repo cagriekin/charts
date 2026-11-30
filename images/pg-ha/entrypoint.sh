@@ -114,7 +114,13 @@ bootstrap_initdb() {
     # Safe by construction: this function only ever runs against an EMPTY data directory, so no
     # existing md5-hashed role is stranded, and 1.x clusters keep their roles and the agent's
     # md5->scram re-hash.
-    initdb -D "$PGDATA" --auth-local=trust --auth-host=scram-sha-256
+    #
+    # --sync-method=syncfs (#401; PostgreSQL 17+, the majors this image publishes): initdb's final
+    # flush becomes one syncfs(2) of the data directory's filesystem instead of an fsync per
+    # file -- the same durability, measured 10.1s -> 0.8s in this image, and initdb is on the
+    # critical path of every fresh install. syncfs flushes the whole filesystem, so a data
+    # directory sharing one with other busy writers also waits on theirs.
+    initdb -D "$PGDATA" --auth-local=trust --auth-host=scram-sha-256 --sync-method=syncfs
 
     cat >> "$PGDATA/postgresql.conf" << EOF
 wal_level = replica

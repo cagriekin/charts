@@ -136,7 +136,7 @@ func TestNativeCloneArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := fr.lastArgs()
-	for _, want := range []string{"-h pg-0.h", "-D " + dataDir, "-X stream", "--checkpoint=fast", "--no-password"} {
+	for _, want := range []string{"-h pg-0.h", "-D " + dataDir, "-X stream", "--checkpoint=fast", "--no-password", "--sync-method=syncfs"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("pg_basebackup args %q missing %q", got, want)
 		}
@@ -1351,4 +1351,20 @@ func TestNativeSlotCreateDisablesTheStartupFile(t *testing.T) {
 	if !saw {
 		t.Fatal("Clone ran no psql call")
 	}
+}
+
+// pg_rewind flushes the data directory with one syncfs instead of an fsync per file.
+func TestNativeRewindUsesSyncfs(t *testing.T) {
+	fr := &fakeRunner{}
+	n, _ := newTestNative(t, fr)
+	_ = n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"})
+	for _, c := range fr.calls {
+		if strings.HasSuffix(c.name, "pg_rewind") {
+			if !strings.Contains(strings.Join(c.args, " "), "--sync-method=syncfs") {
+				t.Fatalf("pg_rewind args lack --sync-method=syncfs: %v", c.args)
+			}
+			return
+		}
+	}
+	t.Fatal("pg_rewind was not run")
 }

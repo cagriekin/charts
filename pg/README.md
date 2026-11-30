@@ -138,13 +138,13 @@ rendering pipelines that never talk to the cluster (e.g. ArgoCD) must use
 | `postgresql.livenessProbe.failureThreshold` | Failure threshold | `10` |
 | `postgresql.readinessProbe.enabled` | Enable readiness probe | `true` |
 | `postgresql.readinessProbe.initialDelaySeconds` | Initial delay | `5` |
-| `postgresql.readinessProbe.periodSeconds` | Check interval | `10` |
+| `postgresql.readinessProbe.periodSeconds` | Check interval | `5` |
 | `postgresql.readinessProbe.timeoutSeconds` | Timeout | `5` |
-| `postgresql.readinessProbe.failureThreshold` | Failure threshold | `6` |
+| `postgresql.readinessProbe.failureThreshold` | Failure threshold (60s with the 5s period) | `12` |
 | `postgresql.startupProbe.enabled` | Enable startup probe (suspends liveness/readiness until PostgreSQL first accepts connections **over loopback TCP** — the bootstrap's socket-only transient postmaster no longer counts, #350 — so first-boot recovery and WAL replay cannot be killed by the liveness probe) | `true` |
-| `postgresql.startupProbe.periodSeconds` | Check interval | `10` |
+| `postgresql.startupProbe.periodSeconds` | Check interval (10 in 2.9.0 and earlier: a `failureThreshold` sized for that period must be multiplied by 5) | `2` |
 | `postgresql.startupProbe.timeoutSeconds` | Timeout | `5` |
-| `postgresql.startupProbe.failureThreshold` | Failure threshold (`periodSeconds` x this = total startup budget, 1800s; it also bounds a standby's first clone, #288, and in standalone mode how long the postStart hook waits for the real server before failing, floor 300s, #370) | `180` |
+| `postgresql.startupProbe.failureThreshold` | Failure threshold (`periodSeconds` x this = total startup budget, 2 x 900 = 1800s; it also bounds a standby's first clone, #288, and in standalone mode how long the postStart hook waits for the real server before failing, floor 300s, #370) | `900` |
 
 The startup probe, and the readiness probe in standalone mode, ask `pg_isready` over
 `127.0.0.1` (#350): loopback is the one address the bootstrap's transient postmaster and the

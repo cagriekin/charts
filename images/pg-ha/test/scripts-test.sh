@@ -29,6 +29,12 @@ if grep -qE 'initdb .*--auth-host=md5' "${ROOT}/entrypoint.sh"; then
 else
   ok "#298: initdb requests no md5 host auth"
 fi
+# initdb flushes with one syncfs, not an fsync per file (10.1s -> 0.8s on the bootstrap path).
+if grep -qE 'initdb -D .*--sync-method=syncfs' "${ROOT}/entrypoint.sh"; then
+  ok "initdb uses --sync-method=syncfs"
+else
+  bad "initdb does not use --sync-method=syncfs" "$(grep -n 'initdb -D' "${ROOT}/entrypoint.sh")"
+fi
 
 # The per-statement SET is kept as belt-and-braces even though it now agrees with the default:
 # pg_hba requires

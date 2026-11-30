@@ -1,5 +1,25 @@
 # pgvector chart changelog
 
+## Unreleased
+
+### Changed
+
+- **Faster first install and scale-up (#401).** A fresh 3-pod install measured 79s on KinD, mostly
+  waiting rather than working:
+  - The pg-ha image's `initdb` flushes with one `syncfs` instead of an fsync per file
+    (`--sync-method=syncfs`; 10.1s -> 0.8s measured), and so do the agent's `pg_basebackup`
+    clones and `pg_rewind`. Durability is unchanged. Takes effect with the next pg-ha image.
+  - The agent reconciles as soon as it boots and the moment it acquires the lease, and
+    re-checks 1s after a successful state change (initdb, start, clone, promote) instead of
+    waiting a full `reconcileInterval` each time. Takes effect with the next pg-ha image.
+  - `postgresql.startupProbe.periodSeconds` 10 -> 2 and `failureThreshold` 180 -> 900 (the
+    same 1800s budget); `postgresql.readinessProbe.periodSeconds` 10 -> 5 and
+    `failureThreshold` 6 -> 12 (the same 60s).
+  - **If you override `postgresql.startupProbe.failureThreshold`** (e.g. raised for a long
+    first clone), multiply it by 5 or set `periodSeconds: 10` back: the budget is
+    `periodSeconds x failureThreshold`, and on the new 2s period an unchanged override gives a
+    fifth of the time, so a clone that needed it is killed and restarted in a loop.
+
 ## 2.9.0 - 2026-11-29
 
 ### Added
