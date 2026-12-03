@@ -1,5 +1,17 @@
 # pg chart changelog
 
+## Unreleased
+
+### Fixed
+
+- **`PGHAAgentMultipleLeaders` no longer pages on a failover across a Prometheus restart.**
+  Prometheus writes no staleness marker for a target it lost while it was itself down, so the
+  old leader's last `is_leader=1` stayed visible for the 5m lookback beside the new leader's
+  `1`, and the rule read two leaders. It now counts only samples younger than
+  `ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (new, default `90`, a positive
+  integer; keep it above the ServiceMonitor interval). A real split-brain still fires: both
+  agents keep reporting fresh samples.
+
 ## 2.9.0 - 2026-11-29
 
 ### Added

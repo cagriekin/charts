@@ -35,7 +35,11 @@ spec:
             summary: "No pg-ha-agent holds the leader Lease ({{ include "pg.fullname" . }})"
             description: "No agent has held the Lease for 2m, so there is no writable primary. Check agent logs and the Lease object."
         - alert: PGHAAgentMultipleLeaders
-          expr: sum(pg_ha_agent_is_leader{ {{ $m }} }) > 1
+          {{- /* Only samples younger than leaderSampleMaxAgeSeconds count. A Prometheus that
+                 restarts, or loses the target, writes no staleness marker, so the old leader's
+                 last is_leader=1 is returned for the 5m lookback beside the new leader's 1: a
+                 failover across a Prometheus restart paged as a split-brain. */}}
+          expr: sum(pg_ha_agent_is_leader{ {{ $m }} } and (time() - timestamp(pg_ha_agent_is_leader{ {{ $m }} })) < {{ int64 (dig "prometheusRule" "leaderSampleMaxAgeSeconds" 90 (.Values.ha.agent.monitoring | default dict)) }}) > 1
           for: 1m
           labels:
             severity: critical

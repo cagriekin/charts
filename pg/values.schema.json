@@ -355,6 +355,11 @@
                     "enabled": {
                       "type": "boolean"
                     },
+                    "leaderSampleMaxAgeSeconds": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Seconds an agent's is_leader sample counts toward PGHAAgentMultipleLeaders. Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. Keep it above the agent ServiceMonitor interval."
+                    },
                     "slotRetainedWALBytes": {
                       "type": "integer",
                       "minimum": 1,
@@ -862,6 +867,11 @@
                   "properties": {
                     "enabled": {
                       "type": "boolean"
+                    },
+                    "leaderSampleMaxAgeSeconds": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Seconds an agent's is_leader sample counts toward PGHAAgentMultipleLeaders. Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. Keep it above the agent ServiceMonitor interval."
                     },
                     "slotRetainedWALBytes": {
                       "type": "integer",

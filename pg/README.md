@@ -1490,6 +1490,8 @@ ha:
 
 The bundled `PrometheusRule` covers leadership/fencing health only; row-level **replication lag** alerts come from the PostgreSQL exporter (`prometheusExporter.enabled`).
 
+`PGHAAgentMultipleLeaders` (critical, 1m) counts an agent's `pg_ha_agent_is_leader` sample only while it is younger than `ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (default `90`). Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last `1` would otherwise stay visible for the 5m query lookback after a failover and page as a split-brain. Keep the value above the agent ServiceMonitor interval.
+
 Two of the rules are worth calling out, because what they catch is otherwise **silent** — the
 cluster keeps serving, every probe stays green, and nothing in the logs of a healthy pod says
 anything is wrong:

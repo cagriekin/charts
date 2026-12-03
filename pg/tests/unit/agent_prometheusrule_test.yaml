@@ -1,0 +1,41 @@
+suite: pg agent PrometheusRule
+templates:
+  - templates/agent-prometheusrule.yaml
+release:
+  name: test-pg
+tests:
+  # A Prometheus that restarts (or loses the target) writes no staleness marker for the old
+  # leader, so its last is_leader=1 sample is returned for the 5m lookback while the new
+  # leader also reports 1. Only samples younger than leaderSampleMaxAgeSeconds may count.
+  - it: PGHAAgentMultipleLeaders counts only fresh samples, 90s by default
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[1].alert
+          value: PGHAAgentMultipleLeaders
+      - equal:
+          path: spec.groups[0].rules[1].expr
+          value: 'sum(pg_ha_agent_is_leader{ namespace="NAMESPACE",service="test-pg-headless" } and (time() - timestamp(pg_ha_agent_is_leader{ namespace="NAMESPACE",service="test-pg-headless" })) < 90) > 1'
+
+  - it: PGHAAgentMultipleLeaders honours leaderSampleMaxAgeSeconds
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 200
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: '\) < 200\) > 1$'
+
+  - it: leaderSampleMaxAgeSeconds must be a positive integer
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 0
+    asserts:
+      - failedTemplate: {}
