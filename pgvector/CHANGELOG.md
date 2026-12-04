@@ -15,17 +15,21 @@
   or `pg_control` in recovery on a volume that still carries a restore claim (an unadopted
   pgBackRest restore record, or a marker the agent leaves beside PGDATA when it keeps the target
   of a restore staged with another tool). A restore staged from a plain `pg_basebackup` backup
-  carries the same label as a clone made by an earlier agent, so that start is refused with a
-  message naming both fixes: create `pg-ha-staged-restore` beside PGDATA to keep the target, or
-  remove `recovery.signal` to clear it. The same refusal and the same two fixes apply to
+  carries the same label as a clone made by an earlier agent, so when it has a stop target the
+  start is refused with a message naming both fixes: create `pg-ha-staged-restore` beside PGDATA
+  to keep the target, or remove the `recovery_target` settings to clear it; without a stop target
+  (a restore to the end of the archive) it starts as is. The same refusal applies to
   `recovery.signal` and a target on data `pg_control` says was a primary, with no label and no
   restore record: a restore staged from a cold copy or storage snapshot looks exactly like the
-  leftover of a restore that promoted. A restore staged in standby mode (`standby.signal` and a
-  target, no `recovery.signal`) is classified the same way. A clone or rewind drops the claim,
-  and a `recovery.signal` left behind by a restore that promoted in standby mode is removed as
-  soon as the agent promotes the node (and on every serving tick after), so a restart cannot
-  re-enter the old target and clones no longer copy it; a rewind killed mid-way puts back the
-  `recovery.signal` it moved aside.
+  leftover of a restore that promoted (create the marker to keep the target, or remove
+  `recovery.signal` to clear it). Known limitation: a restore staged in standby mode
+  (`standby.signal` and a target, no `recovery.signal`) with no label and no restore record looks
+  exactly like a standby that inherited a target, so its target is removed; create
+  `pg-ha-staged-restore` before its first start to keep it. A clone or rewind drops the claim. A
+  `recovery.signal` left behind by a restore that promoted in standby mode is removed just before
+  the agent promotes the node, and any node seen running out of recovery drops it and the marker,
+  so a restart cannot re-enter the old target and clones no longer copy it; a rewind killed
+  mid-way puts back the `recovery.signal` it moved aside.
   Nothing is edited while PostgreSQL is running, so a standby already running with an inherited
   target keeps it until its next start. A start refused over these files is retried by the
   agent's reconcile loop with the same message instead of crash-looping the container. Each

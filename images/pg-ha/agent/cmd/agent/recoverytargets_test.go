@@ -555,7 +555,7 @@ func TestForeignRestoreLabelKeepsRecoveryTargets(t *testing.T) {
 // #406 review: pg_basebackup's default label beside recovery.signal is either an operator's PITR
 // restore from a plain pg_basebackup tarball or a clone by an agent from before CloneLabel.
 // Neither guess is safe, so the start is refused until the operator marks the restore as staged
-// (then the target is kept) or removes recovery.signal (then it is cleared).
+// (then the target is kept) or removes the recovery target (then it starts without one).
 func TestDefaultBasebackupLabelRefusesUntilResolved(t *testing.T) {
 	for name, inRecovery := range map[string]bool{"from a primary": false, "from a standby": true} {
 		t.Run(name, func(t *testing.T) {
@@ -648,7 +648,7 @@ func TestServingPrimaryDropsLeftoverRecoverySignal(t *testing.T) {
 	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a.adoptRestoreIfServing(reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}})
+	a.dropRestoreLeftoversIfOutOfRecovery(reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}})
 	if exists(t, a, "recovery.signal") {
 		t.Fatal("the serving primary must drop its leftover recovery.signal")
 	}
@@ -708,5 +708,128 @@ func TestStartRefusedWhenRestoreRecordUnreadable(t *testing.T) {
 	}
 	if pm.started || !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
 		t.Fatal("nothing may start or change")
+	}
+}
+
+// promoteProbeMech records, at pg_ctl promote time, whether recovery.signal was still on disk.
+type promoteProbeMech struct {
+	*rewindStubMech
+	pgdata         string
+	sigAtPromote   bool
+	promoteInvoked bool
+}
+
+func (m *promoteProbeMech) Promote(context.Context) error {
+	m.promoteInvoked = true
+	_, err := os.Stat(filepath.Join(m.pgdata, "recovery.signal"))
+	m.sigAtPromote = err == nil
+	return nil
+}
+
+// #406 review: in standby mode PostgreSQL leaves recovery.signal behind on promotion, so a crash
+// between pg_ctl promote and the post-promote drop would restart promoted data into the old
+// targeted recovery. With standby.signal beside it the file goes before the promote; in archive
+// mode it stays, because PostgreSQL unlinks it itself and fails FATAL if it is already gone.
+func TestPromoteDropsStandbyModeRecoverySignalFirst(t *testing.T) {
+	for name, standby := range map[string]bool{"standby mode": true, "archive mode": false} {
+		t.Run(name, func(t *testing.T) {
+			a := newSlotTestAgent(t, &slotExec{}, config.MechanismNative)
+			a.dcs = &fakeDCS{leader: true}
+			a.cfg.PGDATA = t.TempDir()
+			m := &promoteProbeMech{rewindStubMech: &rewindStubMech{}, pgdata: a.cfg.PGDATA}
+			a.mech = m
+			files := []string{"recovery.signal"}
+			if standby {
+				files = append(files, "standby.signal")
+			}
+			for _, f := range files {
+				if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, f), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = a.act(context.Background(), reconcile.Decision{Action: reconcile.Promote},
+				reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}})
+			if !m.promoteInvoked {
+				t.Fatal("the promote must run")
+			}
+			if m.sigAtPromote == standby {
+				t.Fatalf("standby=%v: recovery.signal present at promote=%v", standby, m.sigAtPromote)
+			}
+		})
+	}
+}
+
+// #406 review: recovery.signal with no stop target under pg_basebackup's default label is a
+// restore to the end of the archive (or a copy carrying a leftover signal): nothing to strip, so
+// it starts as is instead of being refused.
+func TestDefaultLabelWithoutStopTargetStartsAsIs(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{leader: true})
+	conf := "restore_command = 'pgbackrest --stanza=consent archive-get %f \"%p\"'\nrecovery_target_action = 'promote'\n"
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "recovery.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n")
+	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("an end-of-archive restore must not be refused: %v", err)
+	}
+	if !pm.started || !exists(t, a, "recovery.signal") {
+		t.Fatalf("started=%v: the restore must start with recovery.signal", pm.started)
+	}
+	if _, err := os.Stat(a.cfg.StagedRestorePath()); !os.IsNotExist(err) {
+		t.Fatalf("no marker for a restore with nothing to keep, stat: %v", err)
+	}
+}
+
+// #406 review: a re-seed under a custom label from a primary carrying only a timeline pin is not a
+// restore; marking it staged would keep the pin for good.
+func TestForeignLabelWithOnlyTimelinePinIsNotStaged(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte("recovery_target_timeline = 'latest'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "standby.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: nightly reseed\n")
+	obs := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pm.started || strings.Contains(string(b), "recovery_target") {
+		t.Fatalf("started=%v auto.conf=%q", pm.started, b)
+	}
+	if _, err := os.Stat(a.cfg.StagedRestorePath()); !os.IsNotExist(err) {
+		t.Fatalf("a pin-only re-seed must not be marked staged, stat: %v", err)
+	}
+}
+
+// #406 review: a non-holder that stopped at its target and promoted itself is out of recovery; its
+// staged-restore marker must go then, not only on the holder's serving path, or it would keep the
+// old target through the demote and every restart after it. In recovery, nothing is touched.
+func TestOutOfRecoveryNodeDropsStagedMarkerWithoutLease(t *testing.T) {
+	for name, inRecovery := range map[string]bool{"out of recovery": false, "in recovery": true} {
+		t.Run(name, func(t *testing.T) {
+			a := newTestAgent(t, &fakePostmaster{running: true}, &fakeDCS{})
+			writePGDATAFiles(t, a, "recovery.signal")
+			if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("timeline=2\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a.dropRestoreLeftoversIfOutOfRecovery(reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: inRecovery}})
+			_, err := os.Stat(a.cfg.StagedRestorePath())
+			gone := os.IsNotExist(err)
+			if gone == inRecovery || exists(t, a, "recovery.signal") != inRecovery {
+				t.Fatalf("inRecovery=%v: marker gone=%v recovery.signal=%v", inRecovery, gone, exists(t, a, "recovery.signal"))
+			}
+		})
 	}
 }

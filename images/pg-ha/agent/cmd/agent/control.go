@@ -348,15 +348,44 @@ func (a *agent) dropRestoreRecord(why string) {
 // following another primary is still WAITING for the handoff the claim wins, and expiring it
 // there loses the restore (see the Promote path).
 func (a *agent) adoptRestoreIfServing(obs reconcile.Observation) {
-	// Only out of recovery: PostgreSQL unlinks recovery.signal itself when targeted recovery
-	// ends and fails FATAL if it is already gone.
-	if obs.Local.Running && !obs.Local.InRecovery {
-		a.dropServingRecoverySignal()
-	}
 	if obs.Local.RestoredAt == "" {
 		return
 	}
 	a.markRestoreAdopted()
+}
+
+// dropRestoreLeftoversIfOutOfRecovery runs every tick, on every node (#406 review). A running
+// postmaster out of recovery has finished whatever restore this directory carried -- the holder
+// that promoted it, or a non-holder that stopped at its target with recovery_target_action =
+// 'promote' before DemoteFence demoted it -- so the restore's recovery.signal and staged-restore
+// marker are leftovers. Left on a non-holder, the marker would keep the old target through the
+// demote and every restart after it. Only out of recovery: PostgreSQL unlinks an archive-mode
+// recovery.signal itself when targeted recovery ends and fails FATAL if it is already gone.
+func (a *agent) dropRestoreLeftoversIfOutOfRecovery(obs reconcile.Observation) {
+	if obs.Local.Running && !obs.Local.InRecovery {
+		a.dropServingRecoverySignal()
+	}
+}
+
+// dropStandbyModeRecoverySignalBeforePromote removes recovery.signal ahead of pg_ctl promote when
+// standby.signal sits beside it (#406 review). In standby mode PostgreSQL never reads
+// recovery.signal (standby.signal wins) and on promotion unlinks only standby.signal, so the file
+// would survive the promote; until the post-promote drop runs, a crash would restart promoted data
+// into the old targeted recovery. Never in archive mode: there PostgreSQL unlinks recovery.signal
+// itself at the end of recovery and fails FATAL if it is gone. Best effort: a failure leaves the
+// post-promote drop to remove it.
+func (a *agent) dropStandbyModeRecoverySignalBeforePromote() {
+	if _, err := os.Stat(filepath.Join(a.cfg.PGDATA, "standby.signal")); err != nil {
+		return
+	}
+	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
+	if err := os.Remove(p); err != nil {
+		if !os.IsNotExist(err) {
+			a.log.Warn("could not remove recovery.signal before promoting a standby-mode restore; the post-promote drop retries", "path", p, "err", err)
+		}
+		return
+	}
+	a.log.Info("removed recovery.signal before promoting: standby.signal is present, so PostgreSQL would leave it behind", "path", p)
 }
 
 // dropServingRecoverySignal removes a recovery.signal from a node serving as primary (#406

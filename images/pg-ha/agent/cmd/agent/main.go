@@ -868,6 +868,7 @@ func (a *agent) tick(ctx context.Context) {
 	// uncertainty: hold the last known value until the probe answers again or the
 	// postmaster process is actually gone.
 	a.deriveServingRW(gen, obs)
+	a.dropRestoreLeftoversIfOutOfRecovery(obs)
 	// Verify server TLS from the postmaster itself while it is answering (#335). Gated on
 	// Running because `SHOW ssl` needs a connection: on a cloning or recovering node the probe
 	// would fail for a reason that has nothing to do with TLS, and the throttle would then
@@ -1990,6 +1991,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			return nil
 		}
 		a.servingRW.Store(true)
+		a.dropStandbyModeRecoverySignalBeforePromote()
 		if err := a.beatDuring(func() error { return a.mech.Promote(ctx) }); err != nil {
 			return err
 		}
@@ -3911,13 +3913,8 @@ func (a *agent) resolveRecoveryFiles(ctx context.Context) error {
 		a.log.Info("keeping the recovery target: a restore is in flight", "reason", why, "recoverySignal", hasSig)
 		return nil
 	}
-	if hasSig {
-		if err := os.Remove(recSig); err != nil {
-			return fmt.Errorf("remove leftover recovery.signal: %w", err)
-		}
-		a.log.Warn("removed a leftover recovery.signal: no restore is in flight", "path", recSig, "reason", why)
-	}
-	a.dropStagedRestore("no restore is in flight on this data directory")
+	// Targets first (#406 review): the auto.conf rewrite is the step that can fail, and a failure
+	// after recovery.signal was gone would leave the next start classifying without it.
 	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
 	if err != nil {
 		return fmt.Errorf("clear stale recovery targets before starting: %w", err)
@@ -3926,6 +3923,13 @@ func (a *agent) resolveRecoveryFiles(ctx context.Context) error {
 		a.log.Warn("removed a restore's recovery target from postgresql.auto.conf: no restore is in flight, and a standby carrying it would promote itself at the target",
 			"path", autoConf, "settings", removed, "reason", why)
 	}
+	if hasSig {
+		if err := os.Remove(recSig); err != nil {
+			return fmt.Errorf("remove leftover recovery.signal: %w", err)
+		}
+		a.log.Warn("removed a leftover recovery.signal: no restore is in flight", "path", recSig, "reason", why)
+	}
+	a.dropStagedRestore("no restore is in flight on this data directory")
 	return nil
 }
 
@@ -4018,23 +4022,26 @@ func (a *agent) labelledRestoreInFlight(ctx context.Context, label string, hasSi
 	if src := agentCopyLabel(label); src != "" {
 		return false, "backup_label was written by " + src + ", which copied the recovery files from its source", nil
 	}
-	if hasDefaultBasebackupLabel(label) && !hasSig && !hasStopTarget {
-		// Only recovery_target_action/_timeline/_inclusive, which stop nothing: a re-seed from a
-		// primary carrying a timeline pin is not a restore, and the pin is what goes.
-		return false, "pg_basebackup's default label with no recovery.signal and no stop target", nil
+	if !hasSig && !hasStopTarget {
+		// Only recovery_target_action/_timeline/_inclusive, which stop nothing: a copy of a primary
+		// carrying a timeline pin, under any label, is not a restore, and the pin is what goes.
+		// Marking it staged would keep the pin for good (#406 review).
+		return false, "backup_label with no recovery.signal and no stop target: nothing here can stop recovery", nil
 	}
 	if hasDefaultBasebackupLabel(label) {
+		if !hasStopTarget {
+			// recovery.signal and no stop target: a restore to the end of the archive, or a copy of
+			// a primary carrying a leftover signal. There is nothing to strip, and removing the
+			// signal could cut the restore short, so the files stay as they are (#406 review).
+			return true, "pg_basebackup's default label with recovery.signal and no stop target: nothing to strip", nil
+		}
 		staged, err := a.readStagedRestore()
 		if err != nil {
 			return false, "", err
 		}
 		if !staged.present {
-			clearFix := "remove " + filepath.Join(a.cfg.PGDATA, "recovery.signal")
-			if !hasSig {
-				clearFix = "remove the recovery_target settings from " + filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
-			}
-			return false, "", fmt.Errorf("backup_label carries pg_basebackup's default label beside a recovery target, which is either a restore staged from a plain pg_basebackup backup or a clone by an agent from before %q labels; the agent cannot tell which. For a restore, create %s and the target is kept; for a clone, %s and it is cleared",
-				mechanism.CloneLabel, a.cfg.StagedRestorePath(), clearFix)
+			return false, "", fmt.Errorf("backup_label carries pg_basebackup's default label beside a recovery target, which is either a restore staged from a plain pg_basebackup backup or a clone by an agent from before %q labels; the agent cannot tell which. For a restore, create %s and the target is kept; for a clone, remove the recovery_target settings from %s and they are cleared",
+				mechanism.CloneLabel, a.cfg.StagedRestorePath(), filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"))
 		}
 		return true, "backup_label of a pg_basebackup restore the operator marked as staged", nil
 	}
@@ -4095,8 +4102,8 @@ func (a *agent) readStagedRestore() (stagedRestore, error) {
 
 // dropStagedRestore removes the staged-restore marker once the restore is over or the data
 // directory was replaced. Best effort, like dropRestoreRecord: a leftover marker keeps a target
-// the next start would otherwise strip, but on a node without the lease only with
-// recovery_target_action = 'pause', and every later start and serving tick retries the removal.
+// the next start would otherwise strip, and every later start, and every tick that sees the
+// postmaster out of recovery, retries the removal.
 func (a *agent) dropStagedRestore(why string) {
 	p := a.cfg.StagedRestorePath()
 	if err := os.Remove(p); err != nil {
