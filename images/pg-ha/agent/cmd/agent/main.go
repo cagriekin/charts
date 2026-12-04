@@ -319,11 +319,9 @@ type agent struct {
 	// resetTargetsRetryAt throttles the ALTER SYSTEM RESET of a finished restore's recovery target
 	// after a failure (#406 review).
 	resetTargetsRetryAt time.Time
-	// standbyModeAtStart is whether standby.signal existed when this agent last started the
-	// postmaster (#406 review). Follow writes standby.signal under a running node without a
-	// restart, so the file on disk does not say which mode the running recovery is in; the
-	// pre-promote recovery.signal drop decides from this instead.
-	standbyModeAtStart atomic.Bool
+	// resetTargetsLastErr is the last ALTER SYSTEM RESET failure logged at Warn; a repeat of the
+	// same failure (allow_alter_system=off fails every attempt) logs at Debug (#406 review).
+	resetTargetsLastErr string
 	// markerReadThisTick is whether this tick's observe() read the marker itself rather than
 	// reusing lastMarker; the promote handoff guard trusts a.handoff only then (#389).
 	markerReadThisTick bool
@@ -1999,7 +1997,6 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			return nil
 		}
 		a.servingRW.Store(true)
-		a.dropStandbyModeRecoverySignalBeforePromote()
 		if err := a.beatDuring(func() error { return a.mech.Promote(ctx) }); err != nil {
 			return err
 		}
@@ -3849,12 +3846,41 @@ func (a *agent) startPostgres(ctx context.Context) error {
 	if err := a.clearStaleRecoveryTargets(ctx); err != nil {
 		return err
 	}
-	if !a.sup.Running() {
-		_, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "standby.signal"))
-		a.standbyModeAtStart.Store(serr == nil)
+	if err := a.dropRecoverySignalBesideStandbySignal(); err != nil {
+		return fmt.Errorf("%w: %w", errRecoveryFilesUnresolved, err)
 	}
 	a.tlsCheckedAt = time.Time{}
 	return a.sup.Start(ctx)
+}
+
+// dropRecoverySignalBesideStandbySignal removes recovery.signal before a start in standby mode
+// (#406 review). PostgreSQL never reads it when standby.signal exists (standby.signal wins), so
+// removing it changes nothing for this start; and on promotion PostgreSQL unlinks only the signal
+// it found at startup, so kept, the file outlives the promote and sends the next start of the
+// promoted data back into the old targeted recovery -- including a restore that promoted itself
+// with recovery_target_action = 'promote' and died before any tick saw it serving. Deciding here
+// rather than at promote time also keeps it right when Follow writes standby.signal under a
+// running archive-mode recovery: that recovery keeps its recovery.signal, which PostgreSQL itself
+// unlinks at the end and fails FATAL without. Never while a postmaster is alive.
+func (a *agent) dropRecoverySignalBesideStandbySignal() error {
+	if a.sup.Running() {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(a.cfg.PGDATA, "standby.signal")); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat standby.signal: %w", err)
+	}
+	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
+	if err := os.Remove(p); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("remove recovery.signal beside standby.signal: %w", err)
+	}
+	a.log.Info("removed recovery.signal before a standby-mode start: PostgreSQL ignores it beside standby.signal and would leave it behind on promotion", "path", p)
+	return nil
 }
 
 // clearStaleRecoveryTargets removes a restore's recovery target from postgresql.auto.conf before
@@ -4081,6 +4107,12 @@ func (a *agent) labelledRestoreInFlight(ctx context.Context, label string, hasSi
 			// recovery.signal and no stop target: a restore to the end of the archive, or a copy of
 			// a primary carrying a leftover signal. There is nothing to strip, and removing the
 			// signal could cut the restore short, so the files stay as they are (#406 review).
+			// Marked like any staged restore: the first start renames backup_label, and without
+			// the marker a restart mid-replay would find no label, no claim and recovery-state
+			// data, and drop recovery.signal (#406 review).
+			if err := a.markStagedRestore(ctx); err != nil {
+				return false, "", err
+			}
 			return true, "pg_basebackup's default label with recovery.signal and no stop target: nothing to strip", nil
 		}
 		staged, err := a.readStagedRestore()
@@ -4441,17 +4473,18 @@ const controlDataTimeout = 10 * time.Second
 // /healthz went stale, and dcs.OnLost -- which needs opMu to demote -- could never fence the
 // node. That is the exact starvation shape every apiserver and psql call in this file is
 // already bounded against.
-// effectiveStopTargets reads the stop targets the server would start with (#406 review).
-func (a *agent) effectiveStopTargets(ctx context.Context) ([]string, error) {
-	cctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
-	defer cancel()
-	return pg.EffectiveStopTargets(cctx, pg.OSExec{}, a.pgBindir+"/postgres", a.cfg.PGDATA)
-}
-
 func (a *agent) readControlData(ctx context.Context) (pg.ControlInfo, error) {
 	cctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
 	defer cancel()
 	return pg.ReadControlData(cctx, pg.OSExec{}, a.pgControlDataBin, a.cfg.PGDATA)
+}
+
+// effectiveStopTargets reads the stop targets the server would start with (#406 review), under
+// the same bound as readControlData.
+func (a *agent) effectiveStopTargets(ctx context.Context) ([]string, error) {
+	cctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
+	defer cancel()
+	return pg.EffectiveStopTargets(cctx, pg.OSExec{}, a.pgBindir+"/postgres", a.cfg.PGDATA)
 }
 
 // assertSameCluster enforces invariant 9: never use a peer of a DIFFERENT

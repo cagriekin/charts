@@ -392,35 +392,21 @@ func (a *agent) dropRestoreLeftoversIfOutOfRecovery(ctx context.Context, obs rec
 		return
 	}
 	if err := a.prober.ResetRecoveryTargets(ctx, a.selfConn(), names); err != nil {
-		// Retried at most once a minute: allow_alter_system=off (PG17+) fails every attempt.
+		// Retried at most once a minute, and logged at Warn once per distinct failure:
+		// allow_alter_system=off (PG17+) fails every attempt the same way. The next stopped
+		// start of this directory strips the target from the file either way.
 		a.resetTargetsRetryAt = time.Now().Add(time.Minute)
-		a.log.Warn("could not reset a finished restore's recovery target on the running server; copies taken from it inherit the target. Retrying in a minute", "settings", names, "err", err)
-		return
-	}
-	a.log.Warn("reset a finished restore's recovery target with ALTER SYSTEM: the server is out of recovery, and copies taken from it would inherit the target", "settings", names)
-}
-
-// dropStandbyModeRecoverySignalBeforePromote removes recovery.signal ahead of pg_ctl promote when
-// the running postmaster was started in standby mode (#406 review). In standby mode PostgreSQL
-// never reads recovery.signal (standby.signal wins) and on promotion unlinks only standby.signal,
-// so the file would survive the promote; until the post-promote drop runs, a crash would restart
-// promoted data into the old targeted recovery. Never in archive mode: there PostgreSQL unlinks
-// recovery.signal itself at the end of recovery and fails FATAL if it is gone. The mode comes from
-// the signal files at this agent's last start, not from disk now: Follow writes standby.signal
-// under a running archive-mode recovery without restarting it. Best effort: a failure leaves the
-// post-promote drop to remove it.
-func (a *agent) dropStandbyModeRecoverySignalBeforePromote() {
-	if !a.standbyModeAtStart.Load() {
-		return
-	}
-	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
-	if err := os.Remove(p); err != nil {
-		if !os.IsNotExist(err) {
-			a.log.Warn("could not remove recovery.signal before promoting a standby-mode restore; the post-promote drop retries", "path", p, "err", err)
+		msg := "could not reset a finished restore's recovery target on the running server; copies taken from it inherit the target until its next start. Retrying every minute"
+		if err.Error() != a.resetTargetsLastErr {
+			a.resetTargetsLastErr = err.Error()
+			a.log.Warn(msg, "settings", names, "err", err)
+		} else {
+			a.log.Debug(msg, "settings", names, "err", err)
 		}
 		return
 	}
-	a.log.Info("removed recovery.signal before promoting: standby.signal is present, so PostgreSQL would leave it behind", "path", p)
+	a.resetTargetsLastErr = ""
+	a.log.Warn("reset a finished restore's recovery target with ALTER SYSTEM: the server is out of recovery, and copies taken from it would inherit the target", "settings", names)
 }
 
 // dropServingRecoverySignal removes a recovery.signal from a node serving as primary (#406

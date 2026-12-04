@@ -137,9 +137,10 @@ func TestNativeFollowKeepsRecoverySignal(t *testing.T) {
 	}
 }
 
-// #406 review: a transient rewind failure must not decide a restore's fate, so a
-// recovery.signal moved aside for pg_rewind goes back when the rewind fails.
-func TestNativeRejoinForceRewindRestoresRecoverySignalOnFailure(t *testing.T) {
+// #406 review: once pg_rewind has run, a failed rewind may have half rewritten PGDATA; putting
+// the restore's recovery.signal back would send it into targeted recovery on mixed contents
+// instead of the re-clone backstop, so the file and its moved-aside marker both go.
+func TestNativeRejoinForceRewindDropsRecoverySignalAfterPgRewindRan(t *testing.T) {
 	fr := &fakeRunner{failOn: "--target-pgdata"}
 	n, dataDir := newTestNative(t, fr)
 	sig := filepath.Join(dataDir, "recovery.signal")
@@ -149,11 +150,11 @@ func TestNativeRejoinForceRewindRestoresRecoverySignalOnFailure(t *testing.T) {
 	if err := n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"}); err == nil {
 		t.Fatal("expected the rewind failure to surface")
 	}
-	if _, err := os.Stat(sig); err != nil {
-		t.Errorf("recovery.signal not restored after a failed rewind: %v", err)
+	if _, err := os.Stat(sig); !os.IsNotExist(err) {
+		t.Errorf("recovery.signal must not come back once pg_rewind ran, stat: %v", err)
 	}
 	if _, err := os.Stat(MovedRecoverySignalPath(dataDir)); !os.IsNotExist(err) {
-		t.Errorf("the moved-aside marker must go once the file is back, stat: %v", err)
+		t.Errorf("the moved-aside marker must go too, stat: %v", err)
 	}
 }
 

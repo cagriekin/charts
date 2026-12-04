@@ -731,9 +731,12 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	// review): pg_rewind's single-user crash recovery refuses standby.signal but honours
 	// recovery.signal, so a node that promoted out of a standby-mode restore would run targeted
 	// archive recovery to the stale target, end it on a new timeline, and the rewind would
-	// diverge. Put back on failure so a transient rewind failure never decides a restore's fate;
-	// after a successful rewind the directory is the leader's history, and the start path removes
-	// any recovery.signal under pg_rewind's backup_label.
+	// diverge. Put back on a failure before pg_rewind runs, so a transient failure never decides
+	// a restore's fate; once pg_rewind has run, the directory may be half rewritten, and putting
+	// the restore's signal back would send it into targeted recovery on mixed contents instead of
+	// the re-clone backstop (#406 review), so the signal and its marker go. After a successful
+	// rewind the directory is the leader's history, and the start path removes any
+	// recovery.signal under pg_rewind's backup_label.
 	//
 	// The in-process defer cannot cover a kill mid-rewind (pg_rewind runs for minutes), so a
 	// marker beside PGDATA records the move first, and boot puts the file back from it
@@ -761,11 +764,12 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		}
 		hadRecSig = true
 	}
+	rewindRan := false
 	defer func() {
 		if !hadRecSig {
 			return
 		}
-		if rerr != nil {
+		if rerr != nil && !rewindRan {
 			if werr := atomicfile.WriteString(recSig, "", 0o600); werr != nil {
 				rerr = fmt.Errorf("%w (and could not restore recovery.signal: %v; the agent restores it from %s on its next start)", rerr, werr, moved)
 				return
@@ -819,6 +823,7 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	}
 	// --source-server carries connect_timeout already; PGCONNECT_TIMEOUT (via runConn) is
 	// belt-and-braces so every peer-addressed command in this file is bounded the same way.
+	rewindRan = true
 	out, err := n.runConn(ctx, target, n.bin("pg_rewind"), append([]string{"--restore-target-wal"}, base...)...)
 	// --restore-target-wal is a REQUEST that pg_rewind refuses outright when the target has no
 	// restore_command, and it refuses before doing any work: `pg_rewind: error:

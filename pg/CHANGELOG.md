@@ -26,18 +26,18 @@
   restore record either in standby mode (`standby.signal` and a target, no `recovery.signal`) or
   from a standby's cold copy or snapshot looks exactly like a standby that inherited a target, so
   its target is removed; create `pg-ha-staged-restore` before its first start to keep it. A clone
-  or rewind drops the claim. A `recovery.signal` left behind by a restore that promoted in
-  standby mode is removed just before the agent promotes the node, and any node seen running out
-  of recovery drops it and the marker and resets the target with `ALTER SYSTEM RESET` (also while
-  the agent is paused: none of it changes the running server), so a restart cannot re-enter the old target and copies taken from the
-  primary, under any label, no longer inherit either; a rewind killed mid-way puts back the
-  `recovery.signal` it moved aside.
+  or rewind drops the claim. PostgreSQL ignores `recovery.signal` beside `standby.signal` and
+  leaves it behind when it promotes, so every standby-mode start removes it first; any node seen
+  running out of recovery drops it and the marker and resets the target with `ALTER SYSTEM RESET`
+  (also while the agent is paused: none of it changes the running server), so a restart cannot
+  re-enter the old target and copies taken from the primary, under any label, no longer inherit
+  either. A rewind killed mid-way, or one that failed before `pg_rewind` ran, puts back the
+  `recovery.signal` it moved aside; once `pg_rewind` has run, a failed rewind leaves it out.
   A `recovery.signal` with no stop target on primary data with no label and no restore record is
   treated as such a leftover too, once `postgres -C` shows no stop target in the effective
   configuration; a target set in `postgresql.conf` or an included file refuses the start instead.
-  The pre-promote removal follows the signal files present when the agent last started
-  PostgreSQL, not the files on disk at promote time. No file is edited while PostgreSQL is running, so a standby
-  already running with an inherited target keeps it until its next start.
+  No file is edited while PostgreSQL is running, so a standby already running with an inherited
+  target keeps it until its next start.
   **Upgrade note:** a primary that already carries the leftover of a restore promoted in standby
   mode (`recovery.signal` and a stop target, no restore record) is refused on its first start with
   the new image, with the fix in the log; remove `recovery.signal` from it before the rollout. A start refused over these files is retried by the
