@@ -121,9 +121,10 @@ func TestNativeFollowWritesConninfoAndStandbySignal(t *testing.T) {
 	}
 }
 
-// #406: a clone or rewind copies recovery.signal from a source that promoted out of a
-// standby-mode restore; a follower must not keep it.
-func TestNativeFollowRemovesCopiedRecoverySignal(t *testing.T) {
+// #406 review: Follow also repoints a running node that may be a restore still replaying
+// toward its target; removing its recovery.signal there would let the next start strip the
+// target and replay past it.
+func TestNativeFollowKeepsRecoverySignal(t *testing.T) {
 	n, dataDir := newTestNative(t, &fakeRunner{})
 	if err := os.WriteFile(filepath.Join(dataDir, "recovery.signal"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -131,8 +132,43 @@ func TestNativeFollowRemovesCopiedRecoverySignal(t *testing.T) {
 	if err := n.Follow(context.Background(), Conn{Host: "pg-0.headless", Port: 5432, User: "repmgr"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, "recovery.signal")); !os.IsNotExist(err) {
-		t.Fatalf("recovery.signal must be removed, stat: %v", err)
+	if _, err := os.Stat(filepath.Join(dataDir, "recovery.signal")); err != nil {
+		t.Fatalf("Follow must keep recovery.signal, stat: %v", err)
+	}
+}
+
+// #406: a clone or rewind copies recovery.signal from a source that promoted out of a
+// standby-mode restore; the copy is never a restore of this node, so it goes right after.
+func TestNativeCloneAndRewindDropCopiedRecoverySignal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tool string
+		run  func(n *Native) error
+	}{
+		{"clone", "pg_basebackup", func(n *Native) error {
+			return n.Clone(context.Background(), Conn{Host: "pg-0.h", Port: 5432, User: "repmgr"})
+		}},
+		{"rewind", "pg_rewind", func(n *Native) error {
+			return n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fr := &fakeRunner{}
+			n, dataDir := newTestNative(t, fr)
+			sig := filepath.Join(dataDir, "recovery.signal")
+			fr.onCall = func(name string, _ []string) {
+				if strings.HasSuffix(name, tc.tool) {
+					_ = os.MkdirAll(dataDir, 0o700)
+					_ = os.WriteFile(sig, nil, 0o600)
+				}
+			}
+			if err := tc.run(n); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(sig); !os.IsNotExist(err) {
+				t.Fatalf("copied recovery.signal must be removed after %s, stat: %v", tc.tool, err)
+			}
+		})
 	}
 }
 
@@ -151,7 +187,7 @@ func TestNativeCloneArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := fr.lastArgs()
-	for _, want := range []string{"-h pg-0.h", "-D " + dataDir, "-X stream", "--checkpoint=fast", "--no-password"} {
+	for _, want := range []string{"-h pg-0.h", "-D " + dataDir, "-X stream", "--checkpoint=fast", "--no-password", "--label=" + CloneLabel} {
 		if !strings.Contains(got, want) {
 			t.Errorf("pg_basebackup args %q missing %q", got, want)
 		}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cagriekin/pg-ha-agent/internal/mechanism"
 	"github.com/cagriekin/pg-ha-agent/internal/pgbackrest"
 	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
 )
@@ -188,13 +189,16 @@ func TestPrimaryStartClearsLeftoverRecoverySignal(t *testing.T) {
 	}
 }
 
-// pg_rewind (no LABEL line) and pg_basebackup copy recovery.signal from a source that promoted
-// out of a standby-mode restore and write their own backup_label. Killed before Follow removes
-// the copy, the next start must not read it as a restore in flight.
+// pg_rewind (no LABEL line) and the agent's clone copy recovery.signal from a source that
+// promoted out of a standby-mode restore and write their own backup_label. Killed before the
+// copy's signal is dropped, the next start must not read it as a restore in flight. A clone by an
+// agent from before mechanism.CloneLabel carries pg_basebackup's default label beside
+// standby.signal.
 func TestRewoundOrClonedCopyIsNotARestoreInFlight(t *testing.T) {
 	for name, label := range map[string]string{
-		"pg_rewind":     "START WAL LOCATION: 0/5000028 (file 000000030000000000000005)\nCHECKPOINT LOCATION: 0/5000060\nBACKUP METHOD: pg_rewind\n",
-		"pg_basebackup": "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n",
+		"pg_rewind":             "START WAL LOCATION: 0/5000028 (file 000000030000000000000005)\nCHECKPOINT LOCATION: 0/5000060\nBACKUP METHOD: pg_rewind\n",
+		"agent clone":           "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: " + mechanism.CloneLabel + "\n",
+		"earlier agent's clone": "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			pm := &fakePostmaster{}
@@ -306,6 +310,85 @@ func TestForeignRestoreLabelKeepsRecoveryTargets(t *testing.T) {
 	}
 	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
 		t.Fatal("a staged restore must keep its target and recovery.signal")
+	}
+}
+
+// #406 review: an operator's PITR restore from a plain pg_basebackup tarball carries
+// pg_basebackup's default label and no standby.signal; it is a restore, not the agent's clone.
+func TestOperatorBasebackupRestoreKeepsRecoveryTargets(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{leader: true})
+	writePGDATAFiles(t, a, "recovery.signal")
+	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n")
+	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+		t.Fatal("an operator's pg_basebackup restore must keep its target and recovery.signal")
+	}
+}
+
+// #406 review: a restore staged outside restore.sh (barman, wal-g) writes no restore record.
+// Its first start keeps the target by its label and leaves the staged-restore marker; restarted
+// mid-replay, the label is gone and StartLocal has asserted standby.signal, so the marker is what
+// keeps the target. A clone or a finished restore drops it.
+func TestUnrecordedRestoreRestartedMidReplayKeepsRecoveryTargets(t *testing.T) {
+	for _, state := range []string{"in archive recovery", "shut down in recovery"} {
+		t.Run(state, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{leader: true})
+			writePGDATAFiles(t, a, "recovery.signal")
+			writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: Barman backup main 20261204T090000\n")
+			obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("first start: %v", err)
+			}
+			if _, err := os.Stat(a.cfg.StagedRestorePath()); err != nil {
+				t.Fatalf("the first start must leave the staged-restore marker: %v", err)
+			}
+			// PostgreSQL renamed the label on start; the pod is killed mid-replay.
+			if err := os.Rename(filepath.Join(a.cfg.PGDATA, "backup_label"), filepath.Join(a.cfg.PGDATA, "backup_label.old")); err != nil {
+				t.Fatal(err)
+			}
+			fakeControlData(t, a, state)
+			pm.started = false
+			obs.Local.InRecovery = true
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("restart: %v", err)
+			}
+			if !pm.started {
+				t.Fatal("the restore must resume")
+			}
+			if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+				t.Fatal("an unrecorded restore restarted mid-replay must keep its target and recovery.signal")
+			}
+			a.dropRestoreRecord("test: the data directory was cloned")
+			if _, err := os.Stat(a.cfg.StagedRestorePath()); !os.IsNotExist(err) {
+				t.Fatalf("a clone must drop the staged-restore marker, stat: %v", err)
+			}
+		})
+	}
+}
+
+// Once the staged restore promoted, the marker goes with the leftover recovery.signal.
+func TestFinishedStagedRestoreDropsMarker(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{leader: true})
+	writePGDATAFiles(t, a, "recovery.signal")
+	fakeControlData(t, a, "in production")
+	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if _, err := os.Stat(a.cfg.StagedRestorePath()); !os.IsNotExist(err) {
+		t.Fatalf("a finished restore must drop the staged-restore marker, stat: %v", err)
+	}
+	if exists(t, a, "recovery.signal") || autoConfHasTargets(t, a) {
+		t.Fatal("a finished restore's leftovers must go")
 	}
 }
 

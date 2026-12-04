@@ -316,6 +316,7 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 // misleading record is not worth failing a completed clone over. The warning names the
 // path so an operator can remove it by hand.
 func (a *agent) dropRestoreRecord(why string) {
+	a.dropStagedRestore(why)
 	p := a.cfg.RestoreStatusPath()
 	if err := os.Remove(p); err != nil {
 		if os.IsNotExist(err) {

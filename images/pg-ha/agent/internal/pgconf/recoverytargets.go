@@ -28,10 +28,14 @@ var recoveryTargetRe = regexp.MustCompile(`(?i)^[ \t]*(recovery_target(?:_[a-z]+
 // The caller runs with the postmaster stopped, the same rule as RemoveRecoveryConfig: PostgreSQL
 // rewrites this file wholesale on ALTER SYSTEM. A missing file has nothing to remove.
 func RemoveRecoveryTargets(confPath string) ([]string, error) {
-	data, err := os.ReadFile(confPath)
+	fi, err := os.Stat(confPath)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", confPath, err)
+	}
+	data, err := os.ReadFile(confPath)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", confPath, err)
 	}
@@ -51,7 +55,9 @@ func RemoveRecoveryTargets(confPath string) ([]string, error) {
 		return nil, nil
 	}
 	content := strings.TrimRight(strings.Join(kept, "\n"), "\n") + "\n"
-	if err := atomicfile.Write(confPath, []byte(content), 0o600); err != nil {
+	// The file's own mode, not 0600: a cluster initialised with group access (initdb -g) keeps
+	// it 0640 for group readers such as a backup sidecar (#406 review).
+	if err := atomicfile.Write(confPath, []byte(content), fi.Mode().Perm()); err != nil {
 		return nil, fmt.Errorf("write %s: %w", confPath, err)
 	}
 	return removed, nil

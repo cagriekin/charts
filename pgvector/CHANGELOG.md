@@ -10,12 +10,17 @@
   honours the target in standby mode too, so a standby cloned from the restored primary stopped
   at its first newer commit and promoted itself, leaving a second writer and a standby that
   could not rewind or stream afterwards. The agent now removes every `recovery_target*` setting
-  before each PostgreSQL start unless a restore is still in flight: `recovery.signal` with a `backup_label` that is not the
-  agent's own clone or rewind, or `pg_control` in recovery on a volume whose pgBackRest restore
-  has not been adopted yet. A `recovery.signal` left behind by a restore that promoted in standby
-  mode is removed too, and a follower drops one copied from its clone or rewind source. Nothing
-  is edited while PostgreSQL is running. Each removal is logged. `restore_command` stays;
-  `recovery_target_timeline` is removed with the rest.
+  before each PostgreSQL start unless a restore is still in flight: `recovery.signal` with a
+  `backup_label` that is not the agent's own clone (which now carries its own label) or rewind,
+  or `pg_control` in recovery on a volume that still carries a restore claim (an unadopted
+  pgBackRest restore record, or a marker the agent leaves beside PGDATA when it keeps the target
+  of a restore staged with another tool). A clone or rewind drops the claim and any
+  `recovery.signal` it copied from its source; a `recovery.signal` left behind by a restore that
+  promoted in standby mode is removed too. Nothing is edited while PostgreSQL is running, so a
+  standby already running with an inherited target keeps it until its next start. Each removal
+  is logged. `restore_command` stays; `recovery_target_timeline` is removed with the rest. Takes
+  effect with the pg-ha image that carries the fix; `ha.image.tag` moves to it in the image
+  release.
 
 ## 2.9.0 - 2026-11-29
 

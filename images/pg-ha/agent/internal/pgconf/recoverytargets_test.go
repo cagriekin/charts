@@ -70,3 +70,24 @@ func TestRemoveRecoveryTargetsUnreadable(t *testing.T) {
 		t.Fatal("an unreadable auto.conf must be an error")
 	}
 }
+
+// #406 review: a cluster initialised with group access keeps auto.conf 0640 for group readers.
+func TestRemoveRecoveryTargetsKeepsFileMode(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "postgresql.auto.conf")
+	if err := os.WriteFile(p, []byte("recovery_target_time = '2026-12-04 09:34:25+00'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveRecoveryTargets(p); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o640 {
+		t.Fatalf("mode = %o, want 640", fi.Mode().Perm())
+	}
+}

@@ -250,6 +250,15 @@ func (c Config) RestoreStatusPath() string {
 	return filepath.Join(filepath.Dir(c.PGDATA), "pgbackrest-restore.status")
 }
 
+// StagedRestorePath marks a restore the agent first saw by its backup_label and kept the
+// recovery target for (#406 review). A restore staged outside restore.sh writes no
+// RestoreStatusPath record, and its label is gone after the first start, so without this marker
+// a restart mid-replay could not tell it from a standby that inherited recovery.signal. Beside
+// PGDATA for the same reason as the record: a clone must not copy it.
+func (c Config) StagedRestorePath() string {
+	return filepath.Join(filepath.Dir(c.PGDATA), "pg-ha-staged-restore")
+}
+
 // defaultControlAddr is the control API's listen address. Deliberately NOT the
 // metrics port: :9200 stays observe-only so a NetworkPolicy can admit scrapers
 // there without ever admitting them to a mutating surface.
