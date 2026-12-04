@@ -1620,9 +1620,7 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// the bound keeps a primary whose slots are all held by sessions stuck on hung storage
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
-	if promotablePeerPresent(o.Peers) {
-		a.health.peersPresent()
-	}
+	a.health.peerAvailable(promotablePeerPresent(o.Peers))
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
 	if d, ok := a.health.recoveryOverdue(now); ok {
 		a.log.Warn("single-node primary restarted by self-health has not accepted connections yet; not killing it again (that would discard its crash-recovery progress) -- check its storage if this persists", "since", d.Round(time.Second), "postmasterAlive", a.sup.Running())
@@ -5660,17 +5658,27 @@ func (h *selfHealthTracker) restarted(now time.Time) {
 	h.restartedAt, h.lastWarn = now, now
 }
 
-// peersPresent ends a restarted() disarm once the node has a peer that could promote
-// (promotablePeerPresent, #402 review). The disarm exists only because RestartLocal is the
-// single-node path with nobody to fail over to; once such a peer exists, a restarted primary that still has not
-// answered is wedged like any other, so the tracker re-arms from now and, one grace later,
-// reports it stuck so Decide releases the lease for failover. Without this it never re-armed
-// and the node held the lease serving nothing.
-func (h *selfHealthTracker) peersPresent() {
+// peerAvailable runs every tick while a restarted() disarm is pending (restartedAt set): with
+// a peer that could promote (promotablePeerPresent, #402 review) it re-arms the tracker, and
+// once that peer is gone again it goes back to the disarm. The disarm exists only because
+// RestartLocal is the single-node path with nobody to fail over to, so it must hold exactly
+// while there is still nobody: a standby that appears and then leaves before the grace runs
+// out would otherwise leave the tracker armed with no peers, and Decide would pick
+// RestartLocal again and SIGKILL the replay. While such a peer exists, a restarted primary
+// that still has not answered is wedged like any other, so the tracker re-arms from the
+// moment the peer appeared and, one grace later, reports it stuck so Decide releases the
+// lease for failover. Without the re-arm the node held the lease serving nothing.
+// restartedAt stays set throughout; the server answering (stuck with running) clears it.
+func (h *selfHealthTracker) peerAvailable(present bool) {
 	if h.restartedAt.IsZero() {
 		return
 	}
-	h.wasRunning, h.unhealthyAt, h.restartedAt = true, time.Time{}, time.Time{}
+	switch {
+	case present && !h.wasRunning:
+		h.wasRunning, h.unhealthyAt = true, time.Time{}
+	case !present:
+		h.wasRunning, h.unhealthyAt = false, time.Time{}
+	}
 }
 
 // promotablePeerPresent reports whether some peer could take over from this primary: a

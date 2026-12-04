@@ -100,17 +100,44 @@ func TestSelfHealthPeersRearmAfterRestart(t *testing.T) {
 	if h.stuck(true, false, t0.Add(time.Hour)) {
 		t.Fatal("single node: a restarted primary is never judged stuck")
 	}
-	h.peersPresent()
+	h.peerAvailable(true)
 	if h.stuck(true, false, t0.Add(time.Hour+time.Second)) {
 		t.Fatal("re-armed from now: not stuck before one grace")
 	}
+	h.peerAvailable(true) // still there next tick: the grace keeps running, not restarted
 	if !h.stuck(true, false, t0.Add(time.Hour+20*time.Second)) {
 		t.Fatal("peers present and unanswered past the grace: stuck")
 	}
 	var idle selfHealthTracker
-	idle.peersPresent()
+	idle.peerAvailable(true)
 	if idle.wasRunning {
-		t.Fatal("peersPresent must not arm a tracker that was never restarted")
+		t.Fatal("peerAvailable must not arm a tracker that was never restarted")
+	}
+}
+
+// A promotable standby that appears and leaves again before the grace runs out must put the
+// restarted primary back under the disarm: with no peers, a stuck verdict would make Decide
+// pick RestartLocal and kill the replay (#402 review).
+func TestSelfHealthPeerLeavesRestoresDisarm(t *testing.T) {
+	h := &selfHealthTracker{grace: 15 * time.Second}
+	t0 := time.Unix(2_000_000, 0)
+	h.stuck(true, true, t0)
+	h.restarted(t0.Add(time.Second))
+	h.peerAvailable(true)
+	h.stuck(true, false, t0.Add(2*time.Second))
+	h.peerAvailable(false)
+	if h.stuck(true, false, t0.Add(time.Hour)) {
+		t.Fatal("peer gone: the restarted primary is back under the disarm, never stuck")
+	}
+	if _, ok := h.recoveryOverdue(t0.Add(time.Hour)); !ok {
+		t.Fatal("still unanswered with the disarm restored: the overdue warning continues")
+	}
+	h.peerAvailable(true)
+	if h.stuck(true, false, t0.Add(time.Hour+time.Second)) {
+		t.Fatal("peer back: re-armed from scratch, not stuck before one grace")
+	}
+	if !h.stuck(true, false, t0.Add(time.Hour+20*time.Second)) {
+		t.Fatal("peer back and unanswered past a fresh grace: stuck")
 	}
 }
 
