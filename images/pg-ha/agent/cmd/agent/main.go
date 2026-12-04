@@ -364,8 +364,10 @@ type agent struct {
 	// postmaster); snap is the per-tick state the API serves, so a request costs no
 	// probes; pgbr reads the pgBackRest repository and the restore outcome file.
 	intents chan intentRequest
-	snap    atomic.Pointer[control.Snapshot]
-	pgbr    pgbackrest.Client
+	// lastTickAction is the previous tick's decision, for earnsFollowUp. Reconcile goroutine only.
+	lastTickAction reconcile.Action
+	snap           atomic.Pointer[control.Snapshot]
+	pgbr           pgbackrest.Client
 
 	// rehashedManagedUsers latches once the md5->scram managed-user re-hash has
 	// succeeded on this node as primary (#199). It runs once per process on the first
@@ -841,7 +843,8 @@ func (a *agent) boot(ctx context.Context) error {
 // followUpDelay and maxFollowUps bound the quick re-tick after a bootstrap step (#401). A fresh
 // node's bootstrap is a chain of one action per tick (initdb or clone, then start, then a tick
 // that observes the running postmaster and reports Ready), and each link used to wait out a
-// full ReconcileInterval. Only a SUCCESSFUL step earns a follow-up, and at most maxFollowUps in
+// full ReconcileInterval. Every link of initdb's chain earns a follow-up (see earnsFollowUp);
+// after a clone only the start does, and the tick after it keeps the interval. Only a SUCCESSFUL step earns a follow-up, and at most maxFollowUps in
 // a row, so a failing action retries at the normal interval and nothing counted in ticks
 // (standbyStallTicks) is shortened by more than that.
 const (
@@ -860,6 +863,15 @@ const (
 var followUpActions = map[reconcile.Action]bool{
 	reconcile.BootstrapInitdb: true,
 	reconcile.BootstrapClone:  true,
+}
+
+// earnsFollowUp reports whether a successful act decided as act earns a follow-up, given the
+// action the previous tick decided. Besides followUpActions, the StartLocal right after a
+// BootstrapInitdb does: that data was created by this node a tick ago as the lease holder, so
+// starting it makes the writer the initdb already made it, and no promote follows. Any other
+// StartLocal (a standby's data, which a holder promotes next) keeps the interval.
+func earnsFollowUp(act, prev reconcile.Action) bool {
+	return followUpActions[act] || (act == reconcile.StartLocal && prev == reconcile.BootstrapInitdb)
 }
 
 // nextTickDelay is how long the loop waits before the next tick, measured from the end of
@@ -1072,7 +1084,9 @@ func (a *agent) tick(ctx context.Context) bool {
 	if a.cfg.ControlEnabled {
 		a.publishSnapshot(ctx, obs, dec)
 	}
-	return err == nil && followUpActions[dec.Action]
+	prev := a.lastTickAction
+	a.lastTickAction = dec.Action
+	return err == nil && earnsFollowUp(dec.Action, prev)
 }
 
 // localRestoredAt returns the FinishedAt of the last SUCCESSFUL restore on this volume, or ""

@@ -577,11 +577,13 @@ func (n *Native) rewindSyncMethodArgs(ctx context.Context, source Conn) []string
 }
 
 // sourceTablespaceOIDs lists the OIDs of source's tablespaces besides pg_default and
-// pg_global (the names of their pg_tblspc links). Bounded like ensureSlotOnUpstream, and with
-// --no-psqlrc for the same reason. Any line that is not an OID is an error, so garbage never
-// reads as "no tablespaces".
+// pg_global (the names of their pg_tblspc links). With --no-psqlrc like ensureSlotOnUpstream,
+// but on a much shorter budget (tablespaceQueryTimeout): it only picks between two durable
+// flush methods, and it runs under opMu before a rewind, so a slow source must cost a few
+// seconds and a per-file fsync, not slotEnsureTimeout. Any line that is not an OID is an error,
+// so garbage never reads as "no tablespaces".
 func (n *Native) sourceTablespaceOIDs(ctx context.Context, source Conn) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, slotEnsureTimeout)
+	ctx, cancel := context.WithTimeout(ctx, tablespaceQueryTimeout)
 	defer cancel()
 	out, err := n.runConn(ctx, source, n.bin("psql"),
 		"--no-psqlrc",
@@ -611,6 +613,9 @@ func (n *Native) sourceTablespaceOIDs(ctx context.Context, source Conn) ([]strin
 // merely slow upstream is not failed (the connect bound is the tighter one at 10s) but far
 // inside the ~115s in which the liveness probe would kill the agent.
 const slotEnsureTimeout = 30 * time.Second
+
+// tablespaceQueryTimeout bounds sourceTablespaceOIDs; on expiry the caller keeps fsync.
+const tablespaceQueryTimeout = 5 * time.Second
 
 // ensureSlotOnUpstream idempotently creates THIS node's slot on the upstream before a
 // clone (#289).

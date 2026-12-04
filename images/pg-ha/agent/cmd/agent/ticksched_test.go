@@ -62,6 +62,28 @@ func TestFollowUpActionsExcludeSteadyState(t *testing.T) {
 	}
 }
 
+// Only the start of data this node just initdb'd extends the chain; a start after a clone, or
+// any other StartLocal, is the step before a possible promote and keeps the interval.
+func TestEarnsFollowUp(t *testing.T) {
+	cases := []struct {
+		act, prev reconcile.Action
+		want      bool
+	}{
+		{reconcile.BootstrapInitdb, reconcile.Wait, true},
+		{reconcile.BootstrapClone, reconcile.Wait, true},
+		{reconcile.StartLocal, reconcile.BootstrapInitdb, true},
+		{reconcile.StartLocal, reconcile.BootstrapClone, false},
+		{reconcile.StartLocal, reconcile.Follow, false},
+		{reconcile.Promote, reconcile.StartLocal, false},
+		{reconcile.StartRecovery, reconcile.BootstrapInitdb, false},
+	}
+	for _, tc := range cases {
+		if got := earnsFollowUp(tc.act, tc.prev); got != tc.want {
+			t.Errorf("earnsFollowUp(%s, prev %s) = %v, want %v", tc.act, tc.prev, got, tc.want)
+		}
+	}
+}
+
 // A forced restart disarms the tracker (#402 review): crash recovery longer than one grace
 // is a startup and must not be killed; the tracker re-arms once the server answers again.
 func TestSelfHealthRestartTreatsRecoveryAsStartup(t *testing.T) {

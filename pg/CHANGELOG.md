@@ -31,8 +31,8 @@
     (local-path, hostPath, KinD/k3s) it also waits for other pods' writes, so the speedup is
     largest on dedicated block-device volumes. Takes effect with the next pg-ha image.
   - The agent reconciles as soon as it boots and its first lease election attempt has
-    settled (at most one `reconcileInterval`), and re-checks 1s after a successful `initdb` or
-    clone instead of waiting a full `reconcileInterval`. Start, promote, rejoin and restart keep
+    settled (at most one `reconcileInterval`), and re-checks 1s after a successful `initdb`, the
+    start that follows it, or a clone, instead of waiting a full `reconcileInterval`. Start, promote, rejoin and restart keep
     the `reconcileInterval` cadence, so failover timing and the old primary's fencing margin are
     unchanged. Takes effect with the next pg-ha image.
   - `postgresql.startupProbe.periodSeconds` 10 -> 2, `timeoutSeconds` 5 -> 2 and
