@@ -8,7 +8,9 @@
   waiting rather than working:
   - The pg-ha image's `initdb` flushes with one `syncfs` instead of an fsync per file
     (`--sync-method=syncfs`; 10.1s -> 0.8s measured), and so do the agent's `pg_basebackup`
-    clones and `pg_rewind`. Durability is unchanged. Takes effect with the next pg-ha image.
+    clones and `pg_rewind`. Durability is unchanged: on a node kernel older than Linux 5.8
+    (where `syncfs` does not report write errors), or with `pg_wal` on its own mount, they keep
+    the per-file fsync. Takes effect with the next pg-ha image.
   - The agent reconciles as soon as it boots and the moment it acquires the lease, and
     re-checks 1s after a successful state change (initdb, start, clone, promote) instead of
     waiting a full `reconcileInterval` each time. Takes effect with the next pg-ha image.

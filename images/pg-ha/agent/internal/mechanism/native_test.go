@@ -14,6 +14,7 @@ import (
 // postgresql.conf, mirroring what the chart's initdb step always leaves behind.
 func newTestNative(t *testing.T, fr *fakeRunner) (*Native, string) {
 	t.Helper()
+	pinKernelRelease(t, "6.1.0-18-amd64", nil)
 	dataDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dataDir, "postgresql.conf"), []byte("# initial\n"), 0o600); err != nil {
 		t.Fatal(err)

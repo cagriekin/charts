@@ -1,0 +1,99 @@
+package mechanism
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+// syncMethodSyncfs makes pg_basebackup and pg_rewind flush the data directory with one
+// syncfs(2) of its filesystem instead of an fsync per file (PostgreSQL 17+, #401; this image
+// publishes 17 and 18). A fraction of the time on a fresh or large data directory --
+// measured on initdb, which shares the mechanism: 10.1s per-file vs 0.8s. syncfs flushes the
+// WHOLE filesystem, so on a volume shared with other busy writers it also waits for their
+// dirty pages; a PVC is normally its own filesystem.
+//
+// It is only as durable as fsync under two conditions, checked per call by syncMethodArgs
+// (#402 review). Any doubt selects PostgreSQL's default per-file fsync: slower, never less
+// durable, so failing towards it hides no error.
+const syncMethodSyncfs = "--sync-method=syncfs"
+
+// kernelRelease reads the running kernel's release string. A var so tests pin it.
+var kernelRelease = func() (string, error) {
+	b, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	return strings.TrimSpace(string(b)), err
+}
+
+// syncMethodArgs is the --sync-method flag for a pg_basebackup/pg_rewind of dataDir:
+// syncfs when it is as durable as fsync there, otherwise none (PostgreSQL's fsync default).
+//   - Linux before 5.8 does not report writeback errors through syncfs(2), so a failed write
+//     during the flush would let the tool exit 0 over a torn data directory (PostgreSQL
+//     documents the same caveat for recovery_init_sync_method).
+//   - syncfs flushes the data directory's filesystem, the tablespaces', and pg_wal's only
+//     when pg_wal is a symlink. A separate filesystem mounted directly AT dataDir/pg_wal
+//     (postgresql.extraVolumeMounts allows it) would be skipped; fsync walks into it.
+func syncMethodArgs(dataDir string) []string {
+	rel, err := kernelRelease()
+	if err != nil || !kernelSyncfsReportsErrors(rel) {
+		return nil
+	}
+	if walOnSeparateMount(dataDir) {
+		return nil
+	}
+	return []string{syncMethodSyncfs}
+}
+
+// kernelSyncfsReportsErrors reports whether a kernel release string ("6.1.0-18-amd64",
+// "5.8.0") is 5.8 or later. Unparseable is false.
+func kernelSyncfsReportsErrors(release string) bool {
+	parts := strings.SplitN(release, ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return false
+	}
+	minorDigits := parts[1]
+	for i, r := range minorDigits {
+		if r < '0' || r > '9' {
+			minorDigits = minorDigits[:i]
+			break
+		}
+	}
+	minor, err := strconv.Atoi(minorDigits)
+	if err != nil {
+		return false
+	}
+	return major > 5 || (major == 5 && minor >= 8)
+}
+
+// walOnSeparateMount reports whether dataDir/pg_wal is a real directory on a different
+// device from dataDir. A symlink is fine (syncfs follows it); an absent pg_wal (a clone
+// target before pg_basebackup creates it) is not a mount. A stat error other than absence
+// counts as separate, the fsync side.
+func walOnSeparateMount(dataDir string) bool {
+	wal := filepath.Join(dataDir, "pg_wal")
+	li, err := os.Lstat(wal)
+	if os.IsNotExist(err) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	if li.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	di, err := os.Stat(dataDir)
+	if err != nil {
+		return true
+	}
+	ws, ok1 := li.Sys().(*syscall.Stat_t)
+	ds, ok2 := di.Sys().(*syscall.Stat_t)
+	if !ok1 || !ok2 {
+		return true
+	}
+	return ws.Dev != ds.Dev
+}

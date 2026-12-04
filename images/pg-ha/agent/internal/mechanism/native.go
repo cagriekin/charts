@@ -14,14 +14,6 @@ import (
 	"github.com/cagriekin/pg-ha-agent/internal/process"
 )
 
-// syncMethodSyncfs makes pg_basebackup and pg_rewind flush the data directory with one
-// syncfs(2) of its filesystem instead of an fsync per file (PostgreSQL 17+, #401; this image
-// publishes 17 and 18). Same durability, a fraction of the time on a fresh or large data
-// directory -- measured on initdb, which shares the mechanism: 10.1s per-file vs 0.8s.
-// syncfs flushes the WHOLE filesystem, so on a volume shared with other busy writers it
-// also waits for their dirty pages; a PVC is normally its own filesystem.
-const syncMethodSyncfs = "--sync-method=syncfs"
-
 // Native drives PostgreSQL's own tools as the HA mechanism instead of the repmgr CLI
 // (#287): pg_ctl promote, pg_basebackup, pg_rewind, and primary_conninfo + standby.signal.
 //
@@ -518,8 +510,8 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 		"-X", "stream",
 		"--checkpoint=fast",
 		"--no-password",
-		syncMethodSyncfs,
 	}
+	args = append(args, syncMethodArgs(n.DataDir)...)
 	if n.SlotName != "" {
 		args = append(args, "--slot", n.SlotName)
 	}
@@ -738,8 +730,8 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		"--target-pgdata=" + n.DataDir,
 		"--source-server=" + target.conninfo(),
 		"--progress",
-		syncMethodSyncfs,
 	}
+	base = append(base, syncMethodArgs(n.DataDir)...)
 	// --source-server carries connect_timeout already; PGCONNECT_TIMEOUT (via runConn) is
 	// belt-and-braces so every peer-addressed command in this file is bounded the same way.
 	out, err := n.runConn(ctx, target, n.bin("pg_rewind"), append([]string{"--restore-target-wal"}, base...)...)

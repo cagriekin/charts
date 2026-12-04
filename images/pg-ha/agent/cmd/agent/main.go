@@ -632,6 +632,12 @@ func (a *agent) run() {
 	next := time.NewTimer(0)
 	defer next.Stop()
 	followUps := 0
+	// A kick queued while boot ran (OnAcquired fires during it) is already covered by the
+	// immediate first tick; left in the channel it would force a second tick right after.
+	select {
+	case <-a.kick:
+	default:
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -839,14 +845,6 @@ func (a *agent) boot(ctx context.Context) error {
 	return nil
 }
 
-// Every SQL statement the agent sends goes through a.prober on THIS goroutine -- observe, the
-// durable-timeline check, act() under opMu, the topology pass, the snapshot's replay read, and
-// the intents the control API queues -- except the peer-probe fan-out in observe(), which runs
-// one goroutine per peer on distinct cache keys and is joined before anything else probes. So
-// no two statements ever contend for one cached session today; the transport is nonetheless
-// built so that a future caller on another goroutine could only ever queue a read behind a
-// read, never behind a long write (#371). Keep it that way: a probe added to a control handler
-// or a background ticker is fine, a cached write path is not.
 // followUpDelay and maxFollowUps bound the quick re-tick after a state change (#401). Bootstrap
 // is a chain of one action per tick (initdb, then start, then a tick that observes the
 // running postmaster and reports Ready), and each link used to wait out a full
@@ -895,6 +893,15 @@ func (a *agent) requestTick() {
 	}
 }
 
+// Every SQL statement the agent sends goes through a.prober on THIS goroutine -- observe, the
+// durable-timeline check, act() under opMu, the topology pass, the snapshot's replay read, and
+// the intents the control API queues -- except the peer-probe fan-out in observe(), which runs
+// one goroutine per peer on distinct cache keys and is joined before anything else probes. So
+// no two statements ever contend for one cached session today; the transport is nonetheless
+// built so that a future caller on another goroutine could only ever queue a read behind a
+// read, never behind a long write (#371). Keep it that way: a probe added to a control handler
+// or a background ticker is fine, a cached write path is not.
+//
 // tick runs one reconcile pass. It reports whether it completed a state change that the
 // next tick should observe soon (followUpActions).
 func (a *agent) tick(ctx context.Context) bool {

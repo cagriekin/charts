@@ -30,11 +30,28 @@ else
   ok "#298: initdb requests no md5 host auth"
 fi
 # initdb flushes with one syncfs, not an fsync per file (10.1s -> 0.8s on the bootstrap path).
-if grep -qE 'initdb -D .*--sync-method=syncfs' "${ROOT}/entrypoint.sh"; then
-  ok "initdb uses --sync-method=syncfs"
+if grep -qE 'initdb -D .*\$sync_flag' "${ROOT}/entrypoint.sh" \
+   && grep -qE 'sync_flag=\$\(sync_method_flag "\$PGDATA" "\$\(uname -r\)"\)' "${ROOT}/entrypoint.sh"; then
+  ok "initdb takes its --sync-method from sync_method_flag"
 else
-  bad "initdb does not use --sync-method=syncfs" "$(grep -n 'initdb -D' "${ROOT}/entrypoint.sh")"
+  bad "initdb does not use sync_method_flag" "$(grep -n 'initdb -D' "${ROOT}/entrypoint.sh")"
 fi
+# #402 review: syncfs only on kernels >= 5.8 (earlier ones drop writeback errors) and only
+# when pg_wal is not its own mount; anything unparseable keeps the fsync default.
+smf_dir=$(mktemp -d)
+mkdir "${smf_dir}/pg_wal"
+for case_ in "6.1.0-18-amd64:--sync-method=syncfs" "5.8.0:--sync-method=syncfs" "5.10rc1:--sync-method=syncfs" \
+             "7.1.8-arch1-3:--sync-method=syncfs" "5.7.19:" "4.18.0-553.el8_10.x86_64:" "3.10.0:" \
+             ":" "5:" "x.y.z:" "5.x:"; do
+  rel="${case_%%:*}"; want="${case_#*:}"
+  got=$(bash -c 'source "$1"; sync_method_flag "$2" "$3"' _ "${ROOT}/pg-common.sh" "$smf_dir" "$rel")
+  if [ "$got" = "$want" ]; then
+    ok "sync_method_flag kernel '${rel}' -> '${want}'"
+  else
+    bad "sync_method_flag kernel '${rel}'" "want '${want}', got '${got}'"
+  fi
+done
+rm -rf "${smf_dir}"
 
 # The per-statement SET is kept as belt-and-braces even though it now agrees with the default:
 # pg_hba requires

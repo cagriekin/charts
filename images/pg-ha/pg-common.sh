@@ -30,3 +30,30 @@ require_pg_bindir() {
     echo "       The image tag decides the major: set the chart's image majorVersion (and postgresql.majorVersion) to ${installed:-the bundled major}, or point the image tag at one built for ${PG_MAJOR} (e.g. a -pg${PG_MAJOR} tag)." >&2
     return 1
 }
+
+# Prints the --sync-method flag for a flush of the data directory <pgdata> on a kernel whose
+# release is <kernel-release> (`uname -r`): `--sync-method=syncfs` when one syncfs(2) is as
+# durable as an fsync per file there (#401), nothing (PostgreSQL's fsync default) otherwise.
+# Mirrors the agent's syncMethodArgs (#402 review):
+#   - Linux before 5.8 does not report writeback errors through syncfs(2), so a failed write
+#     would let the tool exit 0 over a torn directory.
+#   - syncfs reaches pg_wal only through a symlink; a separate filesystem mounted directly at
+#     <pgdata>/pg_wal would be skipped.
+# Anything unparseable selects fsync: slower, never less durable.
+sync_method_flag() {
+    local pgdata="$1" release="$2" major minor rest
+    major="${release%%.*}"
+    rest="${release#*.}"
+    [ "$rest" != "$release" ] || return 0
+    minor="${rest%%[!0-9]*}"
+    case "$major" in ''|*[!0-9]*) return 0 ;; esac
+    [ -n "$minor" ] || return 0
+    if [ "$major" -lt 5 ] || { [ "$major" -eq 5 ] && [ "$minor" -lt 8 ]; }; then
+        return 0
+    fi
+    if [ -d "$pgdata/pg_wal" ] && [ ! -L "$pgdata/pg_wal" ] \
+        && [ "$(stat -c %d "$pgdata" 2>/dev/null)" != "$(stat -c %d "$pgdata/pg_wal" 2>/dev/null)" ]; then
+        return 0
+    fi
+    echo "--sync-method=syncfs"
+}
