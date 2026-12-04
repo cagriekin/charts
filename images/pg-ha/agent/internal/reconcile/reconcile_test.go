@@ -852,13 +852,13 @@ func TestDecideReclonesAStandbyThatKeepsFailingToStart(t *testing.T) {
 // clone that fails the same way starts again (and pages) rather than re-cloning in a loop.
 func TestDecideDoesNotRecloneWhileAKeptCopyExists(t *testing.T) {
 	o := Observation{
-		LeaderIdentity:          "pg-0",
-		Local:                   LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
-		Peers:                   []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
-		StandbyUnstartable:      true,
-		UnstartableRecloneSpent: true,
+		LeaderIdentity:            "pg-0",
+		Local:                     LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
+		Peers:                     []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
+		StandbyUnstartable:        true,
+		UnstartableRecloneBlocked: true,
 	}
-	if d := Decide(o); d.Action != StartLocal || !strings.Contains(d.Reason, "operator action needed") {
+	if d := Decide(o); d.Action != StartLocal || !strings.Contains(d.Reason, "operator action may be needed") {
 		t.Fatalf("got %v (%s), want StartLocal naming operator action", d.Action, d.Reason)
 	}
 }

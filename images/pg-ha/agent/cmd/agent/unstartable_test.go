@@ -51,7 +51,7 @@ func TestStandbyStartsThatDieOnTheirDataRaiseStandbyUnstartable(t *testing.T) {
 		}
 	}
 	o := failStart(t, a, pm)
-	if !o.StandbyUnstartable || o.UnstartableRecloneSpent {
+	if !o.StandbyUnstartable || o.UnstartableRecloneBlocked {
 		t.Fatalf("want unstartable and not spent after %d failed starts, got %+v", standbyStartFailureLimit, o)
 	}
 	a.publishStandbyUnstartable()
@@ -152,7 +152,7 @@ func TestAnUnreadableParentSpendsTheReclone(t *testing.T) {
 	a.standbyStartFailures = standbyStartFailureLimit
 	o := stoppedStandby
 	a.observeStandbyStartFailures(&o, false)
-	if !o.StandbyUnstartable || !o.UnstartableRecloneSpent {
+	if !o.StandbyUnstartable || !o.UnstartableRecloneBlocked {
 		t.Fatalf("want unstartable and spent, got %+v", o)
 	}
 }
@@ -216,7 +216,7 @@ func TestRecloneLocalKeepsTheOldCopyAndSpendsTheBudget(t *testing.T) {
 	a.standbyStartFailures = standbyStartFailureLimit
 	o := stoppedStandby
 	a.observeStandbyStartFailures(&o, false)
-	if !o.UnstartableRecloneSpent {
+	if !o.UnstartableRecloneBlocked {
 		t.Fatal("a kept copy must spend the re-clone")
 	}
 }
@@ -260,7 +260,63 @@ func TestRecloneLocalRefusals(t *testing.T) {
 			if kept, _ := a.keptUnstartableCopies(); len(kept) != 0 {
 				t.Fatalf("must not move PGDATA aside, got %v", kept)
 			}
+			// A transient holder change retries next tick; a refusal falls through to the
+			// ordinary start arms until the next failed start.
+			if want := name != "holder changed"; a.unstartableRecloneRefused != want {
+				t.Fatalf("refused=%v, want %v", a.unstartableRecloneRefused, want)
+			}
 		})
+	}
+}
+
+// A refused re-clone blocks RecloneLocal only until the next counted failed start, so Decide
+// returns to StartLocal/RejoinForward in between instead of re-choosing RecloneLocal every tick.
+func TestARefusedRecloneFallsThroughUntilTheNextFailedStart(t *testing.T) {
+	pm := &fakePostmaster{outputTail: recoveryPanicTail}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	for i := 0; i < standbyStartFailureLimit; i++ {
+		failStart(t, a, pm)
+	}
+	a.unstartableRecloneRefused = true
+	o := stoppedStandby
+	a.observeStandbyStartFailures(&o, false)
+	if !o.StandbyUnstartable || !o.UnstartableRecloneBlocked {
+		t.Fatalf("a refused re-clone must block RecloneLocal, got %+v", o)
+	}
+	if o := failStart(t, a, pm); !o.StandbyUnstartable || o.UnstartableRecloneBlocked {
+		t.Fatalf("the next failed start must re-arm the re-clone, got %+v", o)
+	}
+}
+
+// Data this agent has seen in primary state is never re-cloned automatically, even once its control
+// file reads "in archive recovery" after a read-only start; a completed clone forgets it.
+func TestPrimaryHistoryBlocksTheReclone(t *testing.T) {
+	pm := &fakePostmaster{outputTail: recoveryPanicTail}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	primary := reconcile.Observation{Local: reconcile.LocalState{HasData: true}}
+	a.observeStandbyStartFailures(&primary, false)
+	var o reconcile.Observation
+	for i := 0; i < standbyStartFailureLimit; i++ {
+		o = failStart(t, a, pm)
+	}
+	if !o.StandbyUnstartable || !o.UnstartableRecloneBlocked {
+		t.Fatalf("primary history must block the re-clone, got %+v", o)
+	}
+	a.cloneCompleted()
+	if a.localPrimaryHistory {
+		t.Fatal("a completed clone must forget the primary history")
+	}
+}
+
+// Every kept copy is published, so an automatic re-clone always pages after the fact.
+func TestKeptCopiesArePublished(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	if err := os.MkdirAll(a.unstartableCopyPrefix()+"20261201T000000Z", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a.publishStandbyUnstartable()
+	if !strings.Contains(metricsText(a.metr), "pg_ha_agent_unstartable_copies_kept 1") {
+		t.Fatal("a kept copy must be published")
 	}
 }
 
@@ -273,7 +329,9 @@ func TestDataUnrecoverableEvidence(t *testing.T) {
 		{"[44] PANIC:  invalid checkpoint record", true},
 		{"[44] PANIC:  WAL contains references to invalid pages", true},
 		{"[44] PANIC:  could not find redo location 0/5000028 referenced by checkpoint record at 0/5000060", true},
-		{"[44] PANIC:  unexpected timeline ID 4 (after 3) in checkpoint record", true},
+		{"[44] PANIC:  XX000: could not locate a valid checkpoint record at 0/5000060", true},
+		{"[44] PANIC:  unexpected timeline ID 4 (after 3) in checkpoint record", false},
+		{"[44] LOG:  statement: SELECT 'PANIC:  could not locate a valid checkpoint record'", false},
 		{"[41] LOG:  startup process (PID 44) was terminated by signal 6: Aborted", false},
 		{"[44] PANIC:  could not write to file \"global/pg_control\": No space left on device (checkpoint record)", false},
 		{"[44] FATAL:  could not locate required checkpoint record at 0/5000060", false},

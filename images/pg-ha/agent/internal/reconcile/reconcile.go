@@ -189,11 +189,14 @@ type Observation struct {
 	// points. Nothing else sees it: there is no newer-timeline peer, StandbyStalled needs a
 	// running standby, and pg_rewind compares timelines and reports nothing to rewind.
 	StandbyUnstartable bool
-	// UnstartableRecloneSpent: a copy kept by an earlier automatic re-clone is still beside
-	// PGDATA (or that could not be checked). The re-clone keeps the old data rather than deleting
-	// it, so one kept copy is the budget: another waits until an operator has looked at it and
-	// removed it, and a fresh clone that fails the same way pages instead of re-cloning in a loop.
-	UnstartableRecloneSpent bool
+	// UnstartableRecloneBlocked: the automatic re-clone must not run this episode, so Decide falls
+	// through to the ordinary rejoin/start arms. Set when a copy kept by an earlier automatic
+	// re-clone is still beside PGDATA (or that could not be checked) -- one kept copy is the
+	// budget, so a fresh clone that fails the same way pages instead of re-cloning in a loop --
+	// when this agent has seen the data in primary state (an old primary's WAL can hold
+	// acknowledged commits), or when the last re-clone attempt was refused (until the next failed
+	// start, so refusals interleave with start retries instead of blocking them).
+	UnstartableRecloneBlocked bool
 	// PeersPending is set by the agent only during the cold-boot window (shortly
 	// after agent start) while some peer is not yet SQL-reachable. The holder waits
 	// rather than promoting/resuming, so the most-advanced election runs against
@@ -563,7 +566,7 @@ func Decide(o Observation) Decision {
 		// clients, so it is never re-cloned automatically; its failed starts are counted and page.
 		// The lease holder only, for BootstrapClone's reason: a read-write node that is not the
 		// leader is an old primary about to be fenced.
-		if o.StandbyUnstartable && o.Local.InRecovery && !o.UnstartableRecloneSpent {
+		if o.StandbyUnstartable && o.Local.InRecovery && !o.UnstartableRecloneBlocked {
 			if p := primaryNamed(o, o.LeaderIdentity); p != nil {
 				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline); re-clone from the lease holder, keeping the old copy beside PGDATA")
 			}
@@ -596,7 +599,7 @@ func Decide(o Observation) Decision {
 			return d(Wait, "", "stopped primary-state data, no leader yet; wait to acquire the lease (with no holder there is no election to be observable for, and starting read-only would only delay resuming read-write)")
 		}
 		if o.StandbyUnstartable {
-			return d(StartLocal, "", "standby-state data keeps failing to start and is not being re-cloned (a kept copy from an earlier re-clone is still beside PGDATA, or no leader is reachable); starting again -- operator action needed")
+			return d(StartLocal, "", "standby-state data keeps failing to start and is not being re-cloned (a kept copy from an earlier re-clone, primary history, a refused re-clone, or no reachable leader); starting again -- operator action may be needed")
 		}
 		return d(StartLocal, "", "standby-state data, stopped: start as a standby")
 	}

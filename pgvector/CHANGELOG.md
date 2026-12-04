@@ -16,7 +16,9 @@
   automatically. A bad setting, an OOM kill, a full or failing volume, or a start while the agent
   is paused never counts. Whenever such a node keeps failing and is not being re-cloned, the
   agent sets `pg_ha_agent_standby_unstartable`, which the new `PGHAStandbyUnstartable` rule pages
-  on. Needs a pg-ha image with the fix.
+  on. Every kept copy also sets `pg_ha_agent_unstartable_copies_kept`, paged by the new
+  `PGHAUnstartableCopyKept` rule, so each automatic re-clone is reviewed. Needs a pg-ha image with
+  the fix.
 
 ## 2.9.0 - 2026-11-29
 

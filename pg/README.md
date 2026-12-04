@@ -1495,10 +1495,19 @@ directory aside to `<PGDATA>.unstartable-<timestamp>` on the same volume and kee
 copy exists no further automatic re-clone runs, and primary-state data is never re-cloned
 automatically. So the rule fires for an old primary's data, a fresh clone that fails the same
 way, a re-clone refused for lack of space for the second copy or one that failed (its retried
-clone keeps the rule firing), or no reachable lease holder. The agent's log says which. Before deleting anything, confirm the leader has
-everything the volume holds: an old primary's WAL past its last checkpoint, or the kept copy, can
-hold commits acknowledged to clients. Remove the kept copy once checked.
-Fed by `pg_ha_agent_standby_unstartable`.
+clone keeps the rule firing), or no reachable lease holder. The agent's log says which. A refused
+re-clone is retried after the next failed start; in between the agent keeps starting (or
+rejoining) the node. Before deleting anything, confirm the leader has everything the volume holds:
+an old primary's WAL past its last checkpoint, or the kept copy, can hold commits acknowledged to
+clients. Remove the kept copy once checked. Fed by `pg_ha_agent_standby_unstartable` (read with
+`max_over_time` over 10m, so a start that serves briefly and then fails does not reset the hold).
+
+"Primary-state data" means data this agent has seen in primary state since its last clone. An
+agent restart forgets that, so an old primary started read-only whose control file already reads
+"in archive recovery" can be re-cloned; its data is kept, never deleted. `PGHAUnstartableCopyKept`
+(warning, 5m, fed by `pg_ha_agent_unstartable_copies_kept`) fires for every kept copy, so each
+automatic re-clone is reviewed. The kept copy also sits under the data mount the init container
+`chown -R`s on every pod start, which slows that step for a large copy until it is removed.
 
 The bundled `PrometheusRule` covers leadership/fencing health only; row-level **replication lag** alerts come from the PostgreSQL exporter (`prometheusExporter.enabled`).
 
