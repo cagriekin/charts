@@ -33,11 +33,13 @@ spec:
   endpoints:
     - port: agent-metrics
       path: /metrics
-      {{- /* Empty, "0" or null leaves the field to Prometheus's global default, so it is
-             omitted: an unquoted 0 would render as a YAML integer the CRD rejects (#408). */}}
+      {{- /* Any zero duration (empty, 0, "0", "0s", "0m", "0ms") or null leaves the field to
+             Prometheus's global default, so it is omitted -- the same reading pg.agentScrapeMs
+             gives it, so the rule's window and the scrape agree. An unquoted 0 would also
+             render as a YAML integer the CRD rejects (#408). */}}
       {{- range $k := list "interval" "scrapeTimeout" }}
       {{- $v := index $.Values.ha.agent.monitoring.serviceMonitor $k | default "" | toString | trim }}
-      {{- if not (has $v (list "" "0")) }}
+      {{- if gt (include "pg.promDurationMs" (dict "key" (printf "ha.agent.monitoring.serviceMonitor.%s" $k) "value" $v) | atoi) 0 }}
       {{ $k }}: {{ $v | quote }}
       {{- end }}
       {{- end }}

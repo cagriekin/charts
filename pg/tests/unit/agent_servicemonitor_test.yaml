@@ -71,3 +71,27 @@ tests:
           path: spec.endpoints[0].interval
       - notExists:
           path: spec.endpoints[0].scrapeTimeout
+
+  # Any zero duration is the same "unset" pg.agentScrapeMs reads, so the ServiceMonitor and the
+  # rule's window agree (#408).
+  - it: zero durations with units are omitted
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 0s
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: 0ms
+    asserts:
+      - notExists:
+          path: spec.endpoints[0].interval
+      - notExists:
+          path: spec.endpoints[0].scrapeTimeout
+
+  - it: an unquoted 0 passes the schema and is omitted
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 0
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: 0
+    asserts:
+      - notExists:
+          path: spec.endpoints[0].interval
+      - notExists:
+          path: spec.endpoints[0].scrapeTimeout

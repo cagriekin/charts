@@ -353,14 +353,18 @@
                   "type": "object",
                   "properties": {
                     "interval": {
-                      "type": ["string", "null"],
+                      "type": ["string", "null", "integer"],
+                      "minimum": 0,
+                      "maximum": 0,
                       "pattern": "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$",
-                      "description": "Agent ServiceMonitor scrape interval, a Prometheus duration (units y w d h m s ms, in that order). Empty, \"0\" or null leaves it to Prometheus's global default. Longer than 24h fails the render (#408)."
+                      "description": "Agent ServiceMonitor scrape interval, a Prometheus duration (units y w d h m s ms, in that order). A zero duration (empty, 0, \"0\", \"0s\", ...) or null leaves it to Prometheus's global default and the field is omitted. Longer than 24h fails the render (#408)."
                     },
                     "scrapeTimeout": {
-                      "type": ["string", "null"],
+                      "type": ["string", "null", "integer"],
+                      "minimum": 0,
+                      "maximum": 0,
                       "pattern": "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$",
-                      "description": "Agent ServiceMonitor scrape timeout, a Prometheus duration. Empty, \"0\" or null leaves it to Prometheus's global default; longer than the interval fails the render, since Prometheus rejects that scrape config (#408)."
+                      "description": "Agent ServiceMonitor scrape timeout, a Prometheus duration. A zero duration (empty, 0, \"0\", \"0s\", ...) or null leaves it to Prometheus's global default (min(10s, interval) unless the global config changes it) and the field is omitted; longer than the interval fails the render, since Prometheus rejects that scrape config (#408)."
                     }
                   }
                 },
@@ -882,14 +886,18 @@
                   "type": "object",
                   "properties": {
                     "interval": {
-                      "type": ["string", "null"],
+                      "type": ["string", "null", "integer"],
+                      "minimum": 0,
+                      "maximum": 0,
                       "pattern": "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$",
-                      "description": "Agent ServiceMonitor scrape interval, a Prometheus duration (units y w d h m s ms, in that order). Empty, \"0\" or null leaves it to Prometheus's global default. Longer than 24h fails the render (#408)."
+                      "description": "Agent ServiceMonitor scrape interval, a Prometheus duration (units y w d h m s ms, in that order). A zero duration (empty, 0, \"0\", \"0s\", ...) or null leaves it to Prometheus's global default and the field is omitted. Longer than 24h fails the render (#408)."
                     },
                     "scrapeTimeout": {
-                      "type": ["string", "null"],
+                      "type": ["string", "null", "integer"],
+                      "minimum": 0,
+                      "maximum": 0,
                       "pattern": "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$",
-                      "description": "Agent ServiceMonitor scrape timeout, a Prometheus duration. Empty, \"0\" or null leaves it to Prometheus's global default; longer than the interval fails the render, since Prometheus rejects that scrape config (#408)."
+                      "description": "Agent ServiceMonitor scrape timeout, a Prometheus duration. A zero duration (empty, 0, \"0\", \"0s\", ...) or null leaves it to Prometheus's global default (min(10s, interval) unless the global config changes it) and the field is omitted; longer than the interval fails the render, since Prometheus rejects that scrape config (#408)."
                     }
                   }
                 },
