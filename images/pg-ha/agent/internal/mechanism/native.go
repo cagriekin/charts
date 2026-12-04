@@ -511,7 +511,7 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 		"--checkpoint=fast",
 		"--no-password",
 	}
-	args = append(args, syncMethodArgs(n.DataDir, n.PGBindir)...)
+	args = append(args, n.cloneSyncMethodArgs(ctx, source)...)
 	if n.SlotName != "" {
 		args = append(args, "--slot", n.SlotName)
 	}
@@ -523,6 +523,52 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 		return fmt.Errorf("native: pg_basebackup from %s: %w: %s", source.Host, err, strings.TrimSpace(out))
 	}
 	return n.Follow(ctx, source)
+}
+
+// cloneSyncMethodArgs is syncMethodArgs for a clone, which also has to answer for the
+// tablespaces the clone is about to create (#402 review). Before pg_basebackup runs, dataDir
+// is empty, so syncMethodArgs finds no pg_tblspc links to check -- yet pg_basebackup (no -T)
+// recreates each source tablespace at the source's path, and its syncfs pass then reaches
+// those filesystems unchecked. A FUSE-backed tablespace would be flushed by nothing. So a
+// source with any user tablespace, or one whose tablespaces cannot be listed, clones with
+// per-file fsync: slower, never less durable.
+func (n *Native) cloneSyncMethodArgs(ctx context.Context, source Conn) []string {
+	sm := syncMethodArgs(n.DataDir, n.PGBindir)
+	if len(sm) == 0 {
+		return nil
+	}
+	has, err := n.sourceHasTablespaces(ctx, source)
+	if err != nil {
+		slog.Warn("native: per-file fsync, not syncfs: could not list the clone source's tablespaces", "source", source.Host, "err", err)
+		return nil
+	}
+	if has {
+		slog.Info("native: per-file fsync, not syncfs: the clone source has user tablespaces whose filesystems syncfs would reach unchecked", "source", source.Host)
+		return nil
+	}
+	return sm
+}
+
+// sourceHasTablespaces reports whether source has any tablespace besides pg_default and
+// pg_global. Bounded like ensureSlotOnUpstream, and with --no-psqlrc for the same reason.
+func (n *Native) sourceHasTablespaces(ctx context.Context, source Conn) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, slotEnsureTimeout)
+	defer cancel()
+	out, err := n.runConn(ctx, source, n.bin("psql"),
+		"--no-psqlrc",
+		"-h", source.Host,
+		"-p", strconv.Itoa(source.port()),
+		"-U", source.User,
+		"-d", source.database(),
+		"-tAc", "SELECT count(*) FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global')")
+	if err != nil {
+		return false, fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
+	}
+	c, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		return false, fmt.Errorf("unexpected tablespace count %q", strings.TrimSpace(out))
+	}
+	return c > 0, nil
 }
 
 // slotEnsureTimeout is the total budget for the slot-create query, generous enough that a

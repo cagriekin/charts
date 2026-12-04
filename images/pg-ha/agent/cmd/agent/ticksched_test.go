@@ -98,3 +98,25 @@ func TestRequestTickNeverBlocks(t *testing.T) {
 	var nilKick agent
 	nilKick.requestTick() // a test agent without the channel must not hang
 }
+
+// The first tick waits for a DCS view it can decide on (#402 review): holding the lease, or a
+// record naming another node. No observation yet, or this node's own previous record without
+// the lease, is a first election attempt still pending.
+func TestElectionSettled(t *testing.T) {
+	cases := []struct {
+		name     string
+		isLeader bool
+		leader   string
+		want     bool
+	}{
+		{"holds the lease", true, "pg-0", true},
+		{"another node leads", false, "pg-1", true},
+		{"no observation yet", false, "", false},
+		{"own stale record, not yet re-acquired", false, "pg-0", false},
+	}
+	for _, tc := range cases {
+		if got := electionSettled(tc.isLeader, tc.leader, "pg-0"); got != tc.want {
+			t.Errorf("%s: electionSettled = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

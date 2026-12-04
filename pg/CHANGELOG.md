@@ -27,15 +27,14 @@
     flushes the whole filesystem: on storage that shares the node's root filesystem
     (local-path, hostPath, KinD/k3s) it also waits for other pods' writes, so the speedup is
     largest on dedicated block-device volumes. Takes effect with the next pg-ha image.
-  - The agent reconciles as soon as it boots and the moment it acquires the lease, and
+  - The agent reconciles as soon as it boots and its first lease election attempt has
+    settled (at most one `reconcileInterval`), the moment it acquires the lease, and
     re-checks 1s after a successful state change (initdb, start, clone, promote) instead of
     waiting a full `reconcileInterval` each time. Takes effect with the next pg-ha image.
   - `postgresql.startupProbe.periodSeconds` 10 -> 2, `timeoutSeconds` 5 -> 2 and
     `failureThreshold` 180 -> 900 (the same 1800s budget); `postgresql.readinessProbe.periodSeconds` 10 -> 5 and
     `failureThreshold` 6 -> 12 (the same 60s). Overrides: see the upgrade note above.
-  - A pod restarted inside `leaseDuration` no longer reads the Lease's record of itself as
-    "another node leads" (it waited to re-acquire instead of starting read-only and promoting
-    again), and a forced single-node restart no longer kills crash recovery that outlasts
+  - A forced single-node restart no longer kills crash recovery that outlasts
     `leaseDuration`. Takes effect with the next pg-ha image.
 
 ## 2.9.0 - 2026-11-29

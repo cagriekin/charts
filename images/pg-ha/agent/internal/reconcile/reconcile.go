@@ -154,9 +154,6 @@ type Observation struct {
 	// LocalNode is this pod's name, compared against Marker.Primary so an empty-data
 	// lease holder can tell it is NOT the recorded primary and step aside (#186).
 	LocalNode string
-	// Contending is whether this node is contending for the lease this tick (the agent's
-	// SetCandidate answer): only a contender re-acquires a lease record that still names it.
-	Contending bool
 	// LocalStuck is set by the agent (a stateful, time-based signal) when a
 	// previously-running local primary has been unreachable past the self-health
 	// grace -- a frozen/wedged postmaster that Start cannot recover and the
@@ -304,23 +301,6 @@ func Decide(o Observation) Decision {
 	}
 	if o.Paused {
 		return d(NoOp, "", "paused: automatic failover suspended (maintenance mode)")
-	}
-	// A recorded holder naming THIS node while it does not hold the lease is its own previous
-	// life's record: a pod restarted inside LeaseDuration, before its first election attempt
-	// re-acquires (#402 review). Read as "another node leads", it started primary-state data
-	// read-only (StartRecovery) and promoted it a moment later -- a needless timeline bump every
-	// standby then follows -- or pointed Follow at itself. It is not a known leader -- but only
-	// for a node that is contending and so about to win its own record back (on etcd the new
-	// session queues behind the old key until its TTL; waiting that out is the point, the key
-	// is this node's own). A node out of the election (nofailover, a #389 handoff parking it)
-	// never re-acquires: its stale record lasts until a peer takes the lease, and it must keep
-	// the old behaviour -- start read-only and be observable -- or a peer that acquires next
-	// promotes without ever seeing its WAL.
-	// recordedLeader keeps the raw record for the one branch where "no leader at all" unlocks
-	// something riskier than waiting (the empty-data clone fallback below).
-	recordedLeader := o.LeaderIdentity
-	if !o.HoldLease && o.Contending && o.LocalNode != "" && o.LeaderIdentity == o.LocalNode {
-		o.LeaderIdentity = ""
 	}
 	// A holder parked by another member's handoff (#389) hands the lease on -- but only from a
 	// state where releasing cannot leave a writer behind: a confirmed standby, or nothing
@@ -550,9 +530,8 @@ func Decide(o Observation) Decision {
 		// kills the walsender mid-pg_basebackup: a torn multi-hour clone, or one that
 		// completes and comes up streaming the old timeline from a node fenced seconds later.
 		// The leader will be a reachable primary within a tick or two; waiting costs that and
-		// nothing else. The RAW record, not the stale-self-cleared one: a record naming this
-		// node is a holder about to re-acquire, which is exactly "a leader exists" (#402 review).
-		if recordedLeader == "" {
+		// nothing else.
+		if o.LeaderIdentity == "" {
 			if p := anyReachablePrimary(o.Peers); p != nil {
 				return d(BootstrapClone, p.Name, "empty data, no leader known; clone from the live primary")
 			}

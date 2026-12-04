@@ -151,6 +151,40 @@ func TestNativeCloneArgs(t *testing.T) {
 	}
 }
 
+// A clone source with user tablespaces, or one whose tablespaces cannot be listed, clones
+// with per-file fsync: pg_basebackup recreates those tablespaces on filesystems syncfs would
+// reach unchecked (#402 review).
+func TestNativeCloneSyncfsSourceTablespaces(t *testing.T) {
+	source := Conn{Host: "pg-0.h", Port: 5432, User: "repmgr", DB: "repmgr"}
+	cases := []struct {
+		name       string
+		fr         *fakeRunner
+		wantSyncfs bool
+	}{
+		{"no user tablespaces", &fakeRunner{}, true},
+		{"user tablespace", &fakeRunner{tablespaceCount: "1"}, false},
+		{"query fails", &fakeRunner{failOn: "FROM pg_tablespace"}, false},
+		{"garbage count", &fakeRunner{tablespaceCount: "x"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _ := newTestNative(t, tc.fr)
+			if err := n.Clone(context.Background(), source); err != nil {
+				t.Fatal(err)
+			}
+			var bb string
+			for _, c := range tc.fr.calls {
+				if strings.HasSuffix(c.name, "pg_basebackup") {
+					bb = strings.Join(c.args, " ")
+				}
+			}
+			if got := strings.Contains(bb, "--sync-method=syncfs"); got != tc.wantSyncfs {
+				t.Errorf("syncfs = %v, want %v (pg_basebackup args %q)", got, tc.wantSyncfs, bb)
+			}
+		})
+	}
+}
+
 // Clone must leave the node streaming immediately without a separate caller-side Follow
 // (#181) -- achieved by calling Follow itself rather than pg_basebackup -R (see
 // TestNativeCloneArgs).

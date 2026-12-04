@@ -628,7 +628,9 @@ func (a *agent) run() {
 
 	// A timer, not a ticker: the next tick is due ReconcileInterval after the last one
 	// STARTED (the ticker's cadence), but sooner after a state change (followUpDelay) or a
-	// kick. The first tick runs as soon as boot returns instead of one interval later.
+	// kick. The first tick runs once the first election attempt has settled (see
+	// waitFirstElection) instead of a fixed interval later.
+	a.waitFirstElection(ctx)
 	next := time.NewTimer(0)
 	defer next.Stop()
 	followUps := 0
@@ -894,6 +896,45 @@ func nextTickDelay(changed bool, followUps *int, elapsed, interval time.Duration
 		return d
 	}
 	return 0
+}
+
+// firstElectionPoll is how often waitFirstElection re-reads the DCS view.
+const firstElectionPoll = 100 * time.Millisecond
+
+// waitFirstElection holds the first tick until the DCS has formed a view of the lease, for at
+// most one ReconcileInterval -- the delay the first tick had before #401 made it immediate.
+// A pod restarted inside LeaseDuration still finds its previous life's record naming it
+// (#402 review). Ticking before its first election attempt re-acquires that record, Decide
+// reads "another node leads" and starts primary-state data read-only (StartRecovery), then
+// promotes it a moment later: a needless timeline bump every standby must follow. On the
+// Kubernetes Lease the first attempt renews the node's own record at once, so the wait ends
+// in milliseconds. On etcd a restarted agent's new session queues behind its old key until
+// that key's TTL, so the wait runs out and the first tick keeps the pre-#401 behaviour:
+// primary-state data starts read-only and stays observable to the peer that acquires next.
+// Decide is deliberately not taught to read a self-naming record as "no leader" -- a node
+// that is not about to re-acquire (etcd, a failed Release, a parked node) would then sit
+// stopped and invisible while a peer promoted past WAL only it has.
+func (a *agent) waitFirstElection(ctx context.Context) {
+	deadline := time.NewTimer(a.cfg.ReconcileInterval)
+	defer deadline.Stop()
+	poll := time.NewTicker(firstElectionPoll)
+	defer poll.Stop()
+	for !electionSettled(a.dcs.IsLeader(), a.dcs.Leader(), a.cfg.PodName) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			return
+		case <-poll.C:
+		}
+	}
+}
+
+// electionSettled reports whether the DCS view is usable for a first decision: this node
+// holds the lease, or the record names another node. An empty record (no observation yet)
+// or one naming this node without holding it is a first election attempt still pending.
+func electionSettled(isLeader bool, leader, self string) bool {
+	return isLeader || (leader != "" && leader != self)
 }
 
 // requestTick asks the reconcile loop for a tick now. Never blocks.
@@ -1559,8 +1600,7 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 		if a.markerReadThisTick {
 			a.handoff = m.Handoff
 		}
-		o.Contending = a.contends(o)
-		a.dcs.SetCandidate(o.Contending)
+		a.dcs.SetCandidate(a.contends(o))
 	}
 	o.HandoffToLocal = a.handoffFresh() && a.handoff.Target == a.cfg.PodName
 	o.HandoffToOther = a.handoffExcludes(a.cfg.PodName)
@@ -2621,9 +2661,14 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		// The fresh postmaster is a startup, not a regression (#402 review). The tracker's
 		// unhealthyAt still dates from the wedge, so without this the very next tick would see
 		// "not serving, past grace" and SIGKILL the recovery it just started, and a single node
-		// whose recovery outlasts one tick would never come back.
+		// whose recovery outlasts one tick would never come back. Only once the start succeeded:
+		// a failed start leaves nothing recovering, and marking it restarted would have the
+		// tracker report crash recovery in progress over a postmaster that is not running.
+		if err := a.startPostgres(ctx); err != nil {
+			return err
+		}
 		a.health.restarted(time.Now())
-		return a.startPostgres(ctx)
+		return nil
 
 	case reconcile.BootstrapInitdb:
 		// The entrypoint deliberately does NOT initdb on the agent path (#288). It cannot: the
