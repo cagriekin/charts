@@ -2238,9 +2238,9 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			a.discardTornClone(ctx)
 			return err
 		}
-		// A copy must never start with a restore's target (#406 review). If the copied
-		// recovery.signal cannot be removed, fail the action and drop the copy: the next tick
-		// sees an empty PGDATA and clones again, re-running the scrub. The slot the clone
+		// A copy must never start with a restore's target (#406 review). If its copied targets
+		// cannot be stripped, fail the action and drop the copy: the next tick sees an empty
+		// PGDATA and clones again, re-running the scrub. The slot the clone
 		// provisioned on the source is latched first so the next re-home releases it, and the
 		// initdb marker is cleared because this volume no longer holds that bootstrap.
 		if err := a.scrubCopiedRestoreState("cloned from " + dec.Target); err != nil {
@@ -3015,6 +3015,14 @@ func (a *agent) discardTornClone(ctx context.Context) {
 		// Complete cluster: the base backup finished and only a later step failed. Keep it and
 		// clear the marker so a later boot does not reconsider.
 		a.log.Info("the base backup completed; keeping the data directory (a later step failed, #288)")
+		// The later step may have been the #406 scrub, or the agent died before it ran: a kept
+		// copy is scrubbed here, so a crash between the copy and its scrub cannot start a clone
+		// with a restore's target.
+		if err := a.scrubCopiedRestoreState("kept after an interrupted clone"); err != nil {
+			a.log.Error("could not scrub a kept clone; dropping it so it is cloned again (#406)", "err", err)
+			a.dropUnscrubbedCopy()
+			return
+		}
 		a.endClone()
 		return
 	} else if !process.ControlFileMissing(a.cfg.PGDATA) {
@@ -4763,9 +4771,8 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 		// the rewound node kept its restore identity, so a later lease landing on it made it
 		// skip a peer holding more WAL and promote anyway -- data loss with no restore in
 		// flight. Only the node that still carries the restored history keeps the claim.
-		// A failed scrub fails the rejoin (#406 review). The rewound directory is not started by
-		// this action; the next start strips the target unless the restore record beside PGDATA
-		// also survived its best-effort removal.
+		// A failed scrub (the copied targets could not be stripped) fails the rejoin (#406
+		// review); the next start's clear tries the same strip again before any launch.
 		if err := a.scrubCopiedRestoreState("rewound onto " + target); err != nil {
 			a.latchFollow(target) // the slot on target exists either way; see the latch below
 			return err

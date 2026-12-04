@@ -1176,10 +1176,10 @@ present) on a volume whose restore record is unadopted keeps its target in stand
 so a PITR on a pod that does not hold the lease, or one interrupted mid-replay, still stops at
 its target. Only a chart-driven restore (the restore Job or `POST /v1/restore`, which write that
 record) gets this exception; a manual restore must start with `recovery.signal` alone, without
-`standby.signal`, or its target is removed. A clone or rewind removes the copied
-`recovery.signal` (the restore record is dropped best-effort), and a clone whose
-`recovery.signal` cannot be removed is wiped and cloned again; an adopted restore has no claim,
-so neither inherits the target. Any `recovery_target*` setting made with
+`standby.signal`, or its target is removed. A clone or rewind strips the copied
+`recovery_target*` settings directly (the copied `recovery.signal` and the restore record are
+removed best-effort), and a clone whose settings cannot be stripped is wiped and cloned again;
+an adopted restore has no claim, so neither inherits the target. Any `recovery_target*` setting made with
 `ALTER SYSTEM` is removed the same way before every start that is not a restore's own.
 
 `mode: job` renders a bare Job instead, for passing an arbitrary target inline without

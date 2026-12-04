@@ -14,6 +14,7 @@ import (
 	"github.com/cagriekin/pg-ha-agent/internal/k8s"
 	"github.com/cagriekin/pg-ha-agent/internal/pg"
 	"github.com/cagriekin/pg-ha-agent/internal/pgbackrest"
+	"github.com/cagriekin/pg-ha-agent/internal/pgconf"
 	"github.com/cagriekin/pg-ha-agent/internal/process"
 	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
 )
@@ -329,9 +330,8 @@ func (a *agent) dropRestoreRecord(why string) {
 
 // dropCopiedRecoverySignal removes a recovery.signal that a clone or rewind brought over from
 // its source (#406 review: pg_basebackup does not exclude signal files). Data copied from a peer
-// is a standby, never a restore's own start, so the signal can only make clearRecoveryTargets
-// keep a target it must strip if dropRestoreRecord could not remove the record. Fatal on error,
-// unlike the record drop: a kept target here is a self-promoting standby.
+// is a standby, never a restore's own start. scrubCopiedRestoreState strips the copied targets
+// itself, so a signal that cannot be removed is only logged.
 func (a *agent) dropCopiedRecoverySignal() error {
 	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
 	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
@@ -341,25 +341,38 @@ func (a *agent) dropCopiedRecoverySignal() error {
 }
 
 // scrubCopiedRestoreState makes a cloned or rewound data directory unable to keep a restore's
-// recovery target (#406 review). clearRecoveryTargets keeps a target only when recovery.signal
-// AND an unadopted restore record are both present, so removing the copied signal alone is
-// enough: the record drop stays best-effort, and only a failed signal removal is an error. The
-// caller fails its action on that error, and the clone paths also drop the copy
-// (dropUnscrubbedCopy) so the next tick clones again and re-runs this. No state is carried
-// between ticks.
+// recovery target (#406 review). Copied data is never a restore's own start, so the targets are
+// stripped from its postgresql.auto.conf directly, whatever signal files or record surround it;
+// that strip is the only hard failure. The restore record and a copied recovery.signal are then
+// removed best-effort: with the targets gone neither can bring one back. On an error the caller
+// fails its action, and the clone paths drop the copy (dropUnscrubbedCopy) so the next tick
+// clones again. No state is carried between ticks.
 func (a *agent) scrubCopiedRestoreState(why string) error {
 	a.dropRestoreRecord("the data directory was " + why)
-	return a.dropCopiedRecoverySignal()
+	if err := a.dropCopiedRecoverySignal(); err != nil {
+		a.log.Warn("could not remove a copied recovery.signal; its recovery targets are stripped, so it cannot stop this copy at a restore's target (#406)",
+			"reason", why, "err", err)
+	}
+	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
+	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
+	if err != nil {
+		return fmt.Errorf("strip the recovery targets copied into a data directory that was %s (#406): %w", why, err)
+	}
+	if len(removed) > 0 {
+		a.log.Warn("removed recovery target settings copied from a peer: a copy is never a restore's own start (#406)",
+			"settings", removed, "file", autoConf, "reason", why)
+	}
+	return nil
 }
 
-// dropUnscrubbedCopy wipes a freshly cloned data directory whose copied recovery.signal could not
-// be removed (#406 review), so the reconcile loop sees an empty PGDATA and clones again. A copy is
+// dropUnscrubbedCopy wipes a cloned data directory whose copied recovery targets could not be
+// stripped (#406 review), so the reconcile loop sees an empty PGDATA and clones again. A copy is
 // reproducible from its source; starting it could let a restore's target promote this standby.
-// discardTornClone cannot do this: it keeps any directory with a readable pg_control.
+// discardTornClone's keep branch would not: it keeps any directory with a readable pg_control.
 func (a *agent) dropUnscrubbedCopy() {
 	if err := process.WipeDataDir(a.cfg.PGDATA); err != nil {
-		a.log.Error("could not drop a cloned data directory that still carries a copied recovery.signal; "+
-			"remove recovery.signal from PGDATA or delete the PVC (#406)", "pgdata", a.cfg.PGDATA, "err", err)
+		a.log.Error("could not drop a cloned data directory that may still carry a restore's recovery target; "+
+			"remove the recovery_target* lines from PGDATA/postgresql.auto.conf or delete the PVC (#406)", "pgdata", a.cfg.PGDATA, "err", err)
 		return
 	}
 	a.endClone()

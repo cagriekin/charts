@@ -181,9 +181,9 @@ func TestScrubCopiedRestoreStateRecordIsBestEffort(t *testing.T) {
 	}
 }
 
-// A copied recovery.signal that cannot be removed fails the scrub, and the clone paths then drop
-// the copy so the next tick clones again (#406 review). No state survives to a later start.
-func TestUnscrubbableCopyIsDropped(t *testing.T) {
+// A copied recovery.signal that cannot be removed does not fail the scrub: the copy's targets are
+// stripped directly, so the signal cannot bring one back (#406 review).
+func TestScrubStripsTargetsEvenWhenTheSignalStays(t *testing.T) {
 	pm := &fakePostmaster{}
 	a, pgdata := newRecoveryTargetAgent(t, pm, "standby.signal")
 	sig := filepath.Join(pgdata, "recovery.signal")
@@ -191,12 +191,33 @@ func TestUnscrubbableCopyIsDropped(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(sig, "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.scrubCopiedRestoreState("cloned from pg-1"); err != nil {
+		t.Fatalf("a signal that cannot be removed must not fail the scrub: %v", err)
+	}
+	if strings.Contains(readAutoConf(t, pgdata), "recovery_target") {
+		t.Error("the copied targets must be stripped")
+	}
+}
+
+// A copy whose targets cannot be stripped fails the scrub, and the clone paths drop it so the
+// next tick clones again. No state survives to a later start.
+func TestUnscrubbableCopyIsDropped(t *testing.T) {
+	pm := &fakePostmaster{}
+	a, pgdata := newRecoveryTargetAgent(t, pm, "standby.signal")
+	autoConf := filepath.Join(pgdata, "postgresql.auto.conf")
+	if err := os.Remove(autoConf); err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the auto.conf path makes the read fail.
+	if err := os.MkdirAll(filepath.Join(autoConf, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(pgdata, "PG_VERSION"), []byte("18\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	a.beginClone()
 	if err := a.scrubCopiedRestoreState("cloned from pg-1"); err == nil {
-		t.Fatal("scrub must fail when the copied recovery.signal cannot be removed")
+		t.Fatal("scrub must fail when the copied targets cannot be stripped")
 	}
 	a.dropUnscrubbedCopy()
 	entries, err := os.ReadDir(pgdata)

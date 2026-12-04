@@ -28,7 +28,9 @@ func (s *Supervisor) StartPrepared(ctx context.Context, prepare func() error) er
 	if ps, ok := s.pm.(preparedStarter); ok {
 		return ps.StartPrepared(ctx, prepare)
 	}
-	if !s.pm.Running() {
+	// Fallback for a Postmaster without its own locked step (test fakes): not atomic, since the
+	// liveness read and the launch are separate calls.
+	if prepare != nil && !s.pm.Running() {
 		if err := prepare(); err != nil {
 			return err
 		}
