@@ -1818,71 +1818,73 @@ This catches the mistake an upgrade actually makes -- carrying the old values fi
 {{- end -}}
 
 {{- /*
-pg.validateEtcdBootstrapImage -- the bundled etcd's RBAC-bootstrap Job runs `pg-ha-agent
-rbac-bootstrap`, so it must run the SAME image as the database pods. pg/values.yaml pins
-etcd.rbac.bootstrapImage to match ha.image and its comment says to keep them in lockstep --
-but nothing enforced it, so the next image bump would silently reintroduce the drift this
-change fixed by hand (#291 review). Verified drift: setting ha.image to
-cagriekin/pg-ha:2.0.0-pg18 rendered the database pods on the new image and the bootstrap Job
-still on cagriekin/repmgr:trixie-5.5.0-33 -- one agent build writing the etcd RBAC that a
-different build then authenticates against.
+pg.leaderSampleMaxAge -- the freshness cutoff, in whole seconds, of PGHAAgentMultipleLeaders, or
+"" when the rule must stay unfiltered. Called from agent-prometheusrule.yaml, so it only runs
+where the rule renders.
 
-Only checked when the bundled etcd is enabled: with an external etcd the Job never renders and
-a stale pin there is inert. A mismatch fails rather than auto-following, because silently
-overriding a subchart value the operator set is worse than naming the two keys that disagree --
-and a legitimate BYO case (an air-gapped mirror holding only one of the two) has to be theirs
-to acknowledge, not the chart's to assume.
+Why a cutoff at all: a Prometheus that was itself down across a failover writes no staleness
+marker for the old leader, so its last is_leader=1 is returned for the 5m lookback beside the new
+leader's 1 and the rule reads two leaders.
+
+The cutoff is only safe when it is sized against the scrape interval the rule actually sees. The
+newest sample can be up to interval + scrapeTimeout old at query time (it is stamped when the
+scrape STARTS and lands when it ends), and a scrape that runs late under Prometheus load adds up
+to roughly another interval. A cutoff inside that window lets the sum drop below 2 between
+scrapes during a REAL split-brain, every drop resets the `for:` hold, and the alert can never
+fire -- a dead alert that reads as coverage. So:
+
+  leaderSampleMaxAgeSeconds 0 (the default) = derive it: 3x the agent ServiceMonitor interval
+    (always >= 2x interval + scrapeTimeout, since scrapeTimeout <= interval is enforced below).
+    With no chart ServiceMonitor, or one whose interval is empty / "0" / null (Prometheus's global
+    default, which the chart cannot see), there is nothing to derive from, and the rule renders
+    UNFILTERED, exactly as in 2.9.0. That keeps every existing install rendering and never
+    guesses an interval for an operator-owned PodMonitor or scrape config.
+  leaderSampleMaxAgeSeconds > 0 = an explicit cutoff. Checked against the chart ServiceMonitor
+    (>= 2x interval + scrapeTimeout) when its interval is known; otherwise it is the operator's
+    statement about their own scrape config, used as given.
+
+scrapeTimeout empty / "0" / null means Prometheus's global default, which Prometheus caps at the
+interval, so the interval is the bound used. A scrapeTimeout greater than the interval is refused:
+Prometheus rejects that scrape config, so the agent would never be scraped at all.
+
+An absent or nulled leaderSampleMaxAgeSeconds fails rather than falling back to a copy of the
+default, the #367 rule: it is how `--reuse-values` from a chart before the key renders silently.
 */ -}}
-{{- /*
-pg.validateLeaderSampleMaxAge -- guards ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds,
-the freshness cutoff of PGHAAgentMultipleLeaders. Called from agent-prometheusrule.yaml, so it only
-runs where the rule renders.
-
-A cutoff at or below the agent ServiceMonitor interval plus its scrapeTimeout renders a rule that
-cannot fire: each is_leader sample counts for less than its possible age at query time, so the sum drops below 2 between
-scrapes during a REAL split-brain, and every drop resets the `for:` hold. That is a dead alert that
-reads as coverage, so it fails here rather than in the schema, which cannot compare two keys.
-
-The interval is parsed with the Prometheus Operator's own ServiceMonitor pattern (integers, units
-y w d h m s ms, in that order), so this guard accepts exactly what the CRD accepts. Without the
-agent ServiceMonitor the scrape interval is not the chart's to know, and the comparison is skipped;
-with it, an empty or "0" interval is refused for the same reason (Prometheus's global default).
-
-An absent key fails rather than falling back to a copy of the default, the #367 rule: it is how
-`--reuse-values` from a chart before the key, or a nulled key, would otherwise render silently.
-*/ -}}
-{{- define "pg.validateLeaderSampleMaxAge" -}}
+{{- define "pg.leaderSampleMaxAge" -}}
 {{- $mon := .Values.ha.agent.monitoring | default dict -}}
 {{- $rule := $mon.prometheusRule | default dict -}}
 {{- if or (not (hasKey $rule "leaderSampleMaxAgeSeconds")) (kindIs "invalid" $rule.leaderSampleMaxAgeSeconds) -}}
-{{- fail "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is missing. The chart's values.yaml sets it (90), so either it was nulled, or this is `helm upgrade --reuse-values` from a chart version that predates the key (Helm then renders on the OLD chart's values.yaml; use --reset-then-reuse-values). Set it to a whole number of seconds above the agent ServiceMonitor interval, e.g. 90, or drop the override." -}}
+{{- fail "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is missing. The chart's values.yaml sets it (0, derive from the agent ServiceMonitor interval), so either it was nulled, or this is `helm upgrade --reuse-values` from a chart version that predates the key (Helm then renders on the OLD chart's values.yaml; use --reset-then-reuse-values). Set it to 0, or to a whole number of seconds of at least 2x the agent scrape interval plus its scrape timeout, or drop the override." -}}
 {{- end -}}
 {{- $age := $rule.leaderSampleMaxAgeSeconds -}}
-{{- if or (not (or (kindIs "int" $age) (kindIs "int64" $age) (kindIs "float64" $age))) (ne (float64 $age) (floor (float64 $age))) (lt (float64 $age) 1.0) -}}
-{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds must be a whole number of seconds of at least 1, got %v. Set it above the agent ServiceMonitor interval, e.g. 90 for the 30s default." $age) -}}
+{{- if or (not (or (kindIs "int" $age) (kindIs "int64" $age) (kindIs "float64" $age))) (ne (float64 $age) (floor (float64 $age))) (lt (float64 $age) 0.0) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds must be a whole number of seconds, 0 or more, got %v. Use 0 to derive it from the agent ServiceMonitor interval, or e.g. 90 for a 30s scrape interval." $age) -}}
 {{- end -}}
+{{- $ivMs := 0 -}}
+{{- $toMs := 0 -}}
+{{- $iv := "" -}}
+{{- $to := "" -}}
 {{- $sm := $mon.serviceMonitor | default dict -}}
 {{- if $sm.enabled -}}
-{{- if or (not (hasKey $sm "interval")) (kindIs "invalid" $sm.interval) -}}
-{{- fail "ha.agent.monitoring.serviceMonitor.interval is missing while the agent ServiceMonitor is enabled. The chart's values.yaml sets it (30s), so either it was nulled, or this is `helm upgrade --reuse-values` from a chart version that predates the key (use --reset-then-reuse-values). Set it to a Prometheus duration such as \"30s\", or drop the override." -}}
+{{- $iv = $sm.interval | default "" | toString | trim -}}
+{{- $ivMs = include "pg.promDurationMs" (dict "key" "ha.agent.monitoring.serviceMonitor.interval" "value" $iv) | atoi -}}
+{{- $to = $sm.scrapeTimeout | default "" | toString | trim -}}
+{{- $toMs = include "pg.promDurationMs" (dict "key" "ha.agent.monitoring.serviceMonitor.scrapeTimeout" "value" $to) | atoi -}}
+{{- if and (gt $ivMs 0) (gt $toMs $ivMs) -}}
+{{- fail (printf "ha.agent.monitoring.serviceMonitor.scrapeTimeout %q is longer than serviceMonitor.interval %q. Prometheus rejects a scrape config whose timeout exceeds its interval, so the agent would never be scraped. Set scrapeTimeout to at most the interval, e.g. \"10s\" for \"30s\"." $to $iv) -}}
 {{- end -}}
-{{- $iv := $sm.interval | toString | trim -}}
-{{- $ivMs := include "pg.promDurationMs" (dict "key" "ha.agent.monitoring.serviceMonitor.interval" "value" $iv) | atoi -}}
-{{- if eq $ivMs 0 -}}
-{{- fail (printf "ha.agent.monitoring.serviceMonitor.interval is %q, which leaves the agent scrape interval to Prometheus's global default (often 1m) -- a value this chart cannot see, so PGHAAgentMultipleLeaders' freshness cutoff cannot be checked against it and may silently never fire. Set an explicit duration, e.g. \"30s\"." $iv) -}}
+{{- if eq $toMs 0 -}}{{- $toMs = $ivMs -}}{{- end -}}
 {{- end -}}
-{{- /* A sample is timestamped when its scrape STARTS but only lands when the scrape ends, so
-       the newest sample can be up to interval + scrapeTimeout old at query time (#403 review).
-       Prometheus caps scrapeTimeout at the interval, and an empty or zero scrapeTimeout means
-       its global default, which is likewise capped -- so the interval itself is the bound used
-       when the chart's value is unset or larger. */ -}}
-{{- $to := $sm.scrapeTimeout | default "" | toString | trim -}}
-{{- $toMs := include "pg.promDurationMs" (dict "key" "ha.agent.monitoring.serviceMonitor.scrapeTimeout" "value" $to) | atoi -}}
-{{- if or (eq $toMs 0) (gt $toMs $ivMs) -}}{{- $toMs = $ivMs -}}{{- end -}}
-{{- $boundMs := add $ivMs $toMs -}}
-{{- if le (mulf (float64 $age) 1000.0) (float64 $boundMs) -}}
-{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%v) must be greater than the agent scrape interval plus its scrape timeout (serviceMonitor.interval %s + scrapeTimeout %s = %vs). PGHAAgentMultipleLeaders counts an is_leader sample only while it is younger than the cutoff, and the newest sample can be up to interval + scrapeTimeout old, so a smaller cutoff lets the count drop between scrapes and the alert can never fire, even during a real split-brain. Raise leaderSampleMaxAgeSeconds to about 3x the interval (90 for the 30s default), or shorten the interval." $age $iv (ternary $to "unset, capped at the interval" (ne $to "")) (divf (float64 $boundMs) 1000.0)) -}}
+{{- if eq (float64 $age) 0.0 -}}
+{{- if gt $ivMs 0 -}}{{- ceil (divf (mul $ivMs 3) 1000.0) | int64 -}}{{- end -}}
+{{- else -}}
+{{- if gt $ivMs 0 -}}
+{{- $minMs := add (mul $ivMs 2) $toMs -}}
+{{- if lt (mulf (float64 $age) 1000.0) (float64 $minMs) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%v) must be at least 2x the agent scrape interval plus its scrape timeout (2 x serviceMonitor.interval %s + scrapeTimeout %s = %vs). The newest is_leader sample can be up to interval + scrapeTimeout old when queried, and a late scrape adds up to another interval; a smaller cutoff lets the count drop between scrapes, which resets the alert's hold, so it may never fire during a real split-brain. Set it to 0 to derive 3x the interval, raise it, or shorten the interval." $age $iv (ternary $to "unset, bounded by the interval" (and (ne $to "") (ne $to "0"))) (divf (float64 $minMs) 1000.0)) -}}
 {{- end -}}
+{{- end -}}
+{{- int64 $age -}}
 {{- end -}}
 {{- end -}}
 
@@ -1907,6 +1909,22 @@ fails naming `key`.
 {{- $ms -}}
 {{- end -}}
 
+{{- /*
+pg.validateEtcdBootstrapImage -- the bundled etcd's RBAC-bootstrap Job runs `pg-ha-agent
+rbac-bootstrap`, so it must run the SAME image as the database pods. pg/values.yaml pins
+etcd.rbac.bootstrapImage to match ha.image and its comment says to keep them in lockstep --
+but nothing enforced it, so the next image bump would silently reintroduce the drift this
+change fixed by hand (#291 review). Verified drift: setting ha.image to
+cagriekin/pg-ha:2.0.0-pg18 rendered the database pods on the new image and the bootstrap Job
+still on cagriekin/repmgr:trixie-5.5.0-33 -- one agent build writing the etcd RBAC that a
+different build then authenticates against.
+
+Only checked when the bundled etcd is enabled: with an external etcd the Job never renders and
+a stale pin there is inert. A mismatch fails rather than auto-following, because silently
+overriding a subchart value the operator set is worse than naming the two keys that disagree --
+and a legitimate BYO case (an air-gapped mirror holding only one of the two) has to be theirs
+to acknowledge, not the chart's to assume.
+*/ -}}
 {{- define "pg.validateEtcdBootstrapImage" -}}
 {{- if (.Values.etcd).enabled -}}
 {{- $ha := .Values.ha.image | default dict -}}
