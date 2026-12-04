@@ -358,7 +358,7 @@
                     "leaderSampleMaxAgeSeconds": {
                       "type": "integer",
                       "minimum": 1,
-                      "description": "Seconds an agent's is_leader sample counts toward PGHAAgentMultipleLeaders. Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. Must be greater than ha.agent.monitoring.serviceMonitor.interval when that ServiceMonitor is enabled (enforced at render time; about 3x is recommended), or the alert can never fire. The alert holds for max(60s, this value), so the overlap after a failover does not page."
+                      "description": "Seconds an agent's is_leader sample counts toward PGHAAgentMultipleLeaders. Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. Must be greater than ha.agent.monitoring.serviceMonitor.interval plus its scrapeTimeout when that ServiceMonitor is enabled (enforced at render time; about 3x the interval is recommended), or the alert can never fire. The alert holds for max(60s, this value), so the overlap after a failover does not page."
                     },
                     "slotRetainedWALBytes": {
                       "type": "integer",
@@ -871,7 +871,7 @@
                     "leaderSampleMaxAgeSeconds": {
                       "type": "integer",
                       "minimum": 1,
-                      "description": "Seconds an agent's is_leader sample counts toward PGHAAgentMultipleLeaders. Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. Must be greater than ha.agent.monitoring.serviceMonitor.interval when that ServiceMonitor is enabled (enforced at render time; about 3x is recommended), or the alert can never fire. The alert holds for max(60s, this value), so the overlap after a failover does not page."
+                      "description": "Seconds an agent's is_leader sample counts toward PGHAAgentMultipleLeaders. Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. Must be greater than ha.agent.monitoring.serviceMonitor.interval plus its scrapeTimeout when that ServiceMonitor is enabled (enforced at render time; about 3x the interval is recommended), or the alert can never fire. The alert holds for max(60s, this value), so the overlap after a failover does not page."
                     },
                     "slotRetainedWALBytes": {
                       "type": "integer",

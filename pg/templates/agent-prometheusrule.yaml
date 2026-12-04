@@ -36,7 +36,7 @@ spec:
             description: "No agent has held the Lease for 2m, so there is no writable primary. Check agent logs and the Lease object."
         - alert: PGHAAgentMultipleLeaders
           {{- /* Only samples younger than leaderSampleMaxAgeSeconds count. A Prometheus that
-                 restarts, or loses the target, writes no staleness marker, so the old leader's
+                 was itself down across the failover writes no staleness marker, so the old leader's
                  last is_leader=1 is returned for the 5m lookback beside the new leader's 1: a
                  failover across a Prometheus restart paged as a split-brain.
 
@@ -52,7 +52,7 @@ spec:
                  since a dead old leader is unscrapable too. That case belongs to PGHAAgentDown,
                  and the agent itself self-fences when it cannot renew the Lease within
                  renewDeadline (PGHAAgentLeaseRenewFailing). pg.validateLeaderSampleMaxAge keeps
-                 the cutoff above the scrape interval so a live sample is always counted. */}}
+                 the cutoff above interval + scrapeTimeout so a live sample is always counted. */}}
           {{- include "pg.validateLeaderSampleMaxAge" . }}
           {{- $leaderMaxAge := int64 .Values.ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds }}
           expr: sum(pg_ha_agent_is_leader{ {{ $m }} } and (time() - timestamp(pg_ha_agent_is_leader{ {{ $m }} })) < {{ $leaderMaxAge }}) > 1

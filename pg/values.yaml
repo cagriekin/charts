@@ -774,8 +774,10 @@ ha:
         # younger than this many seconds. Prometheus writes no staleness marker for a target
         # it lost while it was itself down, so without this the old leader's last sample
         # stays visible for the 5m lookback after a failover and pages as a split-brain.
-        # It must be greater than the agent ServiceMonitor interval, or the count drops
-        # between scrapes and the alert can never fire; the render fails otherwise. About
+        # It must be greater than the agent ServiceMonitor interval plus its scrapeTimeout
+        # (a sample is stamped at scrape start, so it can be that old when queried), or the
+        # count drops between scrapes and the alert can never fire; the render fails
+        # otherwise, and also refuses an empty or "0" interval with the ServiceMonitor on. About
         # 3x the interval lets one missed scrape pass without resetting the hold. The
         # alert's `for:` is max(60s, this value): the old leader's last sample counts for
         # up to this long after a failover, and a shorter hold would page on that overlap.

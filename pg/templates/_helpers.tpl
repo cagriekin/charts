@@ -1838,14 +1838,15 @@ pg.validateLeaderSampleMaxAge -- guards ha.agent.monitoring.prometheusRule.leade
 the freshness cutoff of PGHAAgentMultipleLeaders. Called from agent-prometheusrule.yaml, so it only
 runs where the rule renders.
 
-A cutoff at or below the agent ServiceMonitor interval renders a rule that cannot fire: each
-is_leader sample counts for less than the gap to the next one, so the sum drops below 2 between
+A cutoff at or below the agent ServiceMonitor interval plus its scrapeTimeout renders a rule that
+cannot fire: each is_leader sample counts for less than its possible age at query time, so the sum drops below 2 between
 scrapes during a REAL split-brain, and every drop resets the `for:` hold. That is a dead alert that
 reads as coverage, so it fails here rather than in the schema, which cannot compare two keys.
 
 The interval is parsed with the Prometheus Operator's own ServiceMonitor pattern (integers, units
 y w d h m s ms, in that order), so this guard accepts exactly what the CRD accepts. Without the
-agent ServiceMonitor the scrape interval is not the chart's to know, and the comparison is skipped.
+agent ServiceMonitor the scrape interval is not the chart's to know, and the comparison is skipped;
+with it, an empty or "0" interval is refused for the same reason (Prometheus's global default).
 
 An absent key fails rather than falling back to a copy of the default, the #367 rule: it is how
 `--reuse-values` from a chart before the key, or a nulled key, would otherwise render silently.
@@ -1862,21 +1863,48 @@ An absent key fails rather than falling back to a copy of the default, the #367 
 {{- end -}}
 {{- $sm := $mon.serviceMonitor | default dict -}}
 {{- if $sm.enabled -}}
+{{- if or (not (hasKey $sm "interval")) (kindIs "invalid" $sm.interval) -}}
+{{- fail "ha.agent.monitoring.serviceMonitor.interval is missing while the agent ServiceMonitor is enabled. The chart's values.yaml sets it (30s), so either it was nulled, or this is `helm upgrade --reuse-values` from a chart version that predates the key (use --reset-then-reuse-values). Set it to a Prometheus duration such as \"30s\", or drop the override." -}}
+{{- end -}}
 {{- $iv := $sm.interval | toString | trim -}}
-{{- if not (regexMatch "^(0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$" $iv) -}}
-{{- fail (printf "ha.agent.monitoring.serviceMonitor.interval %q is not a Prometheus duration. Use whole numbers with units in the order y w d h m s ms, e.g. \"30s\" or \"1m30s\"." $iv) -}}
+{{- $ivMs := include "pg.promDurationMs" (dict "key" "ha.agent.monitoring.serviceMonitor.interval" "value" $iv) | atoi -}}
+{{- if eq $ivMs 0 -}}
+{{- fail (printf "ha.agent.monitoring.serviceMonitor.interval is %q, which leaves the agent scrape interval to Prometheus's global default (often 1m) -- a value this chart cannot see, so PGHAAgentMultipleLeaders' freshness cutoff cannot be checked against it and may silently never fire. Set an explicit duration, e.g. \"30s\"." $iv) -}}
+{{- end -}}
+{{- /* A sample is timestamped when its scrape STARTS but only lands when the scrape ends, so
+       the newest sample can be up to interval + scrapeTimeout old at query time (#403 review).
+       Prometheus caps scrapeTimeout at the interval, and an empty or zero scrapeTimeout means
+       its global default, which is likewise capped -- so the interval itself is the bound used
+       when the chart's value is unset or larger. */ -}}
+{{- $to := $sm.scrapeTimeout | default "" | toString | trim -}}
+{{- $toMs := include "pg.promDurationMs" (dict "key" "ha.agent.monitoring.serviceMonitor.scrapeTimeout" "value" $to) | atoi -}}
+{{- if or (eq $toMs 0) (gt $toMs $ivMs) -}}{{- $toMs = $ivMs -}}{{- end -}}
+{{- $boundMs := add $ivMs $toMs -}}
+{{- if le (mulf (float64 $age) 1000.0) (float64 $boundMs) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%v) must be greater than the agent scrape interval plus its scrape timeout (serviceMonitor.interval %s + scrapeTimeout %s = %vs). PGHAAgentMultipleLeaders counts an is_leader sample only while it is younger than the cutoff, and the newest sample can be up to interval + scrapeTimeout old, so a smaller cutoff lets the count drop between scrapes and the alert can never fire, even during a real split-brain. Raise leaderSampleMaxAgeSeconds to about 3x the interval (90 for the 30s default), or shorten the interval." $age $iv (ternary $to "unset, capped at the interval" (ne $to "")) (divf (float64 $boundMs) 1000.0)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+pg.promDurationMs -- parses a Prometheus duration (the Prometheus Operator's ServiceMonitor
+pattern: whole numbers, units y w d h m s ms in that order) into milliseconds, rendered as a
+string for `atoi`. "" and "0" are 0; the caller decides whether 0 is acceptable. Anything else
+fails naming `key`.
+*/ -}}
+{{- define "pg.promDurationMs" -}}
+{{- $v := .value -}}
+{{- if not (regexMatch "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$" $v) -}}
+{{- fail (printf "%s %q is not a Prometheus duration. Use whole numbers with units in the order y w d h m s ms, e.g. \"30s\" or \"1m30s\"." .key $v) -}}
 {{- end -}}
 {{- $ms := 0 -}}
-{{- range $tok := regexFindAll "[0-9]+(ms|y|w|d|h|m|s)" $iv -1 -}}
+{{- $mult := dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000 "d" 86400000 "w" 604800000 "y" 31536000000 -}}
+{{- range $tok := regexFindAll "[0-9]+(ms|y|w|d|h|m|s)" $v -1 -}}
 {{- $n := regexFind "^[0-9]+" $tok | atoi -}}
 {{- $u := regexReplaceAll "^[0-9]+" $tok "" -}}
-{{- $mult := dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000 "d" 86400000 "w" 604800000 "y" 31536000000 -}}
 {{- $ms = add $ms (mul $n (index $mult $u)) -}}
 {{- end -}}
-{{- if le (mulf (float64 $age) 1000.0) (float64 $ms) -}}
-{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%v) must be greater than ha.agent.monitoring.serviceMonitor.interval (%s). PGHAAgentMultipleLeaders counts an is_leader sample only while it is younger than the cutoff, so a cutoff at or below the scrape interval lets the count drop between scrapes and the alert can never fire, even during a real split-brain. Raise leaderSampleMaxAgeSeconds to about 3x the interval (so one missed scrape does not reset the alert's hold), or shorten the interval." $age $iv) -}}
-{{- end -}}
-{{- end -}}
+{{- $ms -}}
 {{- end -}}
 
 {{- define "pg.validateEtcdBootstrapImage" -}}

@@ -12,9 +12,10 @@
   integer). A real split-brain still fires: both agents keep reporting fresh samples. The
   alert now holds for max(60s, the cutoff), 90s by default, because the old leader's last
   sample keeps counting for up to the cutoff after a failover and a 1m hold could still page
-  on that overlap. The render fails when the cutoff is not greater than
-  `ha.agent.monitoring.serviceMonitor.interval` (with that ServiceMonitor enabled), since such
-  a cutoff renders an alert that can never fire.
+  on that overlap. With that ServiceMonitor enabled, the render fails when
+  the cutoff is not greater than `ha.agent.monitoring.serviceMonitor.interval` plus its
+  `scrapeTimeout` (a sample is stamped at scrape start, so it can be that old when queried),
+  or when the interval is empty or `0`, since either renders an alert that can never fire.
 
 ## 2.9.0 - 2026-11-29
 
