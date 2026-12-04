@@ -364,11 +364,8 @@ type agent struct {
 	// postmaster); snap is the per-tick state the API serves, so a request costs no
 	// probes; pgbr reads the pgBackRest repository and the restore outcome file.
 	intents chan intentRequest
-	// kick asks the reconcile loop for a tick now instead of at the next interval. One
-	// slot, sent without blocking: a pending kick already covers any number of later ones.
-	kick chan struct{}
-	snap atomic.Pointer[control.Snapshot]
-	pgbr pgbackrest.Client
+	snap    atomic.Pointer[control.Snapshot]
+	pgbr    pgbackrest.Client
 
 	// rehashedManagedUsers latches once the md5->scram managed-user re-hash has
 	// succeeded on this node as primary (#199). It runs once per process on the first
@@ -469,7 +466,6 @@ func newAgent(cfg *config.Config, log *slog.Logger) (*agent, error) {
 		// One slot: a second concurrent node-local operation waits on the channel rather
 		// than queueing up behind an unbounded backlog of restarts.
 		intents: make(chan intentRequest, 1),
-		kick:    make(chan struct{}, 1),
 		pgbr:    newPgbackrest(cfg.PGBackrestStanza, cfg.RestoreStatusPath()),
 	}, nil
 }
@@ -539,16 +535,6 @@ func (a *agent) run() {
 			OnAcquired: func(context.Context) {
 				a.metr.SetLeader(true)
 				a.log.Info("acquired leadership")
-				// A fresh cluster's initdb, and a cold boot's promote, wait on exactly this:
-				// act on it now rather than up to a full ReconcileInterval later. Only with no
-				// local postmaster running, though (#402 review): a running standby acquiring
-				// the lease is a failover, and promoting it the instant the lease changes hands
-				// would remove the up-to-one-interval margin the old primary has always had to
-				// notice the loss and fence itself (on etcd its session ends client-side,
-				// slightly after the server expires the key).
-				if !a.sup.Running() {
-					a.requestTick()
-				}
 			},
 			// Involuntary loss only (never Release or shutdown): the chart's
 			// PGHAAgentLeaseRenewFailing alert rates this counter, and until it was wired
@@ -634,8 +620,8 @@ func (a *agent) run() {
 	}
 
 	// A timer, not a ticker: the next tick is due ReconcileInterval after the last one
-	// STARTED (the ticker's cadence), but sooner after a state change (followUpDelay) or a
-	// kick. The first tick runs once the first election attempt has settled (see
+	// STARTED (the ticker's cadence), but sooner after a bootstrap step (followUpDelay). The
+	// first tick runs once the first election attempt has settled (see
 	// electionSettled) instead of a fixed interval later. The wait is polled inside this
 	// select, not ahead of it, so control-API intents and shutdown are serviced throughout.
 	next := time.NewTimer(0)
@@ -643,12 +629,6 @@ func (a *agent) run() {
 	followUps := 0
 	firstTick := true
 	firstTickDeadline := time.Now().Add(a.cfg.ReconcileInterval)
-	// A kick queued while boot ran (OnAcquired fires during it) is already covered by the
-	// immediate first tick; left in the channel it would force a second tick right after.
-	select {
-	case <-a.kick:
-	default:
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -716,14 +696,6 @@ func (a *agent) run() {
 			}
 			ccancel()
 			return
-		case <-a.kick:
-			if !next.Stop() {
-				select {
-				case <-next.C:
-				default:
-				}
-			}
-			next.Reset(0)
 		case <-next.C:
 			// A timer and ctx.Done ready together are picked at random; never tick on a
 			// cancelled ctx -- the next iteration takes the shutdown path.
@@ -866,34 +838,28 @@ func (a *agent) boot(ctx context.Context) error {
 	return nil
 }
 
-// followUpDelay and maxFollowUps bound the quick re-tick after a state change (#401). Bootstrap
-// is a chain of one action per tick (initdb, then start, then a tick that observes the
-// running postmaster and reports Ready), and each link used to wait out a full
-// ReconcileInterval. Only a SUCCESSFUL state change earns a follow-up, and at most
-// maxFollowUps in a row, so a failing action retries at the normal interval and nothing
-// counted in ticks (standbyStallTicks) is shortened by more than that. A kick (OnAcquired, its
-// only sender) only pulls the next tick forward; that tick is counted like any other, so a kick
-// adds at most one early tick per lease acquisition.
+// followUpDelay and maxFollowUps bound the quick re-tick after a bootstrap step (#401). A fresh
+// node's bootstrap is a chain of one action per tick (initdb or clone, then start, then a tick
+// that observes the running postmaster and reports Ready), and each link used to wait out a
+// full ReconcileInterval. Only a SUCCESSFUL step earns a follow-up, and at most maxFollowUps in
+// a row, so a failing action retries at the normal interval and nothing counted in ticks
+// (standbyStallTicks) is shortened by more than that.
 const (
 	followUpDelay = time.Second
 	maxFollowUps  = 3
 )
 
-// followUpActions are the decisions after which the next tick has something new to see.
-// One-shot transitions only: Follow and StayPrimary are what a healthy standby and primary
-// decide on EVERY tick, so listing them would run the loop at followUpDelay forever.
-// RestartLocal is left out (#402 review): it kills a wedged single-node primary, and the
-// restarted postmaster's crash recovery has nothing to show a 1s-later tick but "not serving
-// yet". StartLocal/StartRecovery stay: their follow-up can only re-issue a Start, which is a
-// no-op while the postmaster is up, and the stuck-primary check is timed by the grace, not by
-// ticks.
+// followUpActions are the decisions that earn a follow-up: the two bootstrap steps, which
+// create data on an empty volume and can never make a writer. Everything that can lead to
+// one stays on the ReconcileInterval cadence it has always had (#402 review): StartLocal (a
+// lease holder's start of standby data is followed by its promote), StartRecovery (primary
+// data started read-only, then promoted), Promote, RejoinForward and RestartLocal. A failover
+// therefore keeps the full interval of margin the old primary has always had to notice the
+// loss and fence itself. Follow and StayPrimary are what a healthy node decides on every tick,
+// so listing them would run the loop at followUpDelay forever.
 var followUpActions = map[reconcile.Action]bool{
 	reconcile.BootstrapInitdb: true,
 	reconcile.BootstrapClone:  true,
-	reconcile.Promote:         true,
-	reconcile.RejoinForward:   true,
-	reconcile.StartLocal:      true,
-	reconcile.StartRecovery:   true,
 }
 
 // nextTickDelay is how long the loop waits before the next tick, measured from the end of
@@ -939,14 +905,6 @@ const firstElectionPoll = 100 * time.Millisecond
 // or one naming this node without holding it is a first election attempt still pending.
 func electionSettled(isLeader bool, leader, self string) bool {
 	return isLeader || (leader != "" && leader != self)
-}
-
-// requestTick asks the reconcile loop for a tick now. Never blocks.
-func (a *agent) requestTick() {
-	select {
-	case a.kick <- struct{}{}:
-	default:
-	}
 }
 
 // Every SQL statement the agent sends goes through a.prober on THIS goroutine -- observe, the
@@ -1626,11 +1584,11 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// the bound keeps a primary whose slots are all held by sessions stuck on hung storage
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
-	a.health.peerAvailable(promotablePeerPresent(o.Peers), now)
+	a.health.peerAvailable(promotablePeerPresent(o.Local, o.Peers), now)
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
 	if d, ok := a.health.recoveryOverdue(now); ok {
 		if a.sup.Running() {
-			a.log.Warn("single-node primary restarted by self-health has not accepted connections yet; not killing it again (that would discard its crash-recovery progress) -- check its storage if this persists", "since", d.Round(time.Second))
+			a.log.Warn("single-node primary restarted by self-health has not accepted connections yet; it is left running, since killing it would discard its crash-recovery progress -- check its storage if this persists", "since", d.Round(time.Second))
 		} else {
 			a.log.Warn("single-node primary restarted by self-health exited before accepting connections; reconcile decides whether to start it -- check its log for the cause", "since", d.Round(time.Second))
 		}
@@ -5713,14 +5671,21 @@ func (h *selfHealthTracker) peerAvailable(present bool, now time.Time) {
 	}
 }
 
-// promotablePeerPresent reports whether some peer could take over from this primary: a
-// reachable standby whose timeline and position are known. Only such a peer ends a
-// restarted() disarm (#402 review): a fresh pod with an empty volume (replicas raised to
-// recover) or an unreachable peer cannot promote, so re-arming for it would release the
-// lease and SIGQUIT the crash recovery that is the only copy of the data.
-func promotablePeerPresent(peers []reconcile.PeerState) bool {
+// promotablePeerPresent reports whether some peer could take over from this primary without
+// losing what it has: a reachable standby on the same timeline whose position is at or past
+// this node's last checkpoint (the control-file position observe reads for a down postmaster).
+// Only such a peer ends a restarted() disarm (#402 review). A fresh pod with an empty volume, an
+// unreachable peer, or a standby that is behind cannot take over without losing commits the
+// recovering primary holds, so re-arming for it would release the lease and SIGQUIT the crash
+// recovery that is the only complete copy of the data. An unknown local position counts as
+// "nobody can take over": the disarm stays.
+func promotablePeerPresent(local reconcile.LocalState, peers []reconcile.PeerState) bool {
+	if !local.TimelineOK || !local.LSNOK {
+		return false
+	}
 	for _, p := range peers {
-		if p.Reachable && p.Role == pg.RoleStandby && p.TimelineOK && p.LSNOK {
+		if p.Reachable && p.Role == pg.RoleStandby && p.TimelineOK && p.LSNOK &&
+			p.Timeline == local.Timeline && p.LSN.Uint64() >= local.LSN.Uint64() {
 			return true
 		}
 	}

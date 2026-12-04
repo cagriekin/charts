@@ -40,16 +40,21 @@ func TestNextTickDelay(t *testing.T) {
 // Steady-state decisions must never earn a follow-up, or a healthy node would tick at
 // followUpDelay forever.
 func TestFollowUpActionsExcludeSteadyState(t *testing.T) {
-	// RestartLocal: the restarted postmaster has nothing to observe 1s later, and restarted()
-	// already keeps self-health from judging its recovery.
-	for _, act := range []reconcile.Action{reconcile.NoOp, reconcile.Wait, reconcile.Follow, reconcile.StayPrimary, reconcile.RestartLocal} {
+	for _, act := range []reconcile.Action{reconcile.NoOp, reconcile.Wait, reconcile.Follow, reconcile.StayPrimary} {
 		if followUpActions[act] {
 			t.Errorf("%s is a steady-state decision and must not be a follow-up action", act)
 		}
 	}
-	for _, act := range []reconcile.Action{reconcile.BootstrapInitdb, reconcile.StartLocal, reconcile.Promote, reconcile.BootstrapClone} {
+	// Anything that can lead to a writer keeps the interval cadence, so a failover keeps the
+	// old primary's full interval of fencing margin (#402 review).
+	for _, act := range []reconcile.Action{reconcile.StartLocal, reconcile.StartRecovery, reconcile.Promote, reconcile.RejoinForward, reconcile.RestartLocal} {
+		if followUpActions[act] {
+			t.Errorf("%s can lead to a writer and must not be a follow-up action", act)
+		}
+	}
+	for _, act := range []reconcile.Action{reconcile.BootstrapInitdb, reconcile.BootstrapClone} {
 		if !followUpActions[act] {
-			t.Errorf("%s changes the local postmaster and should be followed up", act)
+			t.Errorf("%s is a bootstrap step and should be followed up", act)
 		}
 	}
 }
@@ -169,42 +174,46 @@ func TestSelfHealthPeerFlickerKeepsGrace(t *testing.T) {
 	}
 }
 
-// Only a peer that could promote ends the restart disarm (#402 review): a fresh pod with an
-// empty volume, or an unreachable one, must not get the recovering primary's lease released.
+// Only a caught-up peer ends the restart disarm (#402 review): a fresh pod with an empty
+// volume, an unreachable one, or a standby behind this node's last checkpoint must not get the
+// recovering primary's lease released.
 func TestPromotablePeerPresent(t *testing.T) {
-	ready := reconcile.PeerState{Name: "pg-1", Reachable: true, Role: pg.RoleStandby, TimelineOK: true, LSNOK: true}
+	local := reconcile.LocalState{HasData: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 1, Lo: 0x100}, LSNOK: true}
+	ready := reconcile.PeerState{Name: "pg-1", Reachable: true, Role: pg.RoleStandby, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 1, Lo: 0x100}, LSNOK: true}
 	empty := reconcile.PeerState{Name: "pg-1", Reachable: true}
 	unreachable := ready
 	unreachable.Reachable = false
 	noPos := ready
 	noPos.LSNOK = false
+	behind := ready
+	behind.LSN = pg.LSN{Hi: 0, Lo: 0xFFFFFFFF}
+	otherTL := ready
+	otherTL.Timeline = 2
+	ahead := ready
+	ahead.LSN = pg.LSN{Hi: 2, Lo: 0}
+	unknownLocal := local
+	unknownLocal.LSNOK = false
 	cases := []struct {
 		name  string
+		local reconcile.LocalState
 		peers []reconcile.PeerState
 		want  bool
 	}{
-		{"no peers", nil, false},
-		{"fresh pod, empty volume", []reconcile.PeerState{empty}, false},
-		{"unreachable standby", []reconcile.PeerState{unreachable}, false},
-		{"standby without a known position", []reconcile.PeerState{noPos}, false},
-		{"streaming standby", []reconcile.PeerState{empty, ready}, true},
+		{"no peers", local, nil, false},
+		{"fresh pod, empty volume", local, []reconcile.PeerState{empty}, false},
+		{"unreachable standby", local, []reconcile.PeerState{unreachable}, false},
+		{"standby without a known position", local, []reconcile.PeerState{noPos}, false},
+		{"standby behind the local checkpoint", local, []reconcile.PeerState{behind}, false},
+		{"standby on another timeline", local, []reconcile.PeerState{otherTL}, false},
+		{"local position unknown", unknownLocal, []reconcile.PeerState{ready}, false},
+		{"standby at the local checkpoint", local, []reconcile.PeerState{empty, ready}, true},
+		{"standby past the local checkpoint", local, []reconcile.PeerState{behind, ahead}, true},
 	}
 	for _, tc := range cases {
-		if got := promotablePeerPresent(tc.peers); got != tc.want {
+		if got := promotablePeerPresent(tc.local, tc.peers); got != tc.want {
 			t.Errorf("%s: promotablePeerPresent = %v, want %v", tc.name, got, tc.want)
 		}
 	}
-}
-
-func TestRequestTickNeverBlocks(t *testing.T) {
-	a := &agent{kick: make(chan struct{}, 1)}
-	a.requestTick()
-	a.requestTick() // a pending kick already covers this one
-	if len(a.kick) != 1 {
-		t.Fatalf("want one pending kick, got %d", len(a.kick))
-	}
-	var nilKick agent
-	nilKick.requestTick() // a test agent without the channel must not hang
 }
 
 // The first tick waits for a DCS view it can decide on (#402 review): holding the lease, or a
