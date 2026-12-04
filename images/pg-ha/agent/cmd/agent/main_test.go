@@ -2241,8 +2241,9 @@ func TestDiscardTornCloneRearmsBootstrapClone(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &agent{
-		cfg: &config.Config{PGDATA: pgdata, PodName: "pg-1"},
-		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		cfg:  &config.Config{PGDATA: pgdata, PodName: "pg-1"},
+		metr: observe.New(),
+		log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	// The marker must live OUTSIDE PGDATA: pg_basebackup requires an empty target, so anything
 	// inside would be destroyed by the operation it tracks.
@@ -2273,8 +2274,9 @@ func TestEndCloneClearsTheMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &agent{
-		cfg: &config.Config{PGDATA: pgdata, PodName: "pg-1"},
-		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		cfg:  &config.Config{PGDATA: pgdata, PodName: "pg-1"},
+		metr: observe.New(),
+		log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	a.beginClone()
 	a.endClone()
@@ -5311,8 +5313,8 @@ func TestDataUnrecoverableEvidence(t *testing.T) {
 		// a checkpoint message at FATAL is not the standby-mode PANIC (#404 review).
 		{"[44] FATAL:  could not locate required checkpoint record at 0/5000060", false},
 		{"[44] FATAL:  invalid checkpoint record", false},
-		{"[44] FATAL:  requested timeline 4 is not a child of this server's history", true},
-		{"[44] FATAL:  requested timeline 4 does not contain minimum recovery point 0/9000000 on timeline 3", true},
+		{"[44] FATAL:  requested timeline 4 is not a child of this server's history", false},
+		{"[44] FATAL:  requested timeline 4 does not contain minimum recovery point 0/9000000 on timeline 3", false},
 		{"[41] LOG:  startup process (PID 44) was terminated by signal 9: Killed", false},
 		{"[41] FATAL:  could not create shared memory segment: No space left on device", false},
 		{"[41] FATAL:  configuration file \"/etc/postgresql/conf.d/x.conf\" contains errors", false},
@@ -5429,8 +5431,14 @@ func TestAMissedProbeKeepsTheServeProofClock(t *testing.T) {
 	b := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
 	b.cfg.PGDATA = a.cfg.PGDATA
 	b.loadStandbyStartFailures()
-	if _, err := os.Stat(b.standbyStartFailuresPath()); b.standbyStartFailures != 0 || !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("a malformed count must load as zero and be removed: count=%d stat err=%v", b.standbyStartFailures, err)
+	// #404 review: a malformed count loads as zero but is KEPT for inspection (no silent
+	// fallback), marked dirty so the next reset removes it.
+	if _, err := os.Stat(b.standbyStartFailuresPath()); b.standbyStartFailures != 0 || err != nil || !b.standbyStartFailuresDirty {
+		t.Fatalf("a malformed count must load as zero and be kept, dirty: count=%d stat err=%v dirty=%v", b.standbyStartFailures, err, b.standbyStartFailuresDirty)
+	}
+	b.setStandbyStartFailures(0)
+	if _, err := os.Stat(b.standbyStartFailuresPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the next reset must remove the kept file: stat err=%v", err)
 	}
 }
 
@@ -5530,5 +5538,95 @@ func TestRecloneLocalResetsTheRewindFailureStreak(t *testing.T) {
 	}
 	if a.rewindFailures != 0 || a.rewindFailureTarget != "" {
 		t.Fatalf("rewind streak survived the re-clone: failures=%d target=%q", a.rewindFailures, a.rewindFailureTarget)
+	}
+}
+
+// #404 review: serving read-only for the proof window is not evidence the leader has an old
+// primary's commits (a StartRecovery start serves while replaying its own diverged WAL). The
+// primary-history mark clears only once the node streams from the lease holder.
+func TestPrimaryHistoryClearsOnlyWhenStreamingFromTheHolder(t *testing.T) {
+	d := &fakeDCS{holder: "pg-0"}
+	a := newTestAgent(t, &fakePostmaster{}, d)
+	if err := a.recordPrimaryHistory(); err != nil {
+		t.Fatal(err)
+	}
+	serve := func() reconcile.Observation {
+		a.standbyServingSince = time.Now().Add(-standbyServeProof - time.Minute)
+		o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}, LocalProcessAlive: true}
+		a.observeStandbyStartFailures(&o, false)
+		return o
+	}
+	if o := serve(); !o.LocalPrimaryHistory {
+		t.Fatal("serving without streaming from the holder must keep the primary-history mark")
+	}
+	streaming := true
+	a.localStreaming = &streaming
+	a.followUpstream = "pg-1"
+	if o := serve(); !o.LocalPrimaryHistory {
+		t.Fatal("streaming from a node that is not the lease holder must keep the mark")
+	}
+	a.followUpstream = "pg-0"
+	if o := serve(); o.LocalPrimaryHistory {
+		t.Fatal("streaming from the lease holder past the proof window must clear the mark")
+	}
+}
+
+// #404 review: with the maintenance marker unreadable the pause state is unknown, so a failed
+// start is not counted (it may be an operator's start during a pause) and the tick is not a resume.
+func TestAnUnreadableMarkerNeitherCountsNorResumes(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{outputTail: recoveryPanicTail}, &fakeDCS{})
+	a.unstartablePaused = true
+	a.setStandbyStartFailures(standbyStartFailureLimit)
+	a.standbyStartPending = true
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}, MarkerUnreadable: true}
+	a.observeStandbyStartFailures(&o, false)
+	if a.standbyStartFailures != standbyStartFailureLimit {
+		t.Fatalf("an unreadable marker must not reset (resume) or count: failures=%d", a.standbyStartFailures)
+	}
+	if !a.unstartablePaused || o.StandbyUnstartable {
+		t.Fatalf("the last known pause state must stand: paused=%v unstartable=%v", a.unstartablePaused, o.StandbyUnstartable)
+	}
+	if !a.standbyStartPending {
+		t.Fatal("the pending start must wait for a readable marker, not be consumed")
+	}
+}
+
+// #404 review: a re-clone refused before any clone starts (identity check, unwritable marker)
+// must not be retried every tick forever; after recloneRefusalLimit it counts as spent so the
+// node goes back to starting postgres. A reset of the count re-arms it.
+func TestRepeatedRecloneRefusalsSpendTheReclone(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a.setStandbyStartFailures(standbyStartFailureLimit)
+	a.recloneRefusals = recloneRefusalLimit - 1
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
+	if o.UnstartableRecloneSpent {
+		t.Fatal("below the refusal limit the re-clone must still be available")
+	}
+	a.recloneRefusals = recloneRefusalLimit
+	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
+	if !o.UnstartableRecloneSpent {
+		t.Fatal("at the refusal limit the re-clone must count as spent")
+	}
+	a.unstartableRejoinTried = true
+	a.setStandbyStartFailures(0)
+	if a.recloneRefusals != 0 || a.unstartableRejoinTried {
+		t.Fatalf("a reset must clear the episode state: refusals=%d rejoinTried=%v", a.recloneRefusals, a.unstartableRejoinTried)
+	}
+}
+
+// #404 review: the gauge drops the moment a clone begins, not after act returns, so a re-clone
+// that blocks act for hours does not page "no re-clone running".
+func TestBeginCloneDropsTheUnstartableGauge(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a.setStandbyStartFailures(standbyStartFailureLimit)
+	a.publishStandbyUnstartable()
+	if !strings.Contains(scrapeMetrics(t, a), "pg_ha_agent_standby_unstartable 1") {
+		t.Fatal("test setup: the gauge should read 1")
+	}
+	a.beginClone()
+	if !strings.Contains(scrapeMetrics(t, a), "pg_ha_agent_standby_unstartable 0") {
+		t.Fatal("beginClone must publish the reset count")
 	}
 }

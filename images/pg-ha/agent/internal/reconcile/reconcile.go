@@ -196,6 +196,9 @@ type Observation struct {
 	// fix, and every re-clone is a full base backup (a failed one also leaves a .diverged.<ts> copy
 	// on the PVC), so the re-clone runs once.
 	UnstartableRecloneSpent bool
+	// UnstartableRejoinTried: a rejoin already ran while StandbyUnstartable held, so a newer-
+	// timeline peer no longer defers the re-clone (#404 review).
+	UnstartableRejoinTried bool
 	// LocalPrimaryHistory: this volume carried primary-state data that the agent last started
 	// read-only or rejoined, and has not yet proven itself as a standby (#404 review). Its
 	// control file can read "in archive recovery" once such a start found its checkpoint, so
@@ -584,7 +587,12 @@ func Decide(o Observation) Decision {
 		// can hold commits acknowledged to clients, which the checkpoint comparison cannot see,
 		// and a successful re-clone deletes the only copy. Those starts are still counted, so
 		// pg_ha_agent_standby_unstartable pages and an operator decides.
-		if o.StandbyUnstartable && o.Local.InRecovery && !o.LocalPrimaryHistory && !o.UnstartableRecloneSpent {
+		//
+		// A newer-timeline peer gets one rejoin first (#404 review): a standby past the new
+		// timeline's fork point also fails its starts, and pg_rewind repairs that in seconds where
+		// a re-clone costs a base backup and the one attempt. The rejoin keeps the count, so if it
+		// does not converge the next unstartable verdict re-clones.
+		if o.StandbyUnstartable && o.Local.InRecovery && !o.LocalPrimaryHistory && !o.UnstartableRecloneSpent && (newer == nil || o.UnstartableRejoinTried) {
 			if p := primaryNamed(o, o.LeaderIdentity); p != nil && recloneKeepsNoNewerHistory(o, p) {
 				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline); re-clone from the lease holder (the old copy is kept only if the clone fails)")
 			}

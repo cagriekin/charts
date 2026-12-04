@@ -858,8 +858,14 @@ func TestDecideReclonesAnUnstartableStandbyAheadOfTheOlderTimelineRejoin(t *test
 		StandbyUnstartable: true,
 		LocalWALTimeline:   4,
 	}
+	// #404 review: a newer-timeline peer gets one rejoin first; pg_rewind repairs a fork in
+	// seconds where a re-clone costs a base backup and the one attempt.
+	if d := Decide(o); d.Action != RejoinForward || d.Target != "pg-0" {
+		t.Fatalf("got %v %q (%s), want RejoinForward pg-0 before any re-clone", d.Action, d.Target, d.Reason)
+	}
+	o.UnstartableRejoinTried = true
 	if d := Decide(o); d.Action != RecloneLocal || d.Target != "pg-0" {
-		t.Fatalf("got %v %q (%s), want RecloneLocal pg-0", d.Action, d.Target, d.Reason)
+		t.Fatalf("got %v %q (%s), want RecloneLocal pg-0 once the rejoin did not converge", d.Action, d.Target, d.Reason)
 	}
 	o.UnstartableRecloneSpent = true
 	if d := Decide(o); d.Action != RejoinForward {

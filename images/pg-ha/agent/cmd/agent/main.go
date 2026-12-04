@@ -254,6 +254,18 @@ type agent struct {
 	standbyStartFailuresDirty bool
 	// unstartablePaused: the previous tick was paused, so this one is a resume.
 	unstartablePaused bool
+	// primaryHistoryClearWarned rate-limits a failing removal of the primary-history mark; its own
+	// latch, so it never hides (or is hidden by) a count-persist failure (#404 review).
+	primaryHistoryClearWarned bool
+	// unstartableRejoinTried: a rejoin ran while the start count stood at the limit, so the next
+	// unstartable verdict may re-clone. A timeline fork pg_rewind can repair gets that cheaper
+	// repair once before a full base backup (#404 review). Cleared with the count.
+	unstartableRejoinTried bool
+	// recloneRefusals counts RecloneLocal attempts that failed before any clone started (the
+	// cluster-identity check, an unwritable marker). At recloneRefusalLimit the re-clone counts as
+	// spent for this incarnation, so the node goes back to starting postgres instead of retrying
+	// a refused re-clone every tick (#404 review). Cleared with the count.
+	recloneRefusals int
 
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
@@ -2926,6 +2938,9 @@ func (a *agent) beginClone() {
 	// fresh copy, so they must not carry over and re-clone it after a single failure.
 	a.standbyStartPending, a.standbyServingSince = false, time.Time{}
 	a.setStandbyStartFailures(0)
+	// Published now, not after act: a re-clone blocks act for the whole base backup, and the
+	// gauge left at 1 would page "no re-clone running" while one is (#404 review).
+	a.publishStandbyUnstartable()
 	a.clearPrimaryHistory()
 	if err := os.WriteFile(a.cloneMarkerPath(), []byte(a.cfg.PodName+"\n"), 0o600); err != nil {
 		a.log.Warn("write the clone-in-progress marker; an interrupted clone will need a manual PVC delete", "err", err)
@@ -4638,6 +4653,9 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// diverged on the same timeline number rewinds nothing, succeeds, and the start PANICs again;
 	// zeroing the count on every attempt kept StandbyUnstartable from ever rising, so the node
 	// rejoined forever. A rejoin that re-clones resets it in beginClone.
+	if a.standbyStartFailures >= standbyStartFailureLimit {
+		a.unstartableRejoinTried = true
+	}
 	// Invariant 9: never rewind/reclone onto a different cluster. Checked before the
 	// demote so a healthy node is not stopped for a doomed rejoin.
 	if err := a.assertSameCluster(ctx, target); err != nil {
@@ -4803,7 +4821,15 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	} else if serving && a.standbyServingSince.IsZero() {
 		a.standbyServingSince = time.Now()
 	}
+	// The pause state comes from the marker: unreadable, it is unknown -- on the first ticks after
+	// an agent restart it reads as unpaused -- so neither count a start nor treat the tick as a
+	// resume (#404 review). The previous tick's pause state stands for the verdict below.
+	markerKnown := !o.MarkerUnreadable
+	if !markerKnown {
+		paused = a.unstartablePaused
+	}
 	switch {
+	case !markerKnown:
 	case a.unstartablePaused && !paused:
 		// First tick after a resume, ahead of the serving cases so a node already serving again
 		// cannot skip it (#404 review). The operator may have changed the data by hand (an
@@ -4815,7 +4841,11 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	case serving:
 		a.standbyStartPending = false
 		a.setStandbyStartFailures(0)
-		if o.Local.InRecovery {
+		// Serving read-only says nothing about whether the leader has an old primary's commits:
+		// a StartRecovery start serves while replaying its own diverged local WAL (#404 review).
+		// The mark clears only once the node streams from the lease holder, which a walsender
+		// refuses to a standby whose history the holder does not share.
+		if o.Local.InRecovery && a.streamingFromHolder() {
 			a.clearPrimaryHistory()
 		}
 		if !a.unstartableMarkerCleared {
@@ -4845,6 +4875,7 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	}
 	a.unstartablePaused = paused
 	o.StandbyUnstartable = !paused && a.standbyStartFailures >= standbyStartFailureLimit
+	o.UnstartableRejoinTried = a.unstartableRejoinTried
 	o.LocalPrimaryHistory = a.hasPrimaryHistory()
 	if o.StandbyUnstartable {
 		tl, err := highestWALTimeline(filepath.Join(a.cfg.PGDATA, "pg_wal"))
@@ -4860,6 +4891,10 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	}
 	_, err := os.Stat(a.unstartableRecloneMarker())
 	switch {
+	case a.recloneRefusals >= recloneRefusalLimit:
+		// Refused before any clone, repeatedly: spent for this incarnation, so the node goes
+		// back to starting postgres and the gauge pages (#404 review).
+		o.UnstartableRecloneSpent = true
 	case err == nil:
 		o.UnstartableRecloneSpent = true
 		a.unstartableMarkerWarned = false
@@ -4886,6 +4921,16 @@ func (a *agent) publishStandbyUnstartable() {
 
 // standbyServeProof is how long a start must keep serving before it counts as good.
 const standbyServeProof = 5 * time.Minute
+
+// recloneRefusalLimit is how many RecloneLocal attempts may fail before any clone starts before
+// the re-clone counts as spent for this incarnation.
+const recloneRefusalLimit = 3
+
+// streamingFromHolder reports whether this tick saw the local standby streaming from the current
+// lease holder.
+func (a *agent) streamingFromHolder() bool {
+	return a.localStreaming != nil && *a.localStreaming && a.followUpstream != "" && a.followUpstream == a.dcs.Leader()
+}
 
 // standbyStartFailuresPath holds the failure count beside PGDATA, on the PVC (#404 review). In
 // memory alone it reset on every agent or container restart, and a node whose restarts came
@@ -4918,6 +4963,9 @@ func (a *agent) setStandbyStartFailures(n int) {
 	}
 	a.standbyStartFailuresDirty = n != 0
 	a.unstartableCountWarned = false
+	if n == 0 {
+		a.unstartableRejoinTried, a.recloneRefusals = false, 0
+	}
 }
 
 // primaryHistoryPath marks, beside PGDATA, that this volume carried primary-state data the agent
@@ -4945,8 +4993,10 @@ func (a *agent) hasPrimaryHistory() bool {
 // replaced it.
 func (a *agent) clearPrimaryHistory() {
 	if err := os.Remove(a.primaryHistoryPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		a.warnOnce(&a.unstartableCountWarned, "clear the primary-history mark", "path", a.primaryHistoryPath(), "err", err)
+		a.warnOnce(&a.primaryHistoryClearWarned, "clear the primary-history mark", "path", a.primaryHistoryPath(), "err", err)
+		return
 	}
+	a.primaryHistoryClearWarned = false
 }
 
 // dropStandbyStartFailuresFile removes a count file that loaded as zero. Every later reset is a
@@ -4958,21 +5008,23 @@ func (a *agent) dropStandbyStartFailuresFile() {
 }
 
 // loadStandbyStartFailures restores the persisted count at boot. An unreadable or malformed file
-// counts as zero: the safe side, which only delays a re-clone.
+// is reported at Error and KEPT for inspection (#404 review: no silent fallback). The in-memory
+// count starts at zero, the side that never deletes data, and the file is marked dirty so the
+// next reset on a proven-serving start removes it.
 func (a *agent) loadStandbyStartFailures() {
 	b, err := os.ReadFile(a.standbyStartFailuresPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	if err != nil {
-		a.log.Warn("read the failed standby start count; starting from zero", "path", a.standbyStartFailuresPath(), "err", err)
-		a.dropStandbyStartFailuresFile()
+		a.log.Error("read the failed standby start count; not counting toward a re-clone until this node serves again (fix or remove the file)", "path", a.standbyStartFailuresPath(), "err", err)
+		a.standbyStartFailuresDirty = true
 		return
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || n < 0 {
-		a.log.Warn("malformed failed standby start count; starting from zero", "path", a.standbyStartFailuresPath(), "content", strings.TrimSpace(string(b)))
-		a.dropStandbyStartFailuresFile()
+		a.log.Error("malformed failed standby start count; not counting toward a re-clone until this node serves again (fix or remove the file)", "path", a.standbyStartFailuresPath(), "content", strings.TrimSpace(string(b)))
+		a.standbyStartFailuresDirty = true
 		return
 	}
 	a.standbyStartFailures = n
@@ -5002,8 +5054,13 @@ func (a *agent) warnOnce(latch *bool, msg string, args ...any) {
 //     "could not locate a valid checkpoint record", and "invalid checkpoint record"), or that
 //     its redo location cannot be found;
 //   - a PANIC that the checkpoint's timeline does not fit this directory's history;
-//   - a PANIC that WAL replay hit references to pages the data directory does not have;
-//   - a FATAL that a requested timeline is not in, or does not cover, this directory's history.
+//   - a PANIC that WAL replay hit references to pages the data directory does not have.
+//
+// Not matched (#404 review): the FATALs "requested timeline N is not a child of this server's
+// history" and "does not contain minimum recovery point". They are the ordinary shape of a
+// standby ahead of a newer timeline's fork point, which pg_rewind repairs in seconds, and they
+// are also what a user-set recovery_target_timeline produces on every standby, where a re-clone
+// would cost every node a base backup and leave the setting broken.
 //
 // Every start the agent counts runs in standby mode (standby.signal), where WAL that is merely
 // MISSING -- an archive or upstream outage -- makes the startup process wait and retry, not
@@ -5020,16 +5077,11 @@ func dataUnrecoverableEvidence(stderr string) string {
 		if strings.Contains(line, "No space left on device") || strings.Contains(line, "Input/output error") {
 			continue
 		}
-		isPanic := strings.Contains(line, "PANIC:")
-		isFatal := strings.Contains(line, "FATAL:")
-		switch {
-		case isPanic && (strings.Contains(line, "could not locate a valid checkpoint record") ||
+		if strings.Contains(line, "PANIC:") && (strings.Contains(line, "could not locate a valid checkpoint record") ||
 			strings.Contains(line, "invalid checkpoint record") ||
 			strings.Contains(line, "could not find redo location") ||
 			strings.Contains(line, "unexpected timeline ID") ||
-			strings.Contains(line, "WAL contains references to invalid pages")),
-			isFatal && (strings.Contains(line, "is not a child of this server's history") ||
-				strings.Contains(line, "does not contain minimum recovery point")):
+			strings.Contains(line, "WAL contains references to invalid pages")) {
 			return strings.TrimSpace(line)
 		}
 	}
@@ -5091,17 +5143,21 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 		return fmt.Errorf("refusing to re-clone %s: the postmaster is running", a.cfg.PGDATA)
 	}
 	if err := a.assertSameCluster(ctx, target); err != nil {
+		a.recloneRefusals++
 		return err
 	}
-	a.followUpstream = ""
 	// Recorded BEFORE the clone, so the attempt is spent whatever the clone does: a clone can fail
 	// after pg_basebackup finished (its Follow step) and leave a complete copy plus a .diverged
 	// one, and re-earning the attempt from there would repeat full base backups for a cause the
 	// data never had. If the record cannot be written, nothing is cloned.
 	// Durably (file and directory fsync): a marker lost to a power cut would allow a second clone.
 	if err := atomicfile.Write(a.unstartableRecloneMarker(), []byte(time.Now().UTC().Format(time.RFC3339)+" "+target+"\n"), 0o600); err != nil {
+		a.recloneRefusals++
 		return fmt.Errorf("record the unstartable re-clone at %s: %w", a.unstartableRecloneMarker(), err)
 	}
+	// Only once the clone is certain to run: a refused re-clone leaves the follow latch, and the
+	// slot cleanup it drives, as they were (#404 review).
+	a.followUpstream = ""
 	a.unstartableMarkerCleared = false
 	// A rewind-failure streak against the old data says nothing about the fresh copy; carried
 	// over, it could escalate the next ordinary rewind straight to a second full re-clone.
