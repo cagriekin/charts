@@ -990,6 +990,12 @@ func (a *agent) localRestoredAt() string {
 	if err != nil {
 		return ""
 	}
+	return restoreClaim(rec)
+}
+
+// restoreClaim is the claim a restore record still makes -- its RestoredAt -- or "" when there is
+// none or it was adopted.
+func restoreClaim(rec pgbackrest.RestoreRecord) string {
 	// An ADOPTED restore has no claim left to make (#288 review, round 2). Once this volume's
 	// history became the cluster's -- this node promoted on it, and the highwater marker
 	// records that timeline -- later elections are decided by position alone, exactly as they
@@ -3826,31 +3832,35 @@ func (a *agent) startPostgres(ctx context.Context) error {
 // recovery.signal alone does not mark a restore in flight. When standby.signal sits beside it
 // (an interrupted restore start, or a restart on a non-holder) PostgreSQL ignores it and, on
 // promotion, unlinks only standby.signal (xlog.c CleanupAfterArchiveRecovery), so a promoted
-// node can keep it indefinitely. The restore is in flight only while backup_label is still
-// there (not yet started) or pg_control says archive recovery (started, interrupted). Anything
-// else is a leftover: recovery.signal goes too, or the next primary start would re-enter
-// targeted recovery. Follow drops a recovery.signal a clone or rewind copied from its source.
+// node can keep it indefinitely, and a clone or rewind copies it. restoreInFlight decides; a
+// leftover recovery.signal goes too, or the next primary start would re-enter targeted
+// recovery. Follow drops a recovery.signal a clone or rewind copied from its source.
 //
-// Every start goes through startPostgres with the postmaster stopped, so the edit cannot race
-// PostgreSQL's own rewrite of auto.conf. Failing to check refuses the start.
+// Never while a postmaster is alive (#406 review): Start is a no-op on a running or still
+// starting postmaster, and PostgreSQL rewrites auto.conf wholesale on ALTER SYSTEM, so an edit
+// under it could lose the operator's change. Failing to check refuses the start.
 func (a *agent) clearStaleRecoveryTargets(ctx context.Context) error {
+	if a.sup.Running() {
+		return nil
+	}
 	recSig := filepath.Join(a.cfg.PGDATA, "recovery.signal")
 	_, rerr := os.Stat(recSig)
 	if rerr != nil && !os.IsNotExist(rerr) {
 		return fmt.Errorf("stat recovery.signal: %w", rerr)
 	}
 	if rerr == nil {
-		inFlight, err := a.restoreInFlight(ctx)
+		inFlight, why, err := a.restoreInFlight(ctx)
 		if err != nil {
 			return err
 		}
 		if inFlight {
+			a.log.Info("keeping recovery.signal and the recovery target: a restore is in flight", "reason", why)
 			return nil
 		}
 		if err := os.Remove(recSig); err != nil {
 			return fmt.Errorf("remove leftover recovery.signal: %w", err)
 		}
-		a.log.Warn("removed a leftover recovery.signal: no restore is in flight (no backup_label, pg_control not in archive recovery)", "path", recSig)
+		a.log.Warn("removed a leftover recovery.signal: no restore is in flight", "path", recSig, "reason", why)
 	}
 	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
 	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
@@ -3864,41 +3874,67 @@ func (a *agent) clearStaleRecoveryTargets(ctx context.Context) error {
 	return nil
 }
 
-// restoreInFlight reports whether a recovery.signal belongs to a restore that has not finished:
-// a pgBackRest backup_label (PostgreSQL has not started on the restored backup yet) or pg_control
-// in archive recovery (the restore's start was interrupted). Only pgBackRest's label counts:
-// pg_rewind and pg_basebackup also leave a backup_label beside a recovery.signal they copied from
-// their source, and a kill before Follow removes that copy must not read as a restore.
-func (a *agent) restoreInFlight(ctx context.Context) (bool, error) {
+// restoreInFlight reports whether a recovery.signal belongs to a restore that has not finished,
+// and why (#406).
+//
+// With a backup_label, PostgreSQL has not started on this directory yet. pg_basebackup's default
+// label and pg_rewind's label are the agent's own clone and rewind, which copy recovery.signal
+// from their source, so a kill before Follow removes the copy must not read as a restore. Any
+// other label -- pgBackRest's, or a restore an operator staged with barman, wal-g or a custom
+// label -- is a restore that has not started: dropping its target would bring it up at the end
+// of its WAL instead of the requested point.
+//
+// Without a label the restore has started, and it is still in flight only while pg_control says
+// recovery AND the volume carries an unadopted restore claim (restore.sh's record, adopted once
+// this node serves as primary on it). pg_control alone cannot tell an interrupted restore from a
+// standby -- a clean stop of either reads "shut down in recovery" -- but the claim can: a clone
+// or rewind drops it (dropRestoreRecord), so a standby that inherited a recovery.signal is not a
+// restore and cannot keep a target that would promote it. A restore staged outside restore.sh
+// writes no claim, so its target survives only up to its first start. An unreadable record
+// refuses the start rather than guess.
+func (a *agent) restoreInFlight(ctx context.Context) (bool, string, error) {
 	label, err := os.ReadFile(filepath.Join(a.cfg.PGDATA, "backup_label"))
 	if err != nil && !os.IsNotExist(err) {
-		return false, fmt.Errorf("read backup_label: %w", err)
+		return false, "", fmt.Errorf("read backup_label: %w", err)
 	}
 	if err == nil {
-		if isPgBackRestLabel(string(label)) {
-			return true, nil
+		if src := agentCopyLabel(string(label)); src != "" {
+			return false, "backup_label was written by " + src + ", which copied recovery.signal from its source", nil
 		}
-		return false, nil
+		return true, "backup_label of a restore that has not started", nil
 	}
 	ci, err := a.readControlData(ctx)
 	if err != nil {
-		return false, fmt.Errorf("read pg_control to classify recovery.signal: %w", err)
+		return false, "", fmt.Errorf("read pg_control to classify recovery.signal: %w", err)
 	}
 	if ci.State == "" {
-		return false, fmt.Errorf("read pg_control to classify recovery.signal: no cluster state in pg_controldata output")
+		return false, "", fmt.Errorf("read pg_control to classify recovery.signal: no cluster state in pg_controldata output")
 	}
-	return ci.InRecovery, nil
+	if !ci.InRecovery {
+		return false, "no backup_label and pg_control says " + ci.State, nil
+	}
+	rec, err := a.pgbr.LastRestore()
+	if err != nil {
+		return false, "", fmt.Errorf("read the restore record to classify recovery.signal: %w", err)
+	}
+	if restoreClaim(rec) == "" {
+		return false, "pg_control says " + ci.State + " but this volume carries no unadopted restore (a clone, a rewind, or an adopted restore)", nil
+	}
+	return true, "pg_control says " + ci.State + " and the restore record is not adopted yet", nil
 }
 
-// isPgBackRestLabel matches the LABEL line pgBackRest passes to pg_backup_start
-// ("pgBackRest backup started at <timestamp>", pgbackrest src/db/db.c).
-func isPgBackRestLabel(label string) bool {
+// agentCopyLabel names the agent's own tool that wrote a backup_label, or "". The agent clones
+// with pg_basebackup's default label; pg_rewind writes BACKUP METHOD: pg_rewind and no LABEL.
+func agentCopyLabel(label string) string {
 	for _, line := range strings.Split(label, "\n") {
-		if strings.HasPrefix(line, "LABEL: pgBackRest backup started at ") {
-			return true
+		switch strings.TrimSpace(line) {
+		case "LABEL: pg_basebackup base backup":
+			return "pg_basebackup"
+		case "BACKUP METHOD: pg_rewind":
+			return "pg_rewind"
 		}
 	}
-	return false
+	return ""
 }
 
 // reloadPostgres reloads the supervised postmaster and re-arms the TLS check (#395). `ssl` is a

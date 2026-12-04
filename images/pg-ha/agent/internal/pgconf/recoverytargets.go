@@ -19,7 +19,11 @@ var recoveryTargetRe = regexp.MustCompile(`(?i)^[ \t]*(recovery_target(?:_[a-z]+
 // `recovery_target_action = 'promote'`, ...) and nothing removes it after the restore promotes.
 // PostgreSQL ignores it on a primary but honours it on every later recovery of that directory,
 // standby mode included, and pg_basebackup copies the file to every clone. A standby carrying a
-// past target stops at its first newer commit and promotes: a second writer (VIBEC-969).
+// past target stops at its first newer commit and promotes: a second writer (#406).
+//
+// recovery_target_timeline goes too, deliberately. It does not stop recovery, but a restore's
+// `--target-timeline` pin copied to a standby keeps it off every timeline a later failover
+// creates, and the default ('latest') is what a streaming standby in this cluster needs.
 //
 // The caller runs with the postmaster stopped, the same rule as RemoveRecoveryConfig: PostgreSQL
 // rewrites this file wholesale on ALTER SYSTEM. A missing file has nothing to remove.

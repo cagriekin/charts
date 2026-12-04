@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cagriekin/pg-ha-agent/internal/pgbackrest"
 	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
 )
 
@@ -52,6 +53,17 @@ func writeLabel(t *testing.T, a *agent, body string) {
 	}
 }
 
+// writeRestoreRecord puts restore.sh's status file beside PGDATA and points the agent at it.
+func writeRestoreRecord(t *testing.T, a *agent, body string) {
+	t.Helper()
+	a.pgbr = pgbackrest.Client{StatusPath: a.cfg.RestoreStatusPath()}
+	if err := os.WriteFile(a.cfg.RestoreStatusPath(), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const unadoptedRestore = "exitCode=0\nrestoredAt=2026-12-04T09:30:00Z\n"
+
 func autoConfHasTargets(t *testing.T, a *agent) bool {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"))
@@ -64,7 +76,7 @@ func autoConfHasTargets(t *testing.T, a *agent) bool {
 	return strings.Contains(string(b), "\nrecovery_target")
 }
 
-// VIBEC-969: a standby cloned from a restored primary inherits the restore's recovery target
+// #406: a standby cloned from a restored primary inherits the restore's recovery target
 // in postgresql.auto.conf. In standby mode PostgreSQL still stops at it and, with
 // recovery_target_action = 'promote', comes up as a second writer.
 func TestStandbyStartClearsInheritedRecoveryTargets(t *testing.T) {
@@ -91,6 +103,7 @@ func TestInterruptedRestoreStartKeepsRecoveryTargets(t *testing.T) {
 	a := newTestAgent(t, pm, &fakeDCS{leader: true})
 	writePGDATAFiles(t, a, "recovery.signal", "backup_label.old")
 	fakeControlData(t, a, "in archive recovery")
+	writeRestoreRecord(t, a, unadoptedRestore)
 	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
 		t.Fatalf("act: %v", err)
@@ -229,5 +242,101 @@ func TestStartRefusedWhenRecoveryTargetsCannotBeCleared(t *testing.T) {
 	}
 	if pm.started {
 		t.Fatal("postgres must not start")
+	}
+}
+
+// #406 review: a standby that inherited recovery.signal and the target (cloned before Follow
+// removed the copy, then streaming so Follow never ran again) is cleanly stopped and restarts.
+// pg_control reads "shut down in recovery" exactly as an interrupted restore would; with no
+// unadopted restore on the volume it is a standby, and keeping the target would promote it.
+func TestStrayRecoverySignalOnStoppedStandbyIsNotARestore(t *testing.T) {
+	for name, record := range map[string]string{
+		"no record":      "",
+		"adopted record": unadoptedRestore + "adoptedAt=2026-12-04T09:40:00Z\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{})
+			writePGDATAFiles(t, a, "recovery.signal", "standby.signal")
+			fakeControlData(t, a, "shut down in recovery")
+			if record != "" {
+				writeRestoreRecord(t, a, record)
+			}
+			obs := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("act: %v", err)
+			}
+			if !pm.started {
+				t.Fatal("the standby must start")
+			}
+			if exists(t, a, "recovery.signal") || autoConfHasTargets(t, a) {
+				t.Fatal("a standby's stray recovery.signal and its target must be removed")
+			}
+		})
+	}
+}
+
+// A restore cleanly stopped mid-replay also reads "shut down in recovery"; its unadopted record
+// is what keeps it a restore.
+func TestCleanlyStoppedRestoreKeepsRecoveryTargets(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{leader: true})
+	writePGDATAFiles(t, a, "recovery.signal", "backup_label.old")
+	fakeControlData(t, a, "shut down in recovery")
+	writeRestoreRecord(t, a, unadoptedRestore)
+	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+		t.Fatal("a restore stopped mid-replay must keep its target and recovery.signal")
+	}
+}
+
+// #406 review: a restore staged with another tool (barman, wal-g, a hand-made label) has not
+// started yet; dropping its target would bring it up at the end of its WAL.
+func TestForeignRestoreLabelKeepsRecoveryTargets(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{leader: true})
+	writePGDATAFiles(t, a, "recovery.signal")
+	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: Barman backup main 20261204T090000\n")
+	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+		t.Fatal("a staged restore must keep its target and recovery.signal")
+	}
+}
+
+// #406 review: Start is a no-op on a live postmaster, so nothing may be edited under it.
+func TestRunningPostmasterLeavesRecoveryFilesAlone(t *testing.T) {
+	pm := &fakePostmaster{running: true}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	writePGDATAFiles(t, a, "recovery.signal", "standby.signal")
+	fakeControlData(t, a, "shut down in recovery")
+	if err := a.clearStaleRecoveryTargets(context.Background()); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+		t.Fatal("files under a running postmaster must not change")
+	}
+}
+
+func TestStartRefusedWhenRestoreRecordUnreadable(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	writePGDATAFiles(t, a, "recovery.signal", "standby.signal")
+	fakeControlData(t, a, "shut down in recovery")
+	a.pgbr = pgbackrest.Client{StatusPath: a.cfg.RestoreStatusPath()}
+	if err := os.Mkdir(a.cfg.RestoreStatusPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	obs := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err == nil {
+		t.Fatal("an unreadable restore record must refuse the start")
+	}
+	if pm.started || !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+		t.Fatal("nothing may start or change")
 	}
 }
