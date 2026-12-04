@@ -4,9 +4,51 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
+
+// Progress sums rchar+wchar over the live postmaster and its children; with no postmaster,
+// or a /proc it cannot read, it is unknown (ok=false), never zero progress (#402 review).
+func TestChildPostmasterProgress(t *testing.T) {
+	dir := t.TempDir()
+	p := NewChildPostmaster(writeFakePG(t, dir, "sleep 30 & wait"), dir)
+	if _, ok := p.Progress(); ok {
+		t.Fatal("no postmaster: progress must be unknown")
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Stop(context.Background(), Immediate) })
+	pid := strconv.Itoa(p.cmd.Process.Pid)
+	if _, err := os.Stat(filepath.Join("/proc", pid, "task", pid, "children")); err != nil {
+		t.Skip("kernel without /proc/<pid>/task/<pid>/children:", err)
+	}
+	if n, ok := p.Progress(); !ok || n == 0 {
+		t.Fatalf("live postmaster: got %d, %v; want a nonzero counter", n, ok)
+	}
+	p.procRoot = t.TempDir()
+	if _, ok := p.Progress(); ok {
+		t.Fatal("unreadable /proc: progress must be unknown")
+	}
+}
+
+func TestProcIOChars(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "io")
+	if err := os.WriteFile(f, []byte("rchar: 100\nwchar: 23\nsyscr: 5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := procIOChars(f); !ok || n != 123 {
+		t.Fatalf("got %d, %v; want 123, true", n, ok)
+	}
+	if err := os.WriteFile(f, []byte("rchar: 100\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := procIOChars(f); ok {
+		t.Fatal("missing wchar must be unknown")
+	}
+}
 
 type fakePostmaster struct {
 	started   bool

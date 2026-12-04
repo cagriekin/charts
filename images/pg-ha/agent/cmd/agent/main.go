@@ -1621,9 +1621,15 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
 	a.health.peerAvailable(promotablePeerPresent(o.Peers))
+	pmIO, pmIOOK := a.sup.Progress()
+	a.health.progress(pmIO, pmIOOK, now)
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
 	if d, ok := a.health.recoveryOverdue(now); ok {
-		a.log.Warn("single-node primary restarted by self-health has not accepted connections yet; not killing it again (that would discard its crash-recovery progress) -- check its storage if this persists", "since", d.Round(time.Second), "postmasterAlive", a.sup.Running())
+		if a.sup.Running() {
+			a.log.Warn("single-node primary restarted by self-health has not accepted connections yet; not killing it while its I/O keeps moving (that would discard its crash-recovery progress) -- check its storage if this persists", "since", d.Round(time.Second))
+		} else {
+			a.log.Warn("single-node primary restarted by self-health exited before accepting connections; starting it again -- check its log for the cause", "since", d.Round(time.Second))
+		}
 	}
 	o.LocalSaturationExpired = a.localSaturationEpisodeExpired(now)
 	// PeersPending: the holder waits (does not promote/resume) only during a true
@@ -5620,6 +5626,11 @@ type selfHealthTracker struct {
 	// server answers. lastWarn paces recoveryOverdue.
 	restartedAt time.Time
 	lastWarn    time.Time
+	// progressCount/progressAt are the last postmaster I/O counter seen while a restarted()
+	// disarm is pending and when it last moved (progress).
+	progressKnown bool
+	progressCount uint64
+	progressAt    time.Time
 }
 
 // stuck advances the tracker one tick and reports whether the local primary has
@@ -5648,14 +5659,40 @@ func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool
 // SIGKILLed any recovery longer than LeaseDuration and restarted it from the same checkpoint,
 // forever. The tracker re-arms the moment the restarted server answers.
 //
-// It is not killed again while it stays unanswered: RestartLocal is the single-node path, so
-// there is no peer to fail over to, and a second kill throws away the replay progress. A
-// postmaster blocked on the same hung storage cannot be fixed by restarting it either (SIGKILL
-// does not reach uninterruptible sleep). What it gets instead is recoveryOverdue: a warning
-// every grace while it has not answered, so the outage is never silent.
+// It is not killed again while it stays unanswered and its I/O keeps moving: RestartLocal is
+// the single-node path, so there is no peer to fail over to, and a second kill throws away the
+// replay progress. A restarted postmaster whose I/O has not moved for a whole grace is wedged
+// again (blocked in an interruptible wait a SIGKILL clears), so progress re-arms the tracker
+// for it; unknown progress never does. recoveryOverdue warns every grace meanwhile, so the
+// outage is never silent.
 func (h *selfHealthTracker) restarted(now time.Time) {
 	h.wasRunning, h.unhealthyAt = false, time.Time{}
 	h.restartedAt, h.lastWarn = now, now
+	h.progressKnown, h.progressCount, h.progressAt = false, 0, now
+}
+
+// progress runs every tick while a restarted() disarm is pending, after peerAvailable, with
+// the postmaster's I/O counter (process.Supervisor.Progress). A counter that has not moved for
+// a grace re-arms the tracker with unhealthyAt at the last movement, so stuck reports it on
+// this tick and Decide restarts it again (#402 review). Crash recovery reads WAL continuously,
+// so it always moves; a postmaster that is not running, or whose counter cannot be read
+// (ok=false), is left alone -- StartLocal handles the first, and the second must never be
+// mistaken for a stall.
+func (h *selfHealthTracker) progress(count uint64, ok bool, now time.Time) {
+	if h.restartedAt.IsZero() {
+		return
+	}
+	if !ok {
+		h.progressKnown = false
+		return
+	}
+	if !h.progressKnown || count != h.progressCount {
+		h.progressKnown, h.progressCount, h.progressAt = true, count, now
+		return
+	}
+	if now.Sub(h.progressAt) >= h.grace {
+		h.wasRunning, h.unhealthyAt = true, h.progressAt
+	}
 }
 
 // peerAvailable runs every tick while a restarted() disarm is pending (restartedAt set): with

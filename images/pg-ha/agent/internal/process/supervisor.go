@@ -18,6 +18,15 @@ func (s *Supervisor) Reload(ctx context.Context) error { return s.pm.Reload(ctx)
 // readiness). The reconcile loop uses it so a starting/recovering node is not
 // treated as stopped (#181).
 func (s *Supervisor) Running() bool { return s.pm.Running() }
+
+// Progress is the postmaster's I/O progress counter when the Postmaster can report one
+// (ChildPostmaster.Progress); ok is false otherwise, meaning unknown.
+func (s *Supervisor) Progress() (uint64, bool) {
+	if pp, ok := s.pm.(interface{ Progress() (uint64, bool) }); ok {
+		return pp.Progress()
+	}
+	return 0, false
+}
 func (s *Supervisor) Stop(ctx context.Context, mode StopMode) error {
 	return s.pm.Stop(ctx, mode)
 }

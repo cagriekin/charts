@@ -4,6 +4,9 @@
 
 ### Upgrade note
 
+- **The upgrade rolls every PostgreSQL pod (#401).** The new probe defaults change the
+  StatefulSet pod template, so `helm upgrade` restarts all pods, the primary included (a
+  failover or switchover), even with no values changed. Schedule it like any rolling restart.
 - **Probe overrides must be rescaled (#401).** The probe budget is
   `periodSeconds x failureThreshold`, and this release lowers the default periods:
   `postgresql.startupProbe.periodSeconds` 10 -> 2 and `postgresql.readinessProbe.periodSeconds`
@@ -35,7 +38,8 @@
     `failureThreshold` 180 -> 900 (the same 1800s budget); `postgresql.readinessProbe.periodSeconds` 10 -> 5 and
     `failureThreshold` 6 -> 12 (the same 60s). Overrides: see the upgrade note above.
   - A forced single-node restart no longer kills crash recovery that outlasts
-    `leaseDuration`. Takes effect with the next pg-ha image.
+    `leaseDuration`: it is restarted again only once its I/O has stopped for a whole grace.
+    Takes effect with the next pg-ha image.
 
 ## 2.9.0 - 2026-11-29
 

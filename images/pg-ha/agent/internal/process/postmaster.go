@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -150,6 +152,59 @@ func (p *ChildPostmaster) Running() bool {
 	alive := p.cmd != nil
 	p.mu.Unlock()
 	return alive && !p.done.Load()
+}
+
+// Progress is the I/O the live postmaster and its direct children (the startup process
+// replaying WAL among them) have done so far: the sum of rchar and wchar from /proc/<pid>/io.
+// It is a progress counter, not a measure of anything: the agent only compares two samples to
+// tell a crash recovery that is still reading WAL from one that has stopped moving (#402
+// review). ok is false while no postmaster is running or /proc cannot be read (no
+// task/<pid>/children on a kernel without CONFIG_PROC_CHILDREN), and the caller must then
+// treat progress as unknown, never as stalled.
+func (p *ChildPostmaster) Progress() (uint64, bool) {
+	p.mu.Lock()
+	cmd := p.cmd
+	p.mu.Unlock()
+	if cmd == nil || cmd.Process == nil || p.done.Load() {
+		return 0, false
+	}
+	pid := strconv.Itoa(cmd.Process.Pid)
+	kids, err := os.ReadFile(filepath.Join(p.procRoot, pid, "task", pid, "children"))
+	if err != nil {
+		return 0, false
+	}
+	var total uint64
+	for _, id := range append([]string{pid}, strings.Fields(string(kids))...) {
+		n, ok := procIOChars(filepath.Join(p.procRoot, id, "io"))
+		if !ok {
+			return 0, false
+		}
+		total += n
+	}
+	return total, true
+}
+
+// procIOChars is rchar+wchar from a /proc/<pid>/io file.
+func procIOChars(path string) (uint64, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	var total uint64
+	found := 0
+	for _, line := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok || (k != "rchar" && k != "wchar") {
+			continue
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		total += n
+		found++
+	}
+	return total, found == 2
 }
 
 // reapGrace bounds the wait for a SIGKILLed postmaster to be reaped, mirroring the
