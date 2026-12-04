@@ -257,7 +257,7 @@ func (p *ChildPostmaster) Reload(_ context.Context) error {
 func (p *ChildPostmaster) OutputTail() string {
 	p.mu.Lock()
 	t := p.tail
-	exited := p.cmd != nil && p.done.Load()
+	exited := p.cmd == nil || p.done.Load()
 	p.mu.Unlock()
 	if t == nil {
 		return ""

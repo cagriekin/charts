@@ -259,6 +259,9 @@ type agent struct {
 	// never hides (or is hidden by) a count-persist failure (#404 review).
 	standbyProofRecorded bool
 	standbyProofWarned   bool
+	// standbyProofRevokePending: the revocation at promotion failed; the data reads as unproven and
+	// the revocation is retried on every proof read (#404 review).
+	standbyProofRevokePending bool
 	// unstartableRejoinTried: a rejoin ran while the start count stood at the limit, so the next
 	// unstartable verdict may re-clone. A timeline fork pg_rewind can repair gets that cheaper
 	// repair once before a full base backup (#404 review). Cleared with the count.
@@ -2019,7 +2022,8 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		// later read-only start of this data (StartRecovery, a rejoin, a control restart) re-applies
 		// and does fail on.
 		if err := a.revokeStandbyProof(); err != nil {
-			a.log.Error("revoke the standby proof before promoting; a later read-only start revokes it again", "err", err)
+			a.standbyProofRevokePending = true
+			a.log.Error("revoke the standby proof before promoting; this node reads as unproven and the revocation is retried every tick", "err", err)
 		}
 		a.servingRW.Store(true)
 		if err := a.beatDuring(func() error { return a.mech.Promote(ctx) }); err != nil {
@@ -2613,6 +2617,12 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		if obs.Local.HasData || obs.Local.Running {
 			// Belt and braces: never initdb over anything. The shell function refuses too.
 			return nil
+		}
+		// A fresh cluster on this volume: failure accounting and the re-clone marker left beside
+		// PGDATA described data that no longer exists (#404 review).
+		a.setStandbyStartFailures(0)
+		if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			a.log.Warn("clear the unstartable re-clone marker before initdb", "path", a.unstartableRecloneMarker(), "err", err)
 		}
 		return a.bootstrapInitdbNative(ctx)
 
@@ -3895,10 +3905,15 @@ func (a *agent) verifyTLSActive(ctx context.Context) {
 // so one PANIC could be counted several times. (The supervisor also drops the old output at the
 // top of every start, for the same reason.)
 func (a *agent) startStandby(ctx context.Context) error {
+	// Start is a no-op on a running postmaster: that is not a new start, and restarting the serve
+	// proof for it would keep a stale count another standbyServeProof (#404 review).
+	alreadyRunning := a.sup.Running()
 	if err := a.startPostgres(ctx); err != nil {
 		return err
 	}
-	a.standbyStartPending, a.standbyServingSince = true, time.Time{}
+	if !alreadyRunning {
+		a.standbyStartPending, a.standbyServingSince = true, time.Time{}
+	}
 	return nil
 }
 
@@ -4689,8 +4704,12 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// The rejoin that defers a #404 re-clone counts only once pg_rewind actually ran against
 	// the target (#404 review): a failure before it was invoked (ErrRewindNotRun) or an
 	// unreachable target is no evidence that rewinding does not converge.
+	//
+	// Only a rewind that converged or found real divergence counts: a plain error is a transient or
+	// target-side refusal the rewindFailures streak already retries, and spending the rejoin on it
+	// would skip the cheap repair for a full base backup.
 	if a.standbyStartFailures >= standbyStartFailureLimit &&
-		!errors.Is(rewindErr, mechanism.ErrRewindUnreachable) && !errors.Is(rewindErr, mechanism.ErrRewindNotRun) {
+		(rewindErr == nil || errors.Is(rewindErr, mechanism.ErrRewindDiverged)) {
 		a.unstartableRejoinTried = true
 	}
 	if err := rewindErr; err != nil {
@@ -4810,7 +4829,7 @@ const standbyStartFailureLimit = 3
 // chart mounts the volume at /var/lib/postgresql/data and sets PGDATA to its pgdata
 // subdirectory, so the marker lands on the PVC, not in the container's writable layer.
 func (a *agent) unstartableRecloneMarker() string {
-	return strings.TrimRight(a.cfg.PGDATA, "/") + ".unstartable-reclone"
+	return a.besidePGDATA(".unstartable-reclone")
 }
 
 // observeStandbyStartFailures feeds Observation.StandbyUnstartable and UnstartableRecloneSpent.
@@ -4958,11 +4977,22 @@ func (a *agent) streamingFromLeader() bool {
 	return a.followUpstream == a.dcs.Leader()
 }
 
+// besidePGDATA names a state file next to PGDATA, on the PVC. Empty when PGDATA is unset (only in
+// tests that never configure one), so the file operations fail or no-op instead of resolving
+// against the working directory.
+func (a *agent) besidePGDATA(suffix string) string {
+	dir := strings.TrimRight(a.cfg.PGDATA, "/")
+	if dir == "" {
+		return ""
+	}
+	return dir + suffix
+}
+
 // standbyStartFailuresPath holds the failure count beside PGDATA, on the PVC (#404 review). In
 // memory alone it reset on every agent or container restart, and a node whose restarts came
 // faster than standbyStartFailureLimit counted failures never reached it.
 func (a *agent) standbyStartFailuresPath() string {
-	return strings.TrimRight(a.cfg.PGDATA, "/") + ".unstartable-starts"
+	return a.besidePGDATA(".unstartable-starts")
 }
 
 // setStandbyStartFailures sets the count and persists it; zero removes the file. A write that
@@ -5004,14 +5034,14 @@ func (a *agent) setStandbyStartFailures(n int) {
 // deletes data. A volume whose primary-state starts ran under an earlier agent that wrote no mark
 // (an image upgrade), or whose mark a failed clone dropped, is not re-cloned until it proves itself.
 func (a *agent) standbyProofPath() string {
-	return strings.TrimRight(a.cfg.PGDATA, "/") + ".standby-proven"
+	return a.besidePGDATA(".standby-proven")
 }
 
 // standbyRevokedPath marks, beside PGDATA, that this volume held primary-state data since its
 // last completed clone (#404 review). While it exists streaming cannot record the proof; only a
 // completed clone can, and that clone removes the mark.
 func (a *agent) standbyRevokedPath() string {
-	return strings.TrimRight(a.cfg.PGDATA, "/") + ".standby-revoked"
+	return a.besidePGDATA(".standby-revoked")
 }
 
 // standbyProofRevoked reads the revocation mark. Unreadable counts as revoked: the side that
@@ -5040,8 +5070,15 @@ func (a *agent) revokeStandbyProof() error {
 	return nil
 }
 
-// hasStandbyProof reads the proof. Unreadable counts as absent: the side that never deletes.
+// hasStandbyProof reads the proof. Unreadable counts as absent: the side that never deletes. A
+// revocation that failed at promotion reads as unproven until a retry lands (#404 review).
 func (a *agent) hasStandbyProof() bool {
+	if a.standbyProofRevokePending {
+		if err := a.revokeStandbyProof(); err != nil {
+			return false
+		}
+		a.standbyProofRevokePending = false
+	}
 	_, err := os.Stat(a.standbyProofPath())
 	return err == nil
 }
@@ -5125,7 +5162,7 @@ func (a *agent) setAsideStandbyStartFailures(msg string, args ...any) {
 // kept (#404 review). In memory alone a restart during a pause lost it, and a resume observed on
 // the new process's first tick did not drop a count carried from before the operator's changes.
 func (a *agent) unstartablePausedPath() string {
-	return strings.TrimRight(a.cfg.PGDATA, "/") + ".unstartable-paused"
+	return a.besidePGDATA(".unstartable-paused")
 }
 
 // setUnstartablePaused records the pause state, persisting each transition. A pause that cannot be

@@ -3776,8 +3776,9 @@ func TestRejoinRewindBackstopResetsAfterASuccess(t *testing.T) {
 	}
 }
 
-// #404 review: the rejoin that defers an unstartable re-clone counts only when pg_rewind ran.
-// A failure before it was invoked (ErrRewindNotRun) or an unreachable target leaves it unspent.
+// #404 review: the rejoin that defers an unstartable re-clone counts only when pg_rewind ran and
+// converged or found divergence. A failure before it ran, an unreachable target, or a plain
+// (retryable) refusal leaves it unspent.
 func TestRejoinCountsTowardUnstartableOnlyWhenRewindRan(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -3786,7 +3787,9 @@ func TestRejoinCountsTowardUnstartableOnlyWhenRewindRan(t *testing.T) {
 	}{
 		{"not run", fmt.Errorf("%w: could not move standby.signal aside", mechanism.ErrRewindNotRun), false},
 		{"unreachable", fmt.Errorf("%w: connection refused", mechanism.ErrRewindUnreachable), false},
-		{"ran and failed", errors.New("pg_rewind: error: target server must be shut down cleanly"), true},
+		{"ran, not divergence", errors.New("pg_rewind: error: target server must be shut down cleanly"), false},
+		// Divergence escalates to ReclonePreserving, whose beginClone starts a new episode.
+		{"ran, diverged then re-cloned", fmt.Errorf("%w: could not find common ancestor", mechanism.ErrRewindDiverged), false},
 		{"ran and succeeded", nil, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -5696,6 +5699,32 @@ func TestControlRestartOfUnknownRoleDataRevokesTheProof(t *testing.T) {
 	}
 	if a.hasStandbyProof() {
 		t.Fatal("a control restart of primary-state data must revoke the standby proof")
+	}
+}
+
+// #404 review: a revocation that failed at promotion leaves the data unproven and is retried.
+func TestAPendingRevocationReadsAsUnprovenAndRetries(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
+	a.proveClonedData("pg-0")
+	a.standbyProofRevokePending = true
+	if a.hasStandbyProof() {
+		t.Fatal("a pending revocation must read as unproven")
+	}
+	if a.standbyProofRevokePending || !a.standbyProofRevoked() {
+		t.Fatalf("the retry must land: pending=%v revoked=%v", a.standbyProofRevokePending, a.standbyProofRevoked())
+	}
+}
+
+// #404 review: Start on a running postmaster is a no-op, not a new start to account for.
+func TestStartStandbyOnARunningPostmasterKeepsTheServeClock(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{running: true}, &fakeDCS{})
+	since := time.Now().Add(-time.Minute)
+	a.standbyServingSince = since
+	if err := a.startStandby(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a.standbyStartPending || !a.standbyServingSince.Equal(since) {
+		t.Fatalf("a no-op start must not restart accounting: pending=%v since=%v", a.standbyStartPending, a.standbyServingSince)
 	}
 }
 
