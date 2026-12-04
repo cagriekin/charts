@@ -27,8 +27,11 @@
   `recovery_target_timeline` goes too: a restore's timeline pin would keep a standby off every
   timeline a later failover creates. A restore that has not promoted yet keeps its target in
   standby mode too while its volume's restore record is unadopted (a PITR on a pod that does
-  not hold the lease, or one interrupted mid-replay); a clone or rewind drops the record and
-  `recovery.signal`, so clones never inherit the target. `recovery_target*` settings made with
+  not hold the lease, or one interrupted mid-replay). Only chart-driven restores (the restore
+  Job or `POST /v1/restore`, which write that record) get this exception; a manual restore must
+  start with `recovery.signal` alone. A clone or rewind removes the copied `recovery.signal` (the
+  record is dropped best-effort), and a clone whose signal cannot be removed is wiped and cloned
+  again, so clones never inherit the target. `recovery_target*` settings made with
   `ALTER SYSTEM` are removed too. Takes effect with the pg-ha image that carries it
   (`ha.image.tag`).
 

@@ -1174,8 +1174,12 @@ restored primary follows the cluster instead of stopping at the past target and 
 itself (#406). One exception: a restore that has not promoted yet (`recovery.signal` still
 present) on a volume whose restore record is unadopted keeps its target in standby mode too,
 so a PITR on a pod that does not hold the lease, or one interrupted mid-replay, still stops at
-its target. A clone or rewind drops the restore record and `recovery.signal`, and an adopted
-restore has no claim, so neither inherits the target. Any `recovery_target*` setting made with
+its target. Only a chart-driven restore (the restore Job or `POST /v1/restore`, which write that
+record) gets this exception; a manual restore must start with `recovery.signal` alone, without
+`standby.signal`, or its target is removed. A clone or rewind removes the copied
+`recovery.signal` (the restore record is dropped best-effort), and a clone whose
+`recovery.signal` cannot be removed is wiped and cloned again; an adopted restore has no claim,
+so neither inherits the target. Any `recovery_target*` setting made with
 `ALTER SYSTEM` is removed the same way before every start that is not a restore's own.
 
 `mode: job` renders a bare Job instead, for passing an arbitrary target inline without

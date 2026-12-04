@@ -343,19 +343,26 @@ func (a *agent) dropCopiedRecoverySignal() error {
 // scrubCopiedRestoreState makes a cloned or rewound data directory unable to keep a restore's
 // recovery target (#406 review). clearRecoveryTargets keeps a target only when recovery.signal
 // AND an unadopted restore record are both present, so removing the copied signal alone is
-// enough: the record drop stays best-effort, and only a failed signal removal is an error. That
-// failure sets copiedRestoreStatePending, and clearRecoveryTargets re-runs this before any later
-// start in this process and refuses the start while it still fails. Across an agent restart the
-// clone path is covered by its torn-clone marker (the scrub runs before endClone, so a crash
-// before it discards the copy).
+// enough: the record drop stays best-effort, and only a failed signal removal is an error. The
+// caller fails its action on that error, and the clone paths also drop the copy
+// (dropUnscrubbedCopy) so the next tick clones again and re-runs this. No state is carried
+// between ticks.
 func (a *agent) scrubCopiedRestoreState(why string) error {
 	a.dropRestoreRecord("the data directory was " + why)
-	if err := a.dropCopiedRecoverySignal(); err != nil {
-		a.copiedRestoreStatePending = true
-		return err
+	return a.dropCopiedRecoverySignal()
+}
+
+// dropUnscrubbedCopy wipes a freshly cloned data directory whose copied recovery.signal could not
+// be removed (#406 review), so the reconcile loop sees an empty PGDATA and clones again. A copy is
+// reproducible from its source; starting it could let a restore's target promote this standby.
+// discardTornClone cannot do this: it keeps any directory with a readable pg_control.
+func (a *agent) dropUnscrubbedCopy() {
+	if err := process.WipeDataDir(a.cfg.PGDATA); err != nil {
+		a.log.Error("could not drop a cloned data directory that still carries a copied recovery.signal; "+
+			"remove recovery.signal from PGDATA or delete the PVC (#406)", "pgdata", a.cfg.PGDATA, "err", err)
+		return
 	}
-	a.copiedRestoreStatePending = false
-	return nil
+	a.endClone()
 }
 
 // adoptRestoreIfServing stamps the restore record as adopted when this node is serving as

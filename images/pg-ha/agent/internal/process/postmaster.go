@@ -61,7 +61,13 @@ func NewChildPostmaster(postgresBin, dataDir string) *ChildPostmaster {
 	return &ChildPostmaster{PostgresBin: postgresBin, DataDir: dataDir, procRoot: "/proc"}
 }
 
-func (p *ChildPostmaster) Start(_ context.Context) error {
+func (p *ChildPostmaster) Start(ctx context.Context) error {
+	return p.StartPrepared(ctx, nil)
+}
+
+// StartPrepared is Start with a preparation step that runs under p.mu, after the decision to
+// launch a fresh postmaster and before the launch (#406 review). A nil prepare is Start.
+func (p *ChildPostmaster) StartPrepared(_ context.Context, prepare func() error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cmd != nil {
@@ -103,6 +109,11 @@ func (p *ChildPostmaster) Start(_ context.Context) error {
 	// holder loops on "lock file \"postmaster.pid\" already exists" forever.
 	if err := clearStalePostmasterPid(p.DataDir, p.procRoot); err != nil {
 		return err
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return err
+		}
 	}
 	cmd := exec.Command(p.PostgresBin, "-D", p.DataDir)
 	// Strip the agent's credential env from the postmaster (#298 security review):

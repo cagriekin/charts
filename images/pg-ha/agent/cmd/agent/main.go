@@ -285,11 +285,6 @@ type agent struct {
 	// transition path; also avoids a concurrent-Stop deadlock).
 	opMu sync.Mutex
 
-	// copiedRestoreStatePending is set while a cloned or rewound data directory may still carry
-	// a copied recovery.signal or a stale restore record (#406). Every start re-runs the scrub
-	// and is refused until it succeeds. Only touched under opMu.
-	copiedRestoreStatePending bool
-
 	// servingRW is true while local Postgres is a read-write primary. The OnLost
 	// fence only demotes when this is set: a read-only standby that loses/releases
 	// leadership is not a writer, so shutting it down is needless churn -- and during
@@ -2243,13 +2238,15 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			a.discardTornClone(ctx)
 			return err
 		}
-		// Scrub INSIDE the clone marker (#406 review): a crash before the copied recovery.signal
-		// is gone leaves the marker, so boot discards the copy instead of starting it with a
-		// restore's target.
+		// A copy must never start with a restore's target (#406 review). If the copied
+		// recovery.signal cannot be removed, fail the action and drop the copy: the next tick
+		// sees an empty PGDATA and clones again, re-running the scrub. The slot the clone
+		// provisioned on the source is latched first so the next re-home releases it, and the
+		// initdb marker is cleared because this volume no longer holds that bootstrap.
 		if err := a.scrubCopiedRestoreState("cloned from " + dec.Target); err != nil {
-			// The clone succeeded and provisioned this node's slot on the source: latch it even
-			// though the start is refused, or the next re-home leaks that slot.
 			a.latchFollow(dec.Target)
+			a.endInitdb()
+			a.dropUnscrubbedCopy()
 			return err
 		}
 		a.endClone()
@@ -3834,16 +3831,14 @@ func (a *agent) verifyTLSActive(ctx context.Context) {
 // serves the #335 verdict, and a new postmaster can load a different `ssl` than the one the
 // throttled check last saw: without the re-arm, a restart into plaintext stayed Ready for up to
 // tlsVerifyInterval, where the exec probe it replaced refused readiness on its first run.
+//
+// The #406 target clear runs inside the same locked step that decides whether to launch a fresh
+// postmaster, so one that exits between a liveness check and the launch cannot come back with a
+// copied target still in postgresql.auto.conf. A running postmaster is left alone: Start is a
+// no-op on it, and the file must not be rewritten under a live server.
 func (a *agent) startPostgres(ctx context.Context) error {
-	if a.sup.Running() {
-		// Start is a no-op on a running (or still-exiting) postmaster, and ALTER SYSTEM rewrites
-		// auto.conf wholesale, so the targets are not touched here.
-		a.log.Debug("startPostgres: postmaster still running; recovery targets left for the next start (#406)")
-	} else if err := a.clearRecoveryTargets(); err != nil {
-		return err
-	}
 	a.tlsCheckedAt = time.Time{}
-	return a.sup.Start(ctx)
+	return a.sup.StartPrepared(ctx, a.clearRecoveryTargets)
 }
 
 // clearRecoveryTargets enforces #406 on every start: a restore's recovery_target* settings apply
@@ -3861,11 +3856,6 @@ func (a *agent) startPostgres(ctx context.Context) error {
 // postmaster: StartLocal, StartRecovery, boot, a clone or rejoin, and the control API's restart.
 // Only called with the postmaster stopped: ALTER SYSTEM rewrites this file wholesale.
 func (a *agent) clearRecoveryTargets() error {
-	if a.copiedRestoreStatePending {
-		if err := a.scrubCopiedRestoreState("copied from a peer"); err != nil {
-			return fmt.Errorf("refusing to start a cloned or rewound data directory that may still keep a restore's recovery target: %w", err)
-		}
-	}
 	recoverySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "recovery.signal"))
 	if err != nil {
 		return err
@@ -4752,10 +4742,11 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 			return err
 		}
 		// A full re-clone: this directory's contents now come from the peer, not from
-		// whatever restore the record beside it describes. Scrubbed inside the clone marker,
-		// as in BootstrapClone (#406 review).
+		// whatever restore the record beside it describes. Same failure handling as
+		// BootstrapClone (#406 review): drop the copy so the next tick clones again.
 		if err := a.scrubCopiedRestoreState("re-cloned from " + target); err != nil {
 			a.latchFollow(target) // the slot on target exists either way; see the latch below
+			a.dropUnscrubbedCopy()
 			return err
 		}
 		a.endClone()
@@ -4772,6 +4763,9 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 		// the rewound node kept its restore identity, so a later lease landing on it made it
 		// skip a peer holding more WAL and promote anyway -- data loss with no restore in
 		// flight. Only the node that still carries the restored history keeps the claim.
+		// A failed scrub fails the rejoin (#406 review). The rewound directory is not started by
+		// this action; the next start strips the target unless the restore record beside PGDATA
+		// also survived its best-effort removal.
 		if err := a.scrubCopiedRestoreState("rewound onto " + target); err != nil {
 			a.latchFollow(target) // the slot on target exists either way; see the latch below
 			return err

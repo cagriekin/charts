@@ -181,8 +181,9 @@ func TestScrubCopiedRestoreStateRecordIsBestEffort(t *testing.T) {
 	}
 }
 
-// A copied recovery.signal that cannot be removed refuses every later start until it can be.
-func TestScrubCopiedRestoreStateRefusesUntilTheSignalIsGone(t *testing.T) {
+// A copied recovery.signal that cannot be removed fails the scrub, and the clone paths then drop
+// the copy so the next tick clones again (#406 review). No state survives to a later start.
+func TestUnscrubbableCopyIsDropped(t *testing.T) {
 	pm := &fakePostmaster{}
 	a, pgdata := newRecoveryTargetAgent(t, pm, "standby.signal")
 	sig := filepath.Join(pgdata, "recovery.signal")
@@ -190,23 +191,46 @@ func TestScrubCopiedRestoreStateRefusesUntilTheSignalIsGone(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(sig, "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(pgdata, "PG_VERSION"), []byte("18\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.beginClone()
 	if err := a.scrubCopiedRestoreState("cloned from pg-1"); err == nil {
 		t.Fatal("scrub must fail when the copied recovery.signal cannot be removed")
 	}
-	if err := a.startPostgres(context.Background()); err == nil || pm.started {
-		t.Fatal("a start must be refused while the signal cannot be removed")
+	a.dropUnscrubbedCopy()
+	entries, err := os.ReadDir(pgdata)
+	if err != nil {
+		t.Fatalf("read PGDATA: %v", err)
 	}
-	if err := os.RemoveAll(filepath.Join(sig, "x")); err != nil {
+	if len(entries) != 0 {
+		t.Errorf("the unscrubbed copy must be wiped, PGDATA still holds %d entries", len(entries))
+	}
+	if _, err := os.Stat(a.cloneMarkerPath()); !os.IsNotExist(err) {
+		t.Errorf("the clone marker must be cleared once the copy is dropped: %v", err)
+	}
+	if pm.started {
+		t.Error("the postmaster must not start")
+	}
+}
+
+// The target clear runs only when a fresh postmaster is launched, inside the same step (#406
+// review): a failing clear refuses the launch.
+func TestStartPostgresClearFailureRefusesTheLaunch(t *testing.T) {
+	pm := &fakePostmaster{}
+	a, pgdata := newRecoveryTargetAgent(t, pm, "standby.signal")
+	autoConf := filepath.Join(pgdata, "postgresql.auto.conf")
+	if err := os.Remove(autoConf); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.startPostgres(context.Background()); err != nil {
-		t.Fatalf("startPostgres once the signal can be removed: %v", err)
+	if err := os.MkdirAll(filepath.Join(autoConf, "x"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if a.copiedRestoreStatePending {
-		t.Error("a successful scrub must clear the pending flag")
+	if err := a.startPostgres(context.Background()); err == nil {
+		t.Fatal("startPostgres must fail when the targets cannot be cleared")
 	}
-	if strings.Contains(readAutoConf(t, pgdata), "recovery_target_time") {
-		t.Error("the copied target must be stripped once the scrub succeeds")
+	if pm.started {
+		t.Error("the postmaster must not start with an uncleared target")
 	}
 }
 
