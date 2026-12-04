@@ -773,6 +773,10 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	if err := process.ClearStalePostmasterPid(n.DataDir); err != nil {
 		return fmt.Errorf("native: rewind: %w", err)
 	}
+	// The sync-method choice queries the source over the network (its tablespaces), so it
+	// runs BEFORE standby.signal moves aside: a slow source must not widen the window in
+	// which a crash leaves this directory without the file (#402 review).
+	syncArgs := n.rewindSyncMethodArgs(ctx, target)
 	// standby.signal has to come OUT before pg_rewind runs, or the cheap rewind path is dead
 	// for every standby-originated rejoin (#298 review).
 	//
@@ -813,7 +817,7 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		"--source-server=" + target.conninfo(),
 		"--progress",
 	}
-	base = append(base, n.rewindSyncMethodArgs(ctx, target)...)
+	base = append(base, syncArgs...)
 	// --source-server carries connect_timeout already; PGCONNECT_TIMEOUT (via runConn) is
 	// belt-and-braces so every peer-addressed command in this file is bounded the same way.
 	out, err := n.runConn(ctx, target, n.bin("pg_rewind"), append([]string{"--restore-target-wal"}, base...)...)

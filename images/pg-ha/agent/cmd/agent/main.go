@@ -540,8 +540,15 @@ func (a *agent) run() {
 				a.metr.SetLeader(true)
 				a.log.Info("acquired leadership")
 				// A fresh cluster's initdb, and a cold boot's promote, wait on exactly this:
-				// act on it now rather than up to a full ReconcileInterval later.
-				a.requestTick()
+				// act on it now rather than up to a full ReconcileInterval later. Only with no
+				// local postmaster running, though (#402 review): a running standby acquiring
+				// the lease is a failover, and promoting it the instant the lease changes hands
+				// would remove the up-to-one-interval margin the old primary has always had to
+				// notice the loss and fence itself (on etcd its session ends client-side,
+				// slightly after the server expires the key).
+				if !a.sup.Running() {
+					a.requestTick()
+				}
 			},
 			// Involuntary loss only (never Release or shutdown): the chart's
 			// PGHAAgentLeaseRenewFailing alert rates this counter, and until it was wired
@@ -865,9 +872,8 @@ func (a *agent) boot(ctx context.Context) error {
 // ReconcileInterval. Only a SUCCESSFUL state change earns a follow-up, and at most
 // maxFollowUps in a row, so a failing action retries at the normal interval and nothing
 // counted in ticks (standbyStallTicks) is shortened by more than that. A kick (OnAcquired, its
-// only sender) runs one extra tick outside this count; that holds the bound because a kick
-// needs a lease acquisition, and a flapping lease is already its own incident. A new kick
-// sender must count against followUps instead.
+// only sender) only pulls the next tick forward; that tick is counted like any other, so a kick
+// adds at most one early tick per lease acquisition.
 const (
 	followUpDelay = time.Second
 	maxFollowUps  = 3

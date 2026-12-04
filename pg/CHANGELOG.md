@@ -31,7 +31,8 @@
     (local-path, hostPath, KinD/k3s) it also waits for other pods' writes, so the speedup is
     largest on dedicated block-device volumes. Takes effect with the next pg-ha image.
   - The agent reconciles as soon as it boots and its first lease election attempt has
-    settled (at most one `reconcileInterval`), the moment it acquires the lease, and
+    settled (at most one `reconcileInterval`), the moment it acquires the lease with no postmaster
+    running (a running standby still waits for the next tick, so the old primary keeps its fencing margin), and
     re-checks 1s after a successful state change (initdb, start, clone, promote) instead of
     waiting a full `reconcileInterval` each time. Takes effect with the next pg-ha image.
   - `postgresql.startupProbe.periodSeconds` 10 -> 2, `timeoutSeconds` 5 -> 2 and
@@ -40,7 +41,8 @@
   - A forced single-node restart no longer kills crash recovery that outlasts
     `leaseDuration`. A restarted primary is never killed again while it has not answered (a second
     kill would discard its replay progress, and a postmaster blocked on hung storage ignores
-    SIGKILL); the agent logs a warning every grace instead. Takes effect with the next pg-ha image.
+    SIGKILL); the agent logs a warning every grace instead. The exception is a caught-up standby
+    appearing meanwhile: the lease then fails over to it after one grace. Takes effect with the next pg-ha image.
 
 ## 2.9.0 - 2026-11-29
 
