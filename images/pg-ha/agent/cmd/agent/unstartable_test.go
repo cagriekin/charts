@@ -288,26 +288,6 @@ func TestARefusedRecloneFallsThroughUntilTheNextFailedStart(t *testing.T) {
 	}
 }
 
-// Data this agent has seen in primary state is never re-cloned automatically, even once its control
-// file reads "in archive recovery" after a read-only start; a completed clone forgets it.
-func TestPrimaryHistoryBlocksTheReclone(t *testing.T) {
-	pm := &fakePostmaster{outputTail: recoveryPanicTail}
-	a := newTestAgent(t, pm, &fakeDCS{})
-	primary := reconcile.Observation{Local: reconcile.LocalState{HasData: true}}
-	a.observeStandbyStartFailures(&primary, false)
-	var o reconcile.Observation
-	for i := 0; i < standbyStartFailureLimit; i++ {
-		o = failStart(t, a, pm)
-	}
-	if !o.StandbyUnstartable || !o.UnstartableRecloneBlocked {
-		t.Fatalf("primary history must block the re-clone, got %+v", o)
-	}
-	a.cloneCompleted()
-	if a.localPrimaryHistory {
-		t.Fatal("a completed clone must forget the primary history")
-	}
-}
-
 // Every kept copy is published, so an automatic re-clone always pages after the fact.
 func TestKeptCopiesArePublished(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
@@ -317,6 +297,24 @@ func TestKeptCopiesArePublished(t *testing.T) {
 	a.publishStandbyUnstartable()
 	if !strings.Contains(metricsText(a.metr), "pg_ha_agent_unstartable_copies_kept 1") {
 		t.Fatal("a kept copy must be published")
+	}
+}
+
+// A volume with user tablespaces is refused before PGDATA moves aside: pg_basebackup could not
+// recreate them while the kept copy's links occupy their paths.
+func TestRecloneLocalRefusesUserTablespaces(t *testing.T) {
+	a, _, m := newRecloneTestAgent(t)
+	if err := os.MkdirAll(filepath.Join(a.cfg.PGDATA, "pg_tblspc"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(a.cfg.PGDATA, "pg_tblspc", "16384")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, stoppedStandby); err == nil || m.clones != 0 {
+		t.Fatalf("want a refusal and no clone, got err=%v clones=%d", err, m.clones)
+	}
+	if kept, _ := a.keptUnstartableCopies(); len(kept) != 0 || !a.unstartableRecloneRefused {
+		t.Fatalf("want PGDATA in place and the refusal recorded, kept=%v refused=%v", kept, a.unstartableRecloneRefused)
 	}
 }
 

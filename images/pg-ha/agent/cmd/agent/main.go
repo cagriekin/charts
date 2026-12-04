@@ -245,12 +245,6 @@ type agent struct {
 	// running postmaster). Cleared on the next counted failed start, so a refusal interleaves the
 	// re-clone retry with ordinary start/rejoin attempts instead of blocking them every tick.
 	unstartableRecloneRefused bool
-	// localPrimaryHistory: this agent has seen the local data in primary state since its last
-	// clone. An old primary started read-only reads "in archive recovery" once replay passes a
-	// checkpoint, yet its WAL can hold commits acknowledged to clients, so it is never re-cloned
-	// automatically. In memory: an agent restart forgets it, and the kept copy plus
-	// pg_ha_agent_unstartable_copies_kept page about any re-clone that follows.
-	localPrimaryHistory bool
 
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
@@ -2637,8 +2631,8 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 				return err
 			}
 			// Counted like a standby start (#404): an old primary that diverged on the same
-			// timeline PANICs here exactly like a standby. Decide never re-clones primary-state
-			// data, but these failures must page.
+			// timeline (the issue's loser) PANICs here exactly like a standby, and is re-cloned
+			// the same way, keeping its data beside PGDATA.
 			if err := a.startStandby(ctx); err != nil {
 				return err
 			}
@@ -3042,7 +3036,7 @@ func (a *agent) beginClone() {
 // say nothing about the fresh copy, so the #404 count starts over.
 func (a *agent) cloneCompleted() {
 	a.resetStandbyStartFailures()
-	a.standbyServingSince, a.localPrimaryHistory = time.Time{}, false
+	a.standbyServingSince = time.Time{}
 	a.endClone()
 }
 
@@ -3164,7 +3158,8 @@ func (a *agent) discardTornClone(ctx context.Context) {
 		// Complete cluster: the base backup finished and only a later step failed. Keep it and
 		// clear the marker so a later boot does not reconsider.
 		a.log.Info("the base backup completed; keeping the data directory (a later step failed, #288)")
-		a.endClone()
+		// A fresh copy: the #404 count describes the data it replaced.
+		a.cloneCompleted()
 		return
 	} else if !process.ControlFileMissing(a.cfg.PGDATA) {
 		// pg_controldata failed for a reason OTHER than an absent control file -- the tool could
@@ -4894,9 +4889,6 @@ func (a *agent) startStandby(ctx context.Context) error {
 // A saturated postmaster (too_many_connections) counts as serving: it is past recovery and
 // answering, only out of slots.
 func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused bool) {
-	if o.Local.HasData && !o.Local.InRecovery {
-		a.localPrimaryHistory = true
-	}
 	serving := o.Local.Running || a.localSaturated
 	if !o.LocalProcessAlive && !serving {
 		a.standbyServingSince = time.Time{}
@@ -4935,10 +4927,8 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 			a.log.Warn("check for a copy kept by an earlier re-clone; not re-cloning", "err", err)
 		case len(kept) > 0:
 			a.log.Warn("a copy kept by an earlier re-clone is still beside PGDATA; not re-cloning until it is removed", "kept", kept)
-		case a.localPrimaryHistory:
-			a.log.Warn("this data was primary-state since its last clone; never re-cloned automatically")
 		}
-		o.UnstartableRecloneBlocked = err != nil || len(kept) > 0 || a.localPrimaryHistory || a.unstartableRecloneRefused
+		o.UnstartableRecloneBlocked = err != nil || len(kept) > 0 || a.unstartableRecloneRefused
 	}
 }
 
@@ -4960,7 +4950,9 @@ func (a *agent) publishStandbyUnstartable() {
 	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit && a.standbyServingSince.IsZero())
 	kept, err := a.keptUnstartableCopies()
 	if err != nil {
+		// Fail closed: -1 pages like a kept copy rather than leaving a stale 0.
 		a.log.Warn("list copies kept by earlier re-clones", "err", err)
+		a.metr.SetUnstartableCopiesKept(-1)
 		return
 	}
 	a.metr.SetUnstartableCopiesKept(len(kept))
@@ -5070,7 +5062,7 @@ func cloneFitsBeside(dir string) error {
 	return nil
 }
 
-// recloneUnstartable re-clones standby-state data that keeps failing to start (#404: diverged on
+// recloneUnstartable re-clones data that keeps failing to start in recovery (#404: diverged on
 // the same timeline number, so pg_rewind sees nothing to rewind). PGDATA is renamed aside to
 // <PGDATA>.unstartable-<UTC timestamp> and KEPT, whether or not the clone succeeds: the old copy may
 // hold WAL the leader never had, and only an operator can decide it is worthless. That copy is also
@@ -5085,7 +5077,7 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 		}
 		return err
 	}
-	a.log.Warn("standby-state data keeps failing to start; moving it aside and re-cloning from the lease holder. The old copy is kept: remove it once you have checked it holds nothing the leader lacks",
+	a.log.Warn("data keeps failing to start in recovery; moving it aside and re-cloning from the lease holder. The old copy is kept: remove it once you have checked it holds nothing the leader lacks",
 		"target", target, "kept", kept)
 	if err := os.Rename(a.cfg.PGDATA, kept); err != nil {
 		a.unstartableRecloneRefused = true
@@ -5115,6 +5107,13 @@ func (a *agent) prepareUnstartableReclone(ctx context.Context, target string) (s
 	}
 	if err := a.assertSameCluster(ctx, target); err != nil {
 		return "", err
+	}
+	// pg_basebackup recreates each tablespace at the source's path, which the kept copy's
+	// pg_tblspc links still occupy, so the clone would fail after PGDATA was moved aside.
+	if ts, err := os.ReadDir(filepath.Join(a.cfg.PGDATA, "pg_tblspc")); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("refusing to re-clone %s: list pg_tblspc: %w", a.cfg.PGDATA, err)
+	} else if len(ts) > 0 {
+		return "", fmt.Errorf("refusing to re-clone %s: it has user tablespaces, which a clone beside the kept copy cannot recreate; re-clone by hand", a.cfg.PGDATA)
 	}
 	// The old copy stays on the volume, so the fresh clone needs room beside it. Without it the
 	// clone fails part-way and every later tick's BootstrapClone streams the same doomed backup

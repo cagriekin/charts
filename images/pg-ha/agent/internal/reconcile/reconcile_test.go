@@ -863,10 +863,10 @@ func TestDecideDoesNotRecloneWhileAKeptCopyExists(t *testing.T) {
 	}
 }
 
-// #404: primary-state data is never re-cloned automatically (its WAL past the checkpoint can hold
-// commits acknowledged to clients), and nothing is cloned from a primary that does not hold the
-// lease (an old primary about to be fenced) or with no reachable holder.
-func TestDecideNeverReclonesPrimaryStateDataOrFromANonHolder(t *testing.T) {
+// #404: the issue's loser is an old primary whose control file still reads "shut down", so
+// primary-state data is re-cloned too (the old copy is kept); nothing is cloned from a primary that
+// does not hold the lease (an old primary about to be fenced) or with no reachable holder.
+func TestDecideReclonesOnlyFromTheReachableHolder(t *testing.T) {
 	base := func() Observation {
 		return Observation{
 			LeaderIdentity:     "pg-0",
@@ -877,8 +877,8 @@ func TestDecideNeverReclonesPrimaryStateDataOrFromANonHolder(t *testing.T) {
 	}
 	o := base()
 	o.Local.InRecovery = false
-	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned primary-state data (%s)", d.Reason)
+	if d := Decide(o); d.Action != RecloneLocal {
+		t.Fatalf("got %v (%s), want the diverged old primary re-cloned", d.Action, d.Reason)
 	}
 	o = base()
 	o.LeaderIdentity = "pg-2"
