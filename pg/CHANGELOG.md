@@ -38,7 +38,8 @@
     `failureThreshold` 180 -> 900 (the same 1800s budget); `postgresql.readinessProbe.periodSeconds` 10 -> 5 and
     `failureThreshold` 6 -> 12 (the same 60s). Overrides: see the upgrade note above.
   - A forced single-node restart no longer kills crash recovery that outlasts
-    `leaseDuration`: it is restarted again only once its I/O has stopped for a whole grace.
+    `leaseDuration`: it is restarted again only once its WAL-replaying startup process has done no I/O for a
+    whole grace, and only with no peers.
     Takes effect with the next pg-ha image.
 
 ## 2.9.0 - 2026-11-29

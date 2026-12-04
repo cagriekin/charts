@@ -98,37 +98,30 @@ func TestSelfHealthRestartRearmsOnlyWhenIOStalls(t *testing.T) {
 	t0 := time.Unix(2_000_000, 0)
 	h.stuck(true, true, t0)
 	h.restarted(t0.Add(time.Second))
-	for i := 0; i < 120; i++ {
-		now := t0.Add(time.Duration(2+5*i) * time.Second)
+	tick := func(count uint64, ok, noPeers bool, now time.Time) bool {
 		h.peerAvailable(false)
-		h.progress(uint64(1000+i), true, now)
-		if h.stuck(true, false, now) {
+		h.progress(count, ok, noPeers, now)
+		return h.stuck(true, false, now)
+	}
+	for i := 0; i < 120; i++ {
+		if tick(uint64(1000+i), true, true, t0.Add(time.Duration(2+5*i)*time.Second)) {
 			t.Fatalf("recovery whose I/O moves must not be stuck (tick %d)", i)
 		}
 	}
 	base := t0.Add(10 * time.Minute)
-	for i := 0; i <= 3; i++ {
-		now := base.Add(time.Duration(5*i) * time.Second)
-		h.peerAvailable(false)
-		h.progress(0, false, now)
-		if h.stuck(true, false, now) {
-			t.Fatal("unknown progress must never be taken for a stall")
+	if tick(5000, true, true, base) {
+		t.Fatal("a moved counter only restarts the stall clock")
+	}
+	for i := 1; i <= 4; i++ {
+		if tick(0, false, true, base.Add(time.Duration(5*i)*time.Second)) {
+			t.Fatal("an unreadable sample must never be taken for a stall")
 		}
 	}
-	h.peerAvailable(false)
-	h.progress(5000, true, base.Add(20*time.Second))
-	if h.stuck(true, false, base.Add(20*time.Second)) {
-		t.Fatal("first readable sample only starts the stall clock")
+	if tick(5000, true, false, base.Add(25*time.Second)) {
+		t.Fatal("a stall with a peer that cannot promote must not re-arm (Decide would release the lease)")
 	}
-	h.peerAvailable(false)
-	h.progress(5000, true, base.Add(30*time.Second))
-	if h.stuck(true, false, base.Add(30*time.Second)) {
-		t.Fatal("10s without I/O is under the grace")
-	}
-	h.peerAvailable(false)
-	h.progress(5000, true, base.Add(35*time.Second))
-	if !h.stuck(true, false, base.Add(35*time.Second)) {
-		t.Fatal("a grace without I/O must re-arm and report stuck")
+	if !tick(5000, true, true, base.Add(25*time.Second)) {
+		t.Fatal("unreadable samples must not restart the stall clock: 25s unmoved past a 15s grace is stuck")
 	}
 }
 

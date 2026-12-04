@@ -154,13 +154,16 @@ func (p *ChildPostmaster) Running() bool {
 	return alive && !p.done.Load()
 }
 
-// Progress is the I/O the live postmaster and its direct children (the startup process
-// replaying WAL among them) have done so far: the sum of rchar and wchar from /proc/<pid>/io.
-// It is a progress counter, not a measure of anything: the agent only compares two samples to
-// tell a crash recovery that is still reading WAL from one that has stopped moving (#402
-// review). ok is false while no postmaster is running or /proc cannot be read (no
-// task/<pid>/children on a kernel without CONFIG_PROC_CHILDREN), and the caller must then
-// treat progress as unknown, never as stalled.
+// Progress is the I/O the postmaster's startup process (the one replaying WAL) has done so
+// far: rchar+wchar from its /proc/<pid>/io, tagged with its pid so a new startup process is
+// never compared with an old one. It is a progress counter, not a measure of anything: the
+// agent only compares two samples to tell a crash recovery that is still reading WAL from one
+// that has stopped moving (#402 review). Only the startup process counts: the postmaster, the
+// backends it forks to refuse connections while starting up, and the checkpointer/bgwriter
+// all do I/O of their own while recovery itself is blocked. ok is false while no postmaster
+// is running, no startup process is found (recovery over, or not begun), or /proc cannot be
+// read (no task/<pid>/children without CONFIG_PROC_CHILDREN); the caller must treat that as
+// unknown, never as stalled.
 func (p *ChildPostmaster) Progress() (uint64, bool) {
 	p.mu.Lock()
 	cmd := p.cmd
@@ -173,15 +176,24 @@ func (p *ChildPostmaster) Progress() (uint64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	var total uint64
-	for _, id := range append([]string{pid}, strings.Fields(string(kids))...) {
+	for _, id := range strings.Fields(string(kids)) {
+		title, err := os.ReadFile(filepath.Join(p.procRoot, id, "cmdline"))
+		// "postgres: startup recovering ...", or "postgres: <cluster_name>: startup ..."
+		if err != nil || !strings.HasPrefix(string(title), "postgres: ") || !strings.Contains(string(title), ": startup") {
+			continue
+		}
+		kid, err := strconv.ParseUint(id, 10, 32)
+		if err != nil {
+			return 0, false
+		}
 		n, ok := procIOChars(filepath.Join(p.procRoot, id, "io"))
 		if !ok {
 			return 0, false
 		}
-		total += n
+		// The pid in the top bits makes a replaced startup process read as movement.
+		return kid<<40 ^ n, true
 	}
-	return total, true
+	return 0, false
 }
 
 // procIOChars is rchar+wchar from a /proc/<pid>/io file.

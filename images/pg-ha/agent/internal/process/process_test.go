@@ -9,11 +9,12 @@ import (
 	"time"
 )
 
-// Progress sums rchar+wchar over the live postmaster and its children; with no postmaster,
-// or a /proc it cannot read, it is unknown (ok=false), never zero progress (#402 review).
+// Progress reads only the startup process's I/O: backends and auxiliaries do I/O while
+// recovery is blocked. No postmaster, no startup child or an unreadable /proc is unknown
+// (ok=false), never zero progress (#402 review).
 func TestChildPostmasterProgress(t *testing.T) {
 	dir := t.TempDir()
-	p := NewChildPostmaster(writeFakePG(t, dir, "sleep 30 & wait"), dir)
+	p := NewChildPostmaster(writeFakePG(t, dir, "exec sleep 30"), dir)
 	if _, ok := p.Progress(); ok {
 		t.Fatal("no postmaster: progress must be unknown")
 	}
@@ -22,11 +23,38 @@ func TestChildPostmasterProgress(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.Stop(context.Background(), Immediate) })
 	pid := strconv.Itoa(p.cmd.Process.Pid)
-	if _, err := os.Stat(filepath.Join("/proc", pid, "task", pid, "children")); err != nil {
-		t.Skip("kernel without /proc/<pid>/task/<pid>/children:", err)
+	root := t.TempDir()
+	write := func(rel, body string) {
+		t.Helper()
+		f := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if n, ok := p.Progress(); !ok || n == 0 {
-		t.Fatalf("live postmaster: got %d, %v; want a nonzero counter", n, ok)
+	write(filepath.Join(pid, "task", pid, "children"), "70 71 ")
+	write("70/cmdline", "postgres: checkpointer \x00")
+	write("70/io", "rchar: 999\nwchar: 999\n")
+	write("71/cmdline", "postgres: pg-test: startup recovering 000000010000000000000003\x00")
+	write("71/io", "rchar: 100\nwchar: 5\n")
+	p.procRoot = root
+	first, ok := p.Progress()
+	if !ok {
+		t.Fatal("startup child present: progress must be known")
+	}
+	write("70/io", "rchar: 5000\nwchar: 5000\n")
+	if again, _ := p.Progress(); again != first {
+		t.Fatal("I/O of other children must not count as recovery progress")
+	}
+	write("71/io", "rchar: 200\nwchar: 5\n")
+	if moved, _ := p.Progress(); moved == first {
+		t.Fatal("startup process I/O must move the counter")
+	}
+	write("71/cmdline", "postgres: pg-test: walreceiver\x00")
+	if _, ok := p.Progress(); ok {
+		t.Fatal("no startup child: progress must be unknown")
 	}
 	p.procRoot = t.TempDir()
 	if _, ok := p.Progress(); ok {

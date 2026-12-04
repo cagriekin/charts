@@ -1622,7 +1622,7 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	now = time.Now()
 	a.health.peerAvailable(promotablePeerPresent(o.Peers))
 	pmIO, pmIOOK := a.sup.Progress()
-	a.health.progress(pmIO, pmIOOK, now)
+	a.health.progress(pmIO, pmIOOK, len(o.Peers) == 0, now)
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
 	if d, ok := a.health.recoveryOverdue(now); ok {
 		if a.sup.Running() {
@@ -5672,25 +5672,27 @@ func (h *selfHealthTracker) restarted(now time.Time) {
 }
 
 // progress runs every tick while a restarted() disarm is pending, after peerAvailable, with
-// the postmaster's I/O counter (process.Supervisor.Progress). A counter that has not moved for
-// a grace re-arms the tracker with unhealthyAt at the last movement, so stuck reports it on
-// this tick and Decide restarts it again (#402 review). Crash recovery reads WAL continuously,
-// so it always moves; a postmaster that is not running, or whose counter cannot be read
-// (ok=false), is left alone -- StartLocal handles the first, and the second must never be
-// mistaken for a stall.
-func (h *selfHealthTracker) progress(count uint64, ok bool, now time.Time) {
-	if h.restartedAt.IsZero() {
-		return
-	}
-	if !ok {
-		h.progressKnown = false
+// the startup process's I/O counter (process.Supervisor.Progress). A counter that has not
+// moved for a grace re-arms the tracker with unhealthyAt at the last movement, so stuck
+// reports it on this tick and Decide restarts it again (#402 review). Crash recovery reads WAL
+// continuously, so it always moves.
+//
+//   - An unreadable sample (ok=false: postmaster not running, startup process not found,
+//     /proc unreadable) is skipped, never taken for a stall, and does not restart the stall
+//     clock either: the next readable sample is compared with the last one.
+//   - noPeers gates the re-arm. RestartLocal is chosen only with no peers; with a peer that
+//     cannot promote (an empty-volume pod, an unreachable one), a re-armed stuck would make
+//     Decide release the lease and stop the only copy of the data. A promotable peer re-arms
+//     through peerAvailable instead.
+func (h *selfHealthTracker) progress(count uint64, ok, noPeers bool, now time.Time) {
+	if h.restartedAt.IsZero() || !ok {
 		return
 	}
 	if !h.progressKnown || count != h.progressCount {
 		h.progressKnown, h.progressCount, h.progressAt = true, count, now
 		return
 	}
-	if now.Sub(h.progressAt) >= h.grace {
+	if noPeers && now.Sub(h.progressAt) >= h.grace {
 		h.wasRunning, h.unhealthyAt = true, h.progressAt
 	}
 }
