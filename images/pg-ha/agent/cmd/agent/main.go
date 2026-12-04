@@ -986,9 +986,20 @@ func (a *agent) tick(ctx context.Context) {
 // (#288). Best-effort: an unreadable record means "no claim", which is the safe direction --
 // it can only ever cause this node to rank lower, never to outrank a peer it should not.
 func (a *agent) localRestoredAt() string {
-	rec, err := a.pgbr.LastRestore()
+	claim, err := a.restoreClaim()
 	if err != nil {
 		return ""
+	}
+	return claim
+}
+
+// restoreClaim is localRestoredAt with the read error surfaced, for callers where "no claim"
+// is NOT the safe direction (#406 review): clearRecoveryTargets would strip an unfinished
+// restore's target on a transient read failure.
+func (a *agent) restoreClaim() (string, error) {
+	rec, err := a.pgbr.LastRestore()
+	if err != nil {
+		return "", err
 	}
 	// An ADOPTED restore has no claim left to make (#288 review, round 2). Once this volume's
 	// history became the cluster's -- this node promoted on it, and the highwater marker
@@ -996,19 +1007,19 @@ func (a *agent) localRestoredAt() string {
 	// were before any restore happened. The record itself stays on disk: it is the only
 	// provenance for where this PGDATA came from, and GET /v1/status still reports it.
 	if rec.AdoptedAt != "" {
-		return ""
+		return "", nil
 	}
 	// Prefer restoredAt: write_status carries it across later FAILED attempts, so a mistyped
 	// retry no longer erases a genuine restore's authority (#288 review). Fall back to
 	// finishedAt for records written before that field existed, which is sound only when the
 	// record itself is a clean restore.
 	if rec.RestoredAt != "" {
-		return rec.RestoredAt
+		return rec.RestoredAt, nil
 	}
 	if rec.Succeeded() {
-		return rec.FinishedAt
+		return rec.FinishedAt, nil
 	}
-	return ""
+	return "", nil
 }
 
 // maxRestoreClockSkew bounds how far ahead of now a peer's gossiped restore
@@ -2234,6 +2245,9 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		// sentinel either, which is exactly the shape discardTornInitdb wipes (#288 review).
 		a.endInitdb()
 		a.dropRestoreRecord("the data directory was cloned from " + dec.Target)
+		if err := a.dropCopiedRecoverySignal(); err != nil {
+			return err
+		}
 		// #308: patch primary_conninfo's dbname while stopped so Start below picks it up
 		// with no extra reload. Best-effort: a failure here must not block a fresh clone
 		// from starting -- physical replication works without it.
@@ -3820,20 +3834,20 @@ func (a *agent) startPostgres(ctx context.Context) error {
 	return a.sup.Start(ctx)
 }
 
-// clearRecoveryTargets enforces #406 on every start, from the signal files alone: a restore's
-// recovery_target* settings apply only to that restore's own start, which is recovery.signal
-// WITHOUT standby.signal (archive recovery that promotes at the target). Every other start --
-// standby mode (standby.signal, with or without recovery.signal: standby.signal wins), or a
-// primary (neither) -- runs without them.
+// clearRecoveryTargets enforces #406 on every start: a restore's recovery_target* settings apply
+// only to that restore's own start, which is recovery.signal WITHOUT standby.signal (archive
+// recovery that promotes at the target), or a restore that has not finished yet (recovery.signal
+// plus an unadopted restore record beside PGDATA). Every other start -- standby mode
+// (standby.signal: a clone, a demoted restored primary), or a primary (no signal) -- runs
+// without them.
 //
 // pgBackRest writes the target to postgresql.auto.conf and nothing removes it after the restore
 // promotes. A primary ignores it, but pg_basebackup copies the file to every clone, and standby
 // mode honours recovery_target_*: a clone of a restored primary stopped at its first newer commit
 // and, with recovery_target_action = 'promote', became a second writer on a private timeline. The
-// restored primary itself did the same once demoted. Deciding per start, with no record of which
-// restore is in flight, keeps one rule for every path that starts the postmaster: StartLocal,
-// StartRecovery, boot, a clone or rejoin, and the control API's restart. Only called with the
-// postmaster stopped: ALTER SYSTEM rewrites this file wholesale.
+// restored primary itself did the same once demoted. One rule for every path that starts the
+// postmaster: StartLocal, StartRecovery, boot, a clone or rejoin, and the control API's restart.
+// Only called with the postmaster stopped: ALTER SYSTEM rewrites this file wholesale.
 func (a *agent) clearRecoveryTargets() error {
 	recoverySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "recovery.signal"))
 	if err != nil {
@@ -3849,13 +3863,21 @@ func (a *agent) clearRecoveryTargets() error {
 	// An unfinished restore keeps its target even in standby mode (#406 review): recovery.signal
 	// is still there (PostgreSQL removes it when the restore promotes) and this volume carries an
 	// unadopted restore record. That is a PITR landing on a pod that is not the lease holder (it
-	// comes up through StartRecovery, then wins the lease on its claim) or a restore interrupted
-	// mid-replay; stripping the target would replay past it. A clone drops the record and an
-	// adopted restore has no claim, so neither shape reaches here.
-	if recoverySig && a.localRestoredAt() != "" {
-		a.log.Info("keeping the recovery target: this volume carries an unfinished restore (#406)",
-			"pgdata", a.cfg.PGDATA, "standby_signal", standbySig)
-		return nil
+	// comes up through StartRecovery) or a restore interrupted mid-replay; stripping the target
+	// would replay past it. Such a pod still promotes at the target without the lease, exactly as
+	// before #406 (the #288 restore handoff, bounded by DemoteFence). A clone or rewind drops both
+	// the record and recovery.signal, and an adopted restore has no claim, so neither reaches here.
+	// The record is read strictly: a read error refuses the start rather than strip the target.
+	if recoverySig {
+		claim, err := a.restoreClaim()
+		if err != nil {
+			return fmt.Errorf("read the restore record to decide whether to keep the recovery target (#406): %w", err)
+		}
+		if claim != "" {
+			a.log.Info("keeping the recovery target: this volume carries an unfinished restore (#406)",
+				"pgdata", a.cfg.PGDATA, "standby_signal", standbySig, "restored_at", claim)
+			return nil
+		}
 	}
 	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
 	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
@@ -4716,6 +4738,9 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 		// A full re-clone: this directory's contents now come from the peer, not from
 		// whatever restore the record beside it describes.
 		a.dropRestoreRecord("the data directory was re-cloned from " + target)
+		if err := a.dropCopiedRecoverySignal(); err != nil {
+			return err
+		}
 	} else {
 		// A rewind that worked ends the streak (#298 review). Without this the counter only
 		// ever cleared on the escalation itself, so two failed attempts followed by a SUCCESS
@@ -4730,6 +4755,9 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 		// skip a peer holding more WAL and promote anyway -- data loss with no restore in
 		// flight. Only the node that still carries the restored history keeps the claim.
 		a.dropRestoreRecord("the data directory was rewound onto " + target)
+		if err := a.dropCopiedRecoverySignal(); err != nil {
+			return err
+		}
 	}
 	// #308: same dbname patch as BootstrapClone/Follow. Native writes primary_conninfo into
 	// its OWN fragment (with dbname, via Conn.conninfo()), so this only ever matters for a

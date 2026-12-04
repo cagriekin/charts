@@ -121,6 +121,43 @@ func TestStartPostgresKeepsTargetsForAnUnfinishedRestore(t *testing.T) {
 	}
 }
 
+// An unreadable restore record must not read as "no claim" here: that would strip an unfinished
+// restore's target. Refuse the start instead.
+func TestStartPostgresRefusesOnAnUnreadableRestoreRecord(t *testing.T) {
+	pm := &fakePostmaster{}
+	a, pgdata := newRecoveryTargetAgent(t, pm, "recovery.signal", "standby.signal")
+	a.pgbr = pgbackrest.Client{StatusPath: a.cfg.RestoreStatusPath()}
+	if err := os.Mkdir(a.cfg.RestoreStatusPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.startPostgres(context.Background()); err == nil {
+		t.Fatal("startPostgres must fail when the restore record cannot be read")
+	}
+	if pm.started {
+		t.Error("the postmaster must not start")
+	}
+	if !strings.Contains(readAutoConf(t, pgdata), "recovery_target_time") {
+		t.Error("the target must be kept when the record cannot be read")
+	}
+}
+
+// A clone or rewind is never a restore's own start: a recovery.signal copied from the source goes.
+func TestDropCopiedRecoverySignal(t *testing.T) {
+	a, pgdata := newRecoveryTargetAgent(t, &fakePostmaster{}, "recovery.signal", "standby.signal")
+	if err := a.dropCopiedRecoverySignal(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(pgdata, "recovery.signal")); !os.IsNotExist(err) {
+		t.Errorf("recovery.signal must be removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(pgdata, "standby.signal")); err != nil {
+		t.Errorf("standby.signal must stay: %v", err)
+	}
+	if err := a.dropCopiedRecoverySignal(); err != nil {
+		t.Errorf("a missing recovery.signal is not an error: %v", err)
+	}
+}
+
 // ALTER SYSTEM rewrites postgresql.auto.conf wholesale, so a running postmaster's file is never
 // edited; Start is a no-op there anyway.
 func TestStartPostgresLeavesARunningServersAutoConf(t *testing.T) {

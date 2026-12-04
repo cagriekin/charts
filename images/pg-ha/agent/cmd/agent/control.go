@@ -283,13 +283,12 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 			"node", a.cfg.PodName)
 	}
 	// SAY SO when a pgBackRest restore's recovery.signal is also present (#298 review). When
-	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins -- so the restore's
-	// recovery_target/--target-action=promote is not honoured -- startPostgres removes the
-	// target before any standby-mode start (#406) -- and the node replays as a standby instead
-	// of coming up as a primary at the target. That is still the right answer here (a
-	// non-holder that promoted itself at the target would be a second writer, which is the whole
-	// point of this function), but it is the single most confusing shape an operator can hit on
-	// the documented restore-then-POST-/v1/restart path, so it must not be silent: the fix is to
+	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins. startPostgres then
+	// removes the target (#406) unless the restore record beside PGDATA is still unadopted; in
+	// that case the target and its promote action are KEPT, so a non-holder can still promote
+	// itself at the target, as it did before #406 (the #288 restore handoff, bounded by
+	// DemoteFence). Either way this is the most confusing shape an operator can hit on the
+	// documented restore-then-POST-/v1/restart path, so it must not be silent: the fix is to
 	// restart on the pod that holds the lease, which this function leaves untouched.
 	if _, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "recovery.signal")); serr == nil {
 		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, so unless this volume's restore record is still unadopted the restore's recovery target settings are removed before the start (#406) and the data replays as a standby instead of promoting at the target. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
@@ -326,6 +325,19 @@ func (a *agent) dropRestoreRecord(why string) {
 	}
 	a.log.Info("removed the restore record: it no longer describes this data directory",
 		"path", p, "reason", why)
+}
+
+// dropCopiedRecoverySignal removes a recovery.signal that a clone or rewind brought over from
+// its source (#406 review: pg_basebackup does not exclude signal files). Data copied from a peer
+// is a standby, never a restore's own start, so the signal can only make clearRecoveryTargets
+// keep a target it must strip if dropRestoreRecord could not remove the record. Fatal on error,
+// unlike the record drop: a kept target here is a self-promoting standby.
+func (a *agent) dropCopiedRecoverySignal() error {
+	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove %s copied into a cloned or rewound data directory (#406): %w", p, err)
+	}
+	return nil
 }
 
 // adoptRestoreIfServing stamps the restore record as adopted when this node is serving as

@@ -1174,9 +1174,9 @@ restored primary follows the cluster instead of stopping at the past target and 
 itself (#406). One exception: a restore that has not promoted yet (`recovery.signal` still
 present) on a volume whose restore record is unadopted keeps its target in standby mode too,
 so a PITR on a pod that does not hold the lease, or one interrupted mid-replay, still stops at
-its target. A clone drops the restore record and an adopted restore has no claim, so neither
-inherits the target. Any `recovery_target*` setting made with `ALTER SYSTEM` is removed the
-same way before every start that is not a restore's own.
+its target. A clone or rewind drops the restore record and `recovery.signal`, and an adopted
+restore has no claim, so neither inherits the target. Any `recovery_target*` setting made with
+`ALTER SYSTEM` is removed the same way before every start that is not a restore's own.
 
 `mode: job` renders a bare Job instead, for passing an arbitrary target inline without
 touching the release (useful when the values live in Git and you cannot wait for a commit):

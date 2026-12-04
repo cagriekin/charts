@@ -23,13 +23,14 @@
   primary stopped at its first newer commit and, with `recovery_target_action = 'promote'`,
   became a second writer; the restored primary did the same once demoted. The agent now keeps
   the target only for the restore's own start (`recovery.signal` without `standby.signal`) and
-  removes the `recovery_target*` settings before every other start, standby or primary, from
-  the signal files alone. `recovery_target_timeline` goes too: a restore's timeline pin would
-  keep a standby off every timeline a later failover creates. A restore that has not promoted
-  yet keeps its target in standby mode too while its volume's restore record is unadopted (a
-  PITR on a pod that does not hold the lease, or one interrupted mid-replay); a clone drops the
-  record, so clones never inherit the target. `recovery_target*` settings made with
-  `ALTER SYSTEM` are removed too. Takes effect with the pg-ha image that carries it (`ha.image.tag`).
+  removes the `recovery_target*` settings before every other start, standby or primary.
+  `recovery_target_timeline` goes too: a restore's timeline pin would keep a standby off every
+  timeline a later failover creates. A restore that has not promoted yet keeps its target in
+  standby mode too while its volume's restore record is unadopted (a PITR on a pod that does
+  not hold the lease, or one interrupted mid-replay); a clone or rewind drops the record and
+  `recovery.signal`, so clones never inherit the target. `recovery_target*` settings made with
+  `ALTER SYSTEM` are removed too. Takes effect with the pg-ha image that carries it
+  (`ha.image.tag`).
 
 - **`PGHAAgentMultipleLeaders` no longer pages on a failover across a Prometheus restart (#408).**
   Prometheus writes no staleness marker for a target it lost while it was itself down, so the

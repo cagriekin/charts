@@ -2,6 +2,7 @@ package pgconf
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"slices"
@@ -9,6 +10,29 @@ import (
 
 	"github.com/cagriekin/pg-ha-agent/internal/atomicfile"
 )
+
+// readWithMode reads a file and its permission bits from one open handle, so a replace between a
+// stat and a read cannot turn "missing, nothing to do" into a hard error. A missing file returns
+// an error satisfying os.IsNotExist.
+func readWithMode(path string) ([]byte, os.FileMode, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, 0, err
+		}
+		return nil, 0, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, 0, fmt.Errorf("stat %s: %w", path, err)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read %s: %w", path, err)
+	}
+	return data, fi.Mode().Perm(), nil
+}
 
 var recoveryTargetRe = regexp.MustCompile(`(?i)^[ \t]*(recovery_target(?:_[a-z]+)?)(?:[ \t]*=|[ \t]+)`)
 
@@ -29,16 +53,12 @@ var recoveryTargetRe = regexp.MustCompile(`(?i)^[ \t]*(recovery_target(?:_[a-z]+
 // rewrites this file wholesale on ALTER SYSTEM. A missing file has nothing to remove. Which starts
 // keep the settings is the caller's rule (#406): only the targeted restore's own start.
 func RemoveRecoveryTargets(confPath string) ([]string, error) {
-	fi, err := os.Stat(confPath)
+	data, mode, err := readWithMode(confPath)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", confPath, err)
-	}
-	data, err := os.ReadFile(confPath)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", confPath, err)
+		return nil, err
 	}
 	var removed []string
 	kept := make([]string, 0)
@@ -58,7 +78,7 @@ func RemoveRecoveryTargets(confPath string) ([]string, error) {
 	content := strings.TrimRight(strings.Join(kept, "\n"), "\n") + "\n"
 	// The file's own mode, not 0600: a cluster initialised with group access (initdb -g) keeps
 	// it 0640 for group readers such as a backup sidecar (#406 review).
-	if err := atomicfile.Write(confPath, []byte(content), fi.Mode().Perm()); err != nil {
+	if err := atomicfile.Write(confPath, []byte(content), mode); err != nil {
 		return nil, fmt.Errorf("write %s: %w", confPath, err)
 	}
 	return removed, nil
