@@ -191,14 +191,11 @@ func TestPrimaryStartClearsLeftoverRecoverySignal(t *testing.T) {
 
 // pg_rewind (no LABEL line) and the agent's clone copy recovery.signal from a source that
 // promoted out of a standby-mode restore and write their own backup_label. Killed before the
-// copy's signal is dropped, the next start must not read it as a restore in flight. A clone by an
-// agent from before mechanism.CloneLabel carries pg_basebackup's default label beside
-// standby.signal.
+// copy's signal is dropped, the next start must not read it as a restore in flight.
 func TestRewoundOrClonedCopyIsNotARestoreInFlight(t *testing.T) {
 	for name, label := range map[string]string{
-		"pg_rewind":             "START WAL LOCATION: 0/5000028 (file 000000030000000000000005)\nCHECKPOINT LOCATION: 0/5000060\nBACKUP METHOD: pg_rewind\n",
-		"agent clone":           "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: " + mechanism.CloneLabel + "\n",
-		"earlier agent's clone": "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n",
+		"pg_rewind":   "START WAL LOCATION: 0/5000028 (file 000000030000000000000005)\nCHECKPOINT LOCATION: 0/5000060\nBACKUP METHOD: pg_rewind\n",
+		"agent clone": "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: " + mechanism.CloneLabel + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			pm := &fakePostmaster{}
@@ -314,18 +311,23 @@ func TestForeignRestoreLabelKeepsRecoveryTargets(t *testing.T) {
 }
 
 // #406 review: an operator's PITR restore from a plain pg_basebackup tarball carries
-// pg_basebackup's default label and no standby.signal; it is a restore, not the agent's clone.
+// pg_basebackup's default label; it is a restore, not the agent's clone -- also when the backup
+// came from a standby, so pg_control says recovery and StartLocal asserts standby.signal.
 func TestOperatorBasebackupRestoreKeepsRecoveryTargets(t *testing.T) {
-	pm := &fakePostmaster{}
-	a := newTestAgent(t, pm, &fakeDCS{leader: true})
-	writePGDATAFiles(t, a, "recovery.signal")
-	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n")
-	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
-	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
-		t.Fatalf("act: %v", err)
-	}
-	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
-		t.Fatal("an operator's pg_basebackup restore must keep its target and recovery.signal")
+	for name, inRecovery := range map[string]bool{"from a primary": false, "from a standby": true} {
+		t.Run(name, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{leader: true})
+			writePGDATAFiles(t, a, "recovery.signal")
+			writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n")
+			obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: inRecovery}}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("act: %v", err)
+			}
+			if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+				t.Fatal("an operator's pg_basebackup restore must keep its target and recovery.signal")
+			}
+		})
 	}
 }
 

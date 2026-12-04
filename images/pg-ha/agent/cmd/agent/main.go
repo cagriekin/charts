@@ -3904,11 +3904,7 @@ func (a *agent) restoreInFlight(ctx context.Context) (bool, string, error) {
 		return false, "", fmt.Errorf("read backup_label: %w", err)
 	}
 	if err == nil {
-		standby, serr := hasStandbySignal(a.cfg.PGDATA)
-		if serr != nil {
-			return false, "", serr
-		}
-		if src := agentCopyLabel(string(label), standby); src != "" {
+		if src := agentCopyLabel(string(label)); src != "" {
 			return false, "backup_label was written by " + src + ", which copied recovery.signal from its source", nil
 		}
 		if err := a.markStagedRestore(); err != nil {
@@ -3978,31 +3974,19 @@ func (a *agent) dropStagedRestore(why string) {
 	a.log.Info("removed the staged-restore marker", "path", p, "reason", why)
 }
 
-func hasStandbySignal(pgdata string) (bool, error) {
-	_, err := os.Stat(filepath.Join(pgdata, "standby.signal"))
-	if err == nil {
-		return true, nil
-	}
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	return false, fmt.Errorf("stat standby.signal: %w", err)
-}
-
 // agentCopyLabel names the agent's own tool that wrote a backup_label, or "". The agent clones
 // with mechanism.CloneLabel; pg_rewind writes BACKUP METHOD: pg_rewind and no LABEL.
-// pg_basebackup's default label counts only beside standby.signal: that is a clone by an agent
-// from before CloneLabel (its Follow wrote standby.signal), whereas an operator's restore from a
-// plain pg_basebackup tarball has no standby.signal and keeps its target.
-func agentCopyLabel(label string, standby bool) string {
+// pg_basebackup's default label is never the agent's: an operator's restore from a plain
+// pg_basebackup tarball carries it, and standby.signal cannot tell the two apart because the
+// agent asserts it itself before starting any recovery-state data. A clone by an agent from
+// before CloneLabel that was killed before its first start therefore reads as a staged restore;
+// its source's recovery.signal is only there if that source promoted out of a standby-mode
+// restore.
+func agentCopyLabel(label string) string {
 	for _, line := range strings.Split(label, "\n") {
 		switch strings.TrimSpace(line) {
 		case "LABEL: " + mechanism.CloneLabel:
 			return "the agent's clone"
-		case "LABEL: pg_basebackup base backup":
-			if standby {
-				return "an earlier agent's clone (pg_basebackup's default label, standby.signal present)"
-			}
 		case "BACKUP METHOD: pg_rewind":
 			return "pg_rewind"
 		}

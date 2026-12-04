@@ -522,10 +522,12 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 	if out, err := n.runConn(ctx, source, n.bin("pg_basebackup"), args...); err != nil {
 		return fmt.Errorf("native: pg_basebackup from %s: %w: %s", source.Host, err, strings.TrimSpace(out))
 	}
-	if err := n.dropCopiedRecoverySignal(); err != nil {
+	// Follow first: it writes standby.signal, the step whose absence is dangerous. A failed
+	// removal after it leaves a standby-shaped clone whose label still marks it as a copy.
+	if err := n.Follow(ctx, source); err != nil {
 		return err
 	}
-	return n.Follow(ctx, source)
+	return n.dropCopiedRecoverySignal()
 }
 
 // CloneLabel is the backup label the agent's own clones carry (#406 review). The agent reads a
@@ -789,11 +791,11 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		// single likeliest moment for one -- returned before any recovery config was written,
 		// and the next tick then took the StartLocal "standby-state data, stopped" branch and
 		// started a postmaster with neither standby.signal nor primary_conninfo.
-		if derr := n.dropCopiedRecoverySignal(); derr != nil {
-			return fmt.Errorf("native: rewind ok but %w", derr)
-		}
 		if ferr := n.Follow(ctx, target); ferr != nil {
 			return fmt.Errorf("native: rewind ok but could not configure recovery: %w", ferr)
+		}
+		if derr := n.dropCopiedRecoverySignal(); derr != nil {
+			return fmt.Errorf("native: rewind ok but %w", derr)
 		}
 		return nil
 	}
