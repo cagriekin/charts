@@ -61,7 +61,18 @@ for case_ in "18:--sync-method=syncfs" "17:--sync-method=syncfs" "16:" ":" "x:";
     bad "sync_method_flag PG major '${pgm}'" "want '${want}', got '${got}'"
   fi
 done
-rm -rf "${smf_dir}"
+# An unreadable device (stat fails, prints nothing) must not compare equal and pass a separate
+# pg_wal mount as same-device: it selects fsync.
+smf_bin=$(mktemp -d)
+printf '#!/bin/sh\nexit 1\n' > "${smf_bin}/stat"
+chmod +x "${smf_bin}/stat"
+got=$(PATH="${smf_bin}:${PATH}" bash -c 'source "$1"; sync_method_flag "$2" 6.1.0 18' _ "${ROOT}/pg-common.sh" "$smf_dir")
+if [ -z "$got" ]; then
+  ok "sync_method_flag: stat failure on pg_wal -> fsync (no flag)"
+else
+  bad "sync_method_flag: stat failure on pg_wal" "want '', got '${got}'"
+fi
+rm -rf "${smf_dir}" "${smf_bin}"
 
 # The per-statement SET is kept as belt-and-braces even though it now agrees with the default:
 # pg_hba requires

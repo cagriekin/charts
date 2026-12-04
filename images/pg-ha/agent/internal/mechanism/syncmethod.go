@@ -1,6 +1,7 @@
 package mechanism
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -39,15 +40,25 @@ var kernelRelease = func() (string, error) {
 //   - syncfs flushes the data directory's filesystem, the tablespaces', and pg_wal's only
 //     when pg_wal is a symlink. A separate filesystem mounted directly AT dataDir/pg_wal
 //     (postgresql.extraVolumeMounts allows it) would be skipped; fsync walks into it.
+//
+// Each fallback is logged with its reason, so an operator can see why a clone or rewind did
+// not get the syncfs speedup (they are rare, so one line per call is not noise).
 func syncMethodArgs(dataDir, pgBindir string) []string {
-	if bindirMajor(pgBindir) < 17 {
+	if m := bindirMajor(pgBindir); m < 17 {
+		slog.Info("native: per-file fsync, not syncfs: PostgreSQL major before 17 has no --sync-method", "bindir", pgBindir, "major", m)
 		return nil
 	}
 	rel, err := kernelRelease()
-	if err != nil || !kernelSyncfsReportsErrors(rel) {
+	if err != nil {
+		slog.Info("native: per-file fsync, not syncfs: kernel release unreadable", "err", err)
+		return nil
+	}
+	if !kernelSyncfsReportsErrors(rel) {
+		slog.Info("native: per-file fsync, not syncfs: kernel before 5.8 (or unparseable) does not report syncfs write errors", "release", rel)
 		return nil
 	}
 	if walOnSeparateMount(dataDir) {
+		slog.Info("native: per-file fsync, not syncfs: pg_wal is a separate mount (or could not be checked) that syncfs would skip", "pgdata", dataDir)
 		return nil
 	}
 	return []string{syncMethodSyncfs}

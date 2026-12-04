@@ -307,6 +307,9 @@ func Decide(o Observation) Decision {
 	// re-acquires (#402 review). Read as "another node leads", it started primary-state data
 	// read-only (StartRecovery) and promoted it a moment later -- a needless timeline bump every
 	// standby then follows -- or pointed Follow at itself. It is not a known leader.
+	// recordedLeader keeps the raw record for the one branch where "no leader at all" unlocks
+	// something riskier than waiting (the empty-data clone fallback below).
+	recordedLeader := o.LeaderIdentity
 	if !o.HoldLease && o.LocalNode != "" && o.LeaderIdentity == o.LocalNode {
 		o.LeaderIdentity = ""
 	}
@@ -538,8 +541,9 @@ func Decide(o Observation) Decision {
 		// kills the walsender mid-pg_basebackup: a torn multi-hour clone, or one that
 		// completes and comes up streaming the old timeline from a node fenced seconds later.
 		// The leader will be a reachable primary within a tick or two; waiting costs that and
-		// nothing else.
-		if o.LeaderIdentity == "" {
+		// nothing else. The RAW record, not the stale-self-cleared one: a record naming this
+		// node is a holder about to re-acquire, which is exactly "a leader exists" (#402 review).
+		if recordedLeader == "" {
 			if p := anyReachablePrimary(o.Peers); p != nil {
 				return d(BootstrapClone, p.Name, "empty data, no leader known; clone from the live primary")
 			}

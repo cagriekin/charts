@@ -57,6 +57,10 @@ func TestDecide(t *testing.T) {
 			Peers: []PeerState{standby("pg-1", 5, 5, 0x100), {Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: tl(5), TimelineOK: true}}}, Wait, ""},
 		{"non-holder + empty + NO leader, a primary reachable -> clone from it", Observation{HoldLease: false, Local: emptyData, LeaderIdentity: "",
 			Peers: []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: tl(5), TimelineOK: true}}}, BootstrapClone, "pg-0"},
+		// A stale record naming THIS node is a holder about to re-acquire, not "no leader": a
+		// read-write peer is a non-holder about to be fenced, never a clone source (#402 review).
+		{"non-holder + empty + stale self holder, a non-holder primary reachable -> wait, not clone", Observation{HoldLease: false, LocalNode: "pg-1", Local: emptyData, LeaderIdentity: "pg-1",
+			Peers: []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: tl(5), TimelineOK: true}}}, Wait, ""},
 		{"holder + empty + no peers -> initdb", Observation{HoldLease: true, Local: emptyData}, BootstrapInitdb, ""},
 		{"holder + empty + marker present (no primary named) -> wait/settle", Observation{HoldLease: true, Local: emptyData, Marker: MarkerState{Present: true, Timeline: tl(5)}}, Wait, ""},
 		// #186: empty data holding the lease while the marker names a DIFFERENT primary

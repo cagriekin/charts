@@ -30,8 +30,6 @@
   - `postgresql.startupProbe.periodSeconds` 10 -> 2, `timeoutSeconds` 5 -> 2 and
     `failureThreshold` 180 -> 900 (the same 1800s budget); `postgresql.readinessProbe.periodSeconds` 10 -> 5 and
     `failureThreshold` 6 -> 12 (the same 60s). Overrides: see the upgrade note above.
-  - The startup probe passes `-t 1` to `pg_isready`, whose own 3s connect timeout exceeded
-    the 2s probe timeout.
   - A pod restarted inside `leaseDuration` no longer reads the Lease's record of itself as
     "another node leads" (it waited to re-acquire instead of starting read-only and promoting
     again), and a forced single-node restart no longer kills crash recovery that outlasts

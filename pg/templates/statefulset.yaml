@@ -1440,15 +1440,12 @@ spec:
           # and the clone restarts from scratch. See postgresql.startupProbe in values.yaml
           # before tuning it. (The repmgr stale-primary settle loop this comment used to
           # cite went away with the repmgr helpers.) Steady-state liveness stays tight below.
-          # -t 1: pg_isready's own connect timeout defaults to 3s, above the 2s probe
-          # timeoutSeconds default, so a slow connect would read as a probe timeout instead of
-          # a clean "not ready" (#401).
           startupProbe:
             exec:
               command:
                 - /bin/bash
                 - -c
-                - pg_isready -t 1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+                - pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
             periodSeconds: {{ .Values.postgresql.startupProbe.periodSeconds }}
             timeoutSeconds: {{ .Values.postgresql.startupProbe.timeoutSeconds }}
             failureThreshold: {{ .Values.postgresql.startupProbe.failureThreshold }}

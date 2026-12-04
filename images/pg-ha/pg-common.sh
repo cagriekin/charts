@@ -43,7 +43,7 @@ require_pg_bindir() {
 #     <pgdata>/pg_wal would be skipped.
 # Anything unparseable selects fsync: slower, never less durable.
 sync_method_flag() {
-    local pgdata="$1" release="$2" pgmajor="$3" major minor rest
+    local pgdata="$1" release="$2" pgmajor="$3" major minor rest dev_data dev_wal
     case "$pgmajor" in ''|*[!0-9]*) return 0 ;; esac
     [ "$pgmajor" -ge 17 ] || return 0
     major="${release%%.*}"
@@ -55,9 +55,14 @@ sync_method_flag() {
     if [ "$major" -lt 5 ] || { [ "$major" -eq 5 ] && [ "$minor" -lt 8 ]; }; then
         return 0
     fi
-    if [ -d "$pgdata/pg_wal" ] && [ ! -L "$pgdata/pg_wal" ] \
-        && [ "$(stat -c %d "$pgdata" 2>/dev/null)" != "$(stat -c %d "$pgdata/pg_wal" 2>/dev/null)" ]; then
-        return 0
+    if [ -d "$pgdata/pg_wal" ] && [ ! -L "$pgdata/pg_wal" ]; then
+        # A stat that fails prints nothing; two empty results would compare equal and pass a
+        # separate pg_wal mount as same-device, so an unreadable device selects fsync.
+        dev_data="$(stat -c %d "$pgdata" 2>/dev/null)"
+        dev_wal="$(stat -c %d "$pgdata/pg_wal" 2>/dev/null)"
+        if [ -z "$dev_data" ] || [ -z "$dev_wal" ] || [ "$dev_data" != "$dev_wal" ]; then
+            return 0
+        fi
     fi
     echo "--sync-method=syncfs"
 }
