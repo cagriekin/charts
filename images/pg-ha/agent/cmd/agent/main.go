@@ -850,7 +850,10 @@ func (a *agent) boot(ctx context.Context) error {
 // running postmaster and reports Ready), and each link used to wait out a full
 // ReconcileInterval. Only a SUCCESSFUL state change earns a follow-up, and at most
 // maxFollowUps in a row, so a failing action retries at the normal interval and nothing
-// counted in ticks (standbyStallTicks) is shortened by more than that.
+// counted in ticks (standbyStallTicks) is shortened by more than that. A kick (OnAcquired, its
+// only sender) runs one extra tick outside this count; that holds the bound because a kick
+// needs a lease acquisition, and a flapping lease is already its own incident. A new kick
+// sender must count against followUps instead.
 const (
 	followUpDelay = time.Second
 	maxFollowUps  = 3
@@ -1556,7 +1559,8 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 		if a.markerReadThisTick {
 			a.handoff = m.Handoff
 		}
-		a.dcs.SetCandidate(a.contends(o))
+		o.Contending = a.contends(o)
+		a.dcs.SetCandidate(o.Contending)
 	}
 	o.HandoffToLocal = a.handoffFresh() && a.handoff.Target == a.cfg.PodName
 	o.HandoffToOther = a.handoffExcludes(a.cfg.PodName)
@@ -1579,6 +1583,9 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
+	if d, ok := a.health.recoveryOverdue(now); ok {
+		a.log.Warn("single-node primary restarted by self-health has not accepted connections yet; not killing it again (that would discard its crash-recovery progress) -- check its storage if this persists", "since", d.Round(time.Second), "postmasterAlive", a.sup.Running())
+	}
 	o.LocalSaturationExpired = a.localSaturationEpisodeExpired(now)
 	// PeersPending: the holder waits (does not promote/resume) only during a true
 	// cold boot -- some peer's true position is not yet in. The latch (peersSeen)
@@ -2615,7 +2622,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		// unhealthyAt still dates from the wedge, so without this the very next tick would see
 		// "not serving, past grace" and SIGKILL the recovery it just started, and a single node
 		// whose recovery outlasts one tick would never come back.
-		a.health.restarted()
+		a.health.restarted(time.Now())
 		return a.startPostgres(ctx)
 
 	case reconcile.BootstrapInitdb:
@@ -5565,6 +5572,10 @@ type selfHealthTracker struct {
 	grace       time.Duration
 	wasRunning  bool
 	unhealthyAt time.Time
+	// restartedAt is when a forced restart disarmed the tracker; zero once the restarted
+	// server answers. lastWarn paces recoveryOverdue.
+	restartedAt time.Time
+	lastWarn    time.Time
 }
 
 // stuck advances the tracker one tick and reports whether the local primary has
@@ -5573,10 +5584,10 @@ type selfHealthTracker struct {
 func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool {
 	switch {
 	case !shouldServe:
-		h.wasRunning, h.unhealthyAt = false, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt = false, time.Time{}, time.Time{}
 		return false
 	case running:
-		h.wasRunning, h.unhealthyAt = true, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt = true, time.Time{}, time.Time{}
 		return false
 	case !h.wasRunning:
 		return false // never came up this lifecycle: a startup, not a regression
@@ -5592,8 +5603,25 @@ func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool
 // never killed however long the replay takes (#402 review). Re-arming a fixed grace instead
 // SIGKILLed any recovery longer than LeaseDuration and restarted it from the same checkpoint,
 // forever. The tracker re-arms the moment the restarted server answers.
-func (h *selfHealthTracker) restarted() {
+//
+// It is not killed again while it stays unanswered: RestartLocal is the single-node path, so
+// there is no peer to fail over to, and a second kill throws away the replay progress. A
+// postmaster blocked on the same hung storage cannot be fixed by restarting it either (SIGKILL
+// does not reach uninterruptible sleep). What it gets instead is recoveryOverdue: a warning
+// every grace while it has not answered, so the outage is never silent.
+func (h *selfHealthTracker) restarted(now time.Time) {
 	h.wasRunning, h.unhealthyAt = false, time.Time{}
+	h.restartedAt, h.lastWarn = now, now
+}
+
+// recoveryOverdue reports, at most once per grace, how long a force-restarted primary has
+// gone without answering (false while none is pending or the pacing has not elapsed).
+func (h *selfHealthTracker) recoveryOverdue(now time.Time) (time.Duration, bool) {
+	if h.restartedAt.IsZero() || now.Sub(h.lastWarn) < h.grace {
+		return 0, false
+	}
+	h.lastWarn = now
+	return now.Sub(h.restartedAt), true
 }
 
 // nodeIDBase is the repmgr node_id of ordinal 0 (node_id = nodeIDBase + ordinal), as

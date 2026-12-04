@@ -62,14 +62,26 @@ func TestSelfHealthRestartTreatsRecoveryAsStartup(t *testing.T) {
 	if !h.stuck(true, false, t0.Add(20*time.Second)) {
 		t.Fatal("wedged past the grace must be stuck")
 	}
-	h.restarted()
+	h.restarted(t0.Add(20 * time.Second))
 	if h.stuck(true, false, t0.Add(21*time.Second)) {
 		t.Fatal("restarted primary recovering 1s later must not be stuck")
+	}
+	if _, ok := h.recoveryOverdue(t0.Add(30 * time.Second)); ok {
+		t.Fatal("no overdue warning before one grace has passed")
+	}
+	if d, ok := h.recoveryOverdue(t0.Add(36 * time.Second)); !ok || d != 16*time.Second {
+		t.Fatalf("one grace unanswered must warn with the elapsed time, got %v %v", d, ok)
+	}
+	if _, ok := h.recoveryOverdue(t0.Add(40 * time.Second)); ok {
+		t.Fatal("the warning is paced to once per grace")
 	}
 	if h.stuck(true, false, t0.Add(10*time.Minute)) {
 		t.Fatal("a crash recovery longer than the grace must not be judged stuck")
 	}
 	h.stuck(true, true, t0.Add(11*time.Minute))
+	if _, ok := h.recoveryOverdue(t0.Add(20 * time.Minute)); ok {
+		t.Fatal("once the restarted server answered, no overdue warning")
+	}
 	h.stuck(true, false, t0.Add(12*time.Minute))
 	if !h.stuck(true, false, t0.Add(12*time.Minute+16*time.Second)) {
 		t.Fatal("once the restarted server answered, a later wedge must be caught again")

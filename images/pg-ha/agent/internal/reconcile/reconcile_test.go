@@ -59,7 +59,7 @@ func TestDecide(t *testing.T) {
 			Peers: []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: tl(5), TimelineOK: true}}}, BootstrapClone, "pg-0"},
 		// A stale record naming THIS node is a holder about to re-acquire, not "no leader": a
 		// read-write peer is a non-holder about to be fenced, never a clone source (#402 review).
-		{"non-holder + empty + stale self holder, a non-holder primary reachable -> wait, not clone", Observation{HoldLease: false, LocalNode: "pg-1", Local: emptyData, LeaderIdentity: "pg-1",
+		{"non-holder + empty + stale self holder, a non-holder primary reachable -> wait, not clone", Observation{HoldLease: false, Contending: true, LocalNode: "pg-1", Local: emptyData, LeaderIdentity: "pg-1",
 			Peers: []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: tl(5), TimelineOK: true}}}, Wait, ""},
 		{"holder + empty + no peers -> initdb", Observation{HoldLease: true, Local: emptyData}, BootstrapInitdb, ""},
 		{"holder + empty + marker present (no primary named) -> wait/settle", Observation{HoldLease: true, Local: emptyData, Marker: MarkerState{Present: true, Timeline: tl(5)}}, Wait, ""},
@@ -138,8 +138,11 @@ func TestDecide(t *testing.T) {
 		{"not holder + primary-state stopped + no leader -> wait", Observation{HoldLease: false, Local: dataStopped}, Wait, ""},
 		// The recorded holder is THIS node's previous life (restart inside LeaseDuration, before
 		// re-acquiring): not a known leader, so wait to re-acquire instead of StartRecovery (#402).
-		{"not holder + primary-state stopped + stale self holder -> wait", Observation{HoldLease: false, LocalNode: "pg-0", Local: dataStopped, LeaderIdentity: "pg-0"}, Wait, ""},
-		{"not holder + standby running + stale self holder -> wait, never follow self", Observation{HoldLease: false, LocalNode: "pg-0", Local: localStandby, LeaderIdentity: "pg-0"}, Wait, ""},
+		{"not holder + primary-state stopped + stale self holder -> wait", Observation{HoldLease: false, Contending: true, LocalNode: "pg-0", Local: dataStopped, LeaderIdentity: "pg-0"}, Wait, ""},
+		{"not holder + standby running + stale self holder -> wait, never follow self", Observation{HoldLease: false, Contending: true, LocalNode: "pg-0", Local: localStandby, LeaderIdentity: "pg-0"}, Wait, ""},
+		// Out of the election (nofailover, handoff-parked), the record is never re-acquired by
+		// this node: keep starting read-only so the next holder can see its WAL (#402 review).
+		{"not holder, not contending + primary-state stopped + stale self holder -> recovery", Observation{HoldLease: false, LocalNode: "pg-0", Local: dataStopped, LeaderIdentity: "pg-0"}, StartRecovery, ""},
 		// Non-holder, primary-state data stopped, a same-timeline primary exists: rejoin it as a standby.
 		{"not holder + primary-state stopped + same-tl primary -> rejoin", Observation{HoldLease: false, Local: dataStopped, Peers: []PeerState{primary("pg-1", 5, 5, 0x200)}}, RejoinForward, "pg-1"},
 		// Non-holder, standby-state data stopped: start as a standby.

@@ -81,7 +81,36 @@ func syncMethodArgs(dataDir, pgBindir string) []string {
 		slog.Warn("native: per-file fsync, not syncfs: pg_wal is a separate mount (or could not be checked) that syncfs would skip", "pgdata", dataDir)
 		return nil
 	}
+	// syncfs also flushes the filesystems behind a symlinked pg_wal and each tablespace link,
+	// so each of those must be on the allow-list too (statfs follows the link).
+	for _, link := range linkedDirs(dataDir) {
+		t, err := dataFSType(link)
+		if err != nil {
+			slog.Warn("native: per-file fsync, not syncfs: filesystem type behind a pg_wal/tablespace link unreadable", "link", link, "err", err)
+			return nil
+		}
+		if !syncfsSafeFS[t] {
+			slog.Info("native: per-file fsync, not syncfs: a pg_wal/tablespace link points at a filesystem not on the syncfs allow-list", "link", link, "fsType", fmt.Sprintf("0x%x", t))
+			return nil
+		}
+	}
 	return []string{syncMethodSyncfs}
+}
+
+// linkedDirs is dataDir's symlinked pg_wal (when it is one) and every pg_tblspc entry: the
+// directories syncfs reaches on other filesystems.
+func linkedDirs(dataDir string) []string {
+	var out []string
+	wal := filepath.Join(dataDir, "pg_wal")
+	if li, err := os.Lstat(wal); err == nil && li.Mode()&os.ModeSymlink != 0 {
+		out = append(out, wal)
+	}
+	if ents, err := os.ReadDir(filepath.Join(dataDir, "pg_tblspc")); err == nil {
+		for _, e := range ents {
+			out = append(out, filepath.Join(dataDir, "pg_tblspc", e.Name()))
+		}
+	}
+	return out
 }
 
 // Filesystem magic numbers (statfs f_type, linux/magic.h) whose sync_fs flushes the whole

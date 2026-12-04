@@ -55,6 +55,39 @@ func TestSyncMethodArgsFilesystemGate(t *testing.T) {
 	}
 }
 
+// syncfs also reaches a symlinked pg_wal and every tablespace link: a FUSE filesystem behind
+// one of them keeps fsync even with the data directory on ext4 (#402 review).
+func TestSyncMethodArgsChecksLinkedFilesystems(t *testing.T) {
+	pinKernelRelease(t, "6.1.0", nil)
+	const fsMagicFuse = 0x65735546
+	for _, layout := range []string{"pg_wal", "pg_tblspc/16384"} {
+		dir := t.TempDir()
+		target := t.TempDir()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, layout)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, layout)); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, layout)
+		prev := dataFSType
+		dataFSType = func(p string) (int64, error) {
+			if p == link {
+				return fsMagicFuse, nil
+			}
+			return fsMagicExt4, nil
+		}
+		if got := syncMethodArgs(dir, pg18Bindir); len(got) != 0 {
+			t.Errorf("%s on FUSE: got %v, want fsync default (no flag)", layout, got)
+		}
+		dataFSType = func(string) (int64, error) { return fsMagicExt4, nil }
+		if got := syncMethodArgs(dir, pg18Bindir); len(got) != 1 {
+			t.Errorf("%s on ext4: got %v, want syncfs", layout, got)
+		}
+		dataFSType = prev
+	}
+}
+
 // dataFSType falls back to the parent while the data directory does not exist yet.
 func TestDataFSTypeMissingDirUsesParent(t *testing.T) {
 	parent := t.TempDir()
