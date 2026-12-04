@@ -267,18 +267,6 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 		return nil // nothing to start in a role; the loop will bootstrap or clone
 	}
 	holdsLease := a.dcs.IsLeader()
-	// The holder's interrupted restore (#406), checked before pg_control so an unreadable control
-	// file cannot cost it its target: recovery.signal without standby.signal is left as it is.
-	// startPostgres re-checks holdership right before the start.
-	if holdsLease {
-		resume, rerr := a.resumingTargetedRestore()
-		if rerr != nil {
-			return fmt.Errorf("control restart: %w", rerr)
-		}
-		if resume {
-			return nil
-		}
-	}
 	cd, err := a.readControlData(ctx)
 	switch {
 	case err != nil:

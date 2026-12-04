@@ -809,19 +809,6 @@ func (a *agent) boot(ctx context.Context) error {
 		// crash recovery on the LIVE PRIMARY'S TIMELINE, before any lease or marker check had
 		// run, i.e. a second writer. Creating the file first is idempotent, costs one syscall,
 		// and makes the on-disk role the authority it is meant to be.
-		//
-		// Except for an interrupted restore (#406 review): recovery.signal without standby.signal
-		// is that restore's own start, and standby.signal here would cost it its target before
-		// holdership is even known. Defer it to reconcile, whose StartLocal resumes it on the
-		// lease holder and starts it read-only anywhere else.
-		restoreShape, err := a.resumingTargetedRestore()
-		if err != nil {
-			return err
-		}
-		if restoreShape {
-			a.log.Info("boot: recovery.signal without standby.signal (an interrupted restore); deferring start until reconcile confirms holdership (#406)")
-			return nil
-		}
 		if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 			return err
 		}
@@ -2472,25 +2459,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 				// reboot, a manual removal) was started READ-WRITE here, on the live
 				// primary's timeline. StartRecovery one branch below already does this;
 				// doing it here too makes both arms state what they intend on disk.
-				//
-				// Except on the lease holder resuming an interrupted targeted restore (#406):
-				// recovery.signal without standby.signal on data pg_control reads as in archive
-				// recovery is a PITR whose replay was cut short. standby.signal would make the
-				// next start a standby-mode one, which clears the restore's target, and the
-				// holder would then replay past it and promote. Leaving the files as they are
-				// resumes the restore; it promotes itself at the target, and only the holder
-				// may become a writer anyway.
-				resume := false
-				if a.dcs.IsLeader() {
-					r, err := a.resumingTargetedRestore()
-					if err != nil {
-						return err
-					}
-					resume = r
-				}
-				if resume {
-					a.log.Info("resuming an interrupted restore on the lease holder: recovery.signal without standby.signal is left as it is (#406)", "node", a.cfg.PodName)
-				} else if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
+				if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 					return err
 				}
 			}
@@ -3842,25 +3811,13 @@ func (a *agent) verifyTLSActive(ctx context.Context) {
 // throttled check last saw: without the re-arm, a restart into plaintext stayed Ready for up to
 // tlsVerifyInterval, where the exec probe it replaced refused readiness on its first run.
 func (a *agent) startPostgres(ctx context.Context) error {
-	restoreStart := false
 	if !a.sup.Running() {
-		r, err := a.prepareRecoveryTargets()
-		if err != nil {
+		if err := a.clearRecoveryTargets(); err != nil {
 			return err
 		}
-		restoreStart = r
 	}
 	a.tlsCheckedAt = time.Time{}
-	if err := a.sup.Start(ctx); err != nil {
-		return err
-	}
-	if restoreStart {
-		// The restore promotes itself at its target, with no Promote action to arm the fence:
-		// arm it here, as StartLocal's primary-state arm does, so a lease lost before the next
-		// tick sees it read-write still demotes it (#406 review).
-		a.servingRW.Store(true)
-	}
-	return nil
+	return a.sup.Start(ctx)
 }
 
 // clearRecoveryTargets enforces #406 on every start, from the signal files alone: a restore's
@@ -3877,51 +3834,28 @@ func (a *agent) startPostgres(ctx context.Context) error {
 // restore is in flight, keeps one rule for every path that starts the postmaster: StartLocal,
 // StartRecovery, boot, a clone or rejoin, and the control API's restart. Only called with the
 // postmaster stopped: ALTER SYSTEM rewrites this file wholesale.
-//
-// The restore's own start promotes at its target, so it is kept only on the lease holder, checked
-// here, immediately before the start: a caller's earlier check can be stale (#406 review). On a
-// non-holder the shape gets standby.signal, the same read-only start every other non-holder path
-// asserts, and loses the target. Reports whether this is the holder's restore start.
-func (a *agent) prepareRecoveryTargets() (bool, error) {
-	restoreShape, err := a.resumingTargetedRestore()
+func (a *agent) clearRecoveryTargets() error {
+	recoverySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "recovery.signal"))
 	if err != nil {
-		return false, err
+		return err
 	}
-	if restoreShape {
-		if a.dcs.IsLeader() {
-			return true, nil
-		}
-		a.log.Warn("recovery.signal without standby.signal on a node that does not hold the lease: starting read-only (standby.signal) without the restore's target, so it cannot promote beside the primary (#406)",
-			"node", a.cfg.PodName)
-		if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
-			return false, err
-		}
+	standbySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "standby.signal"))
+	if err != nil {
+		return err
+	}
+	if recoverySig && !standbySig {
+		return nil
 	}
 	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
 	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
 	if err != nil {
-		return false, fmt.Errorf("clear a restore's recovery targets before starting (#406): %w", err)
+		return fmt.Errorf("clear a restore's recovery targets before starting (#406): %w", err)
 	}
 	if len(removed) > 0 {
 		a.log.Warn("removed a restore's recovery target settings before a start that is not that restore's own (#406): with them, a standby stops at the target and promotes itself",
-			"settings", removed, "file", autoConf)
+			"settings", removed, "file", autoConf, "standby_signal", standbySig, "recovery_signal", recoverySig)
 	}
-	return false, nil
-}
-
-// resumingTargetedRestore reports whether the data directory carries the targeted restore's own
-// start shape, recovery.signal without standby.signal (#406). Only the lease holder may start it;
-// prepareRecoveryTargets re-checks that right before every start.
-func (a *agent) resumingTargetedRestore() (bool, error) {
-	recoverySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "recovery.signal"))
-	if err != nil {
-		return false, err
-	}
-	standbySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "standby.signal"))
-	if err != nil {
-		return false, err
-	}
-	return recoverySig && !standbySig, nil
+	return nil
 }
 
 func fileExists(path string) (bool, error) {
