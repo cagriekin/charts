@@ -11,6 +11,7 @@ import (
 
 	"github.com/cagriekin/pg-ha-agent/internal/config"
 	"github.com/cagriekin/pg-ha-agent/internal/process"
+	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
 )
 
 const restoredAutoConf = "restore_command = 'pgbackrest --stanza=db archive-get %f \"%p\"'\n" +
@@ -107,5 +108,49 @@ func TestStartPostgresRefusesOnAnUnreadableSignal(t *testing.T) {
 	}
 	if pm.started {
 		t.Error("the postmaster must not start")
+	}
+}
+
+// #406 review: a PITR whose replay was cut short on the lease holder (pg_control reads in
+// archive recovery, recovery.signal without standby.signal) resumes as that restore's own start.
+// StartLocal must not add standby.signal there, or the next start clears the target and the
+// holder replays past it and promotes. A non-holder still gets standby.signal and no target.
+func TestActStartLocalResumesAnInterruptedRestoreOnlyOnTheHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		leader      bool
+		wantStandby bool
+		wantTarget  bool
+	}{
+		{"lease holder resumes the restore", true, false, true},
+		{"non-holder starts as a standby without the target", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{leader: tc.leader})
+			if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte(restoredAutoConf), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "recovery.signal"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			obs := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("act: %v", err)
+			}
+			if !pm.started {
+				t.Fatal("the postmaster was not started")
+			}
+			_, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "standby.signal"))
+			if got := serr == nil; got != tc.wantStandby {
+				t.Errorf("standby.signal present = %v, want %v", got, tc.wantStandby)
+			}
+			if got := strings.Contains(readAutoConf(t, a.cfg.PGDATA), "recovery_target_time"); got != tc.wantTarget {
+				t.Errorf("target kept = %v, want %v", got, tc.wantTarget)
+			}
+			if _, err := os.Stat(filepath.Join(a.cfg.PGDATA, "recovery.signal")); err != nil {
+				t.Errorf("recovery.signal must not be touched: %v", err)
+			}
+		})
 	}
 }

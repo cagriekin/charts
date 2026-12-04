@@ -274,6 +274,17 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 	case cd.InRecovery:
 		// standby-state data: assert what the control file already says, exactly as StartLocal
 		// does. InRecovery comes from pg_control, never from the file, so the two can disagree.
+		// Except on the holder resuming an interrupted targeted restore (#406), the same
+		// exception StartLocal makes: adding standby.signal there would drop the restore's target.
+		if holdsLease {
+			resume, rerr := a.resumingTargetedRestore()
+			if rerr != nil {
+				return fmt.Errorf("control restart: %w", rerr)
+			}
+			if resume {
+				return nil
+			}
+		}
 	case holdsLease:
 		// primary-state data on the lease holder: act()'s StartLocal would clear the signal and
 		// come up read-write here, but only after unsafeToServe. Leave the directory untouched.

@@ -2869,7 +2869,8 @@ accepting connections.
 pgBackRest writes the target to `postgresql.auto.conf`, where pg_basebackup would copy it to
 every clone. The failover agent applies the target only to the
 restore's own start: `recovery.signal` without `standby.signal`, which is how the restored
-primary on the lease holder comes up. Before every other start, standby (`standby.signal`) or
+primary on the lease holder comes up, and resumes after an interrupted replay. Before every other
+start, standby (`standby.signal`) or
 primary (no signal), the agent removes the `recovery_target*` settings, so a clone or a demoted
 restored primary follows the cluster instead of stopping at the past target and promoting
 itself (#406). A restored data directory started on a pod that does not hold the lease

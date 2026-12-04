@@ -22,7 +22,8 @@
   pg_basebackup copied it to every clone, and standby mode honours it: a clone of a restored
   primary stopped at its first newer commit and, with `recovery_target_action = 'promote'`,
   became a second writer; the restored primary did the same once demoted. The agent now keeps
-  the target only for the restore's own start (`recovery.signal` without `standby.signal`) and
+  the target only for the restore's own start (`recovery.signal` without `standby.signal`,
+  resumed on the lease holder after an interrupted replay) and
   removes the `recovery_target*` settings before every other start, standby or primary, from
   the signal files alone. `recovery_target_timeline` goes too: a restore's timeline pin would
   keep a standby off every timeline a later failover creates. A restored data directory started

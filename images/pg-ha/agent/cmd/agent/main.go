@@ -2459,7 +2459,25 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 				// reboot, a manual removal) was started READ-WRITE here, on the live
 				// primary's timeline. StartRecovery one branch below already does this;
 				// doing it here too makes both arms state what they intend on disk.
-				if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
+				//
+				// Except on the lease holder resuming an interrupted targeted restore (#406):
+				// recovery.signal without standby.signal on data pg_control reads as in archive
+				// recovery is a PITR whose replay was cut short. standby.signal would make the
+				// next start a standby-mode one, which clears the restore's target, and the
+				// holder would then replay past it and promote. Leaving the files as they are
+				// resumes the restore; it promotes itself at the target, and only the holder
+				// may become a writer anyway.
+				resume := false
+				if a.dcs.IsLeader() {
+					r, err := a.resumingTargetedRestore()
+					if err != nil {
+						return err
+					}
+					resume = r
+				}
+				if resume {
+					a.log.Info("resuming an interrupted targeted restore on the lease holder: recovery.signal without standby.signal, so its recovery target is kept (#406)", "node", a.cfg.PodName)
+				} else if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 					return err
 				}
 			}
@@ -3835,15 +3853,11 @@ func (a *agent) startPostgres(ctx context.Context) error {
 // StartRecovery, boot, a clone or rejoin, and the control API's restart. Only called with the
 // postmaster stopped: ALTER SYSTEM rewrites this file wholesale.
 func (a *agent) clearRecoveryTargets() error {
-	recoverySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "recovery.signal"))
+	keep, err := a.resumingTargetedRestore()
 	if err != nil {
 		return err
 	}
-	standbySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "standby.signal"))
-	if err != nil {
-		return err
-	}
-	if recoverySig && !standbySig {
+	if keep {
 		return nil
 	}
 	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
@@ -3853,9 +3867,24 @@ func (a *agent) clearRecoveryTargets() error {
 	}
 	if len(removed) > 0 {
 		a.log.Warn("removed a restore's recovery target settings before a start that is not that restore's own (#406): with them, a standby stops at the target and promotes itself",
-			"settings", removed, "file", autoConf, "standby_signal", standbySig, "recovery_signal", recoverySig)
+			"settings", removed, "file", autoConf)
 	}
 	return nil
+}
+
+// resumingTargetedRestore reports whether the data directory carries the targeted restore's own
+// start shape, recovery.signal without standby.signal (#406). Callers check lease holdership
+// themselves: only the holder may resume a restore that promotes at its target.
+func (a *agent) resumingTargetedRestore() (bool, error) {
+	recoverySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "recovery.signal"))
+	if err != nil {
+		return false, err
+	}
+	standbySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "standby.signal"))
+	if err != nil {
+		return false, err
+	}
+	return recoverySig && !standbySig, nil
 }
 
 func fileExists(path string) (bool, error) {
