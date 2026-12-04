@@ -285,6 +285,11 @@ type agent struct {
 	// transition path; also avoids a concurrent-Stop deadlock).
 	opMu sync.Mutex
 
+	// copiedRestoreStatePending is set while a cloned or rewound data directory may still carry
+	// a copied recovery.signal or a stale restore record (#406). Every start re-runs the scrub
+	// and is refused until it succeeds. Only touched under opMu.
+	copiedRestoreStatePending bool
+
 	// servingRW is true while local Postgres is a read-write primary. The OnLost
 	// fence only demotes when this is set: a read-only standby that loses/releases
 	// leadership is not a writer, so shutting it down is needless churn -- and during
@@ -2244,8 +2249,10 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		// clone taken from a cluster created before the completion sentinel existed carries no
 		// sentinel either, which is exactly the shape discardTornInitdb wipes (#288 review).
 		a.endInitdb()
-		a.dropRestoreRecord("the data directory was cloned from " + dec.Target)
-		if err := a.dropCopiedRecoverySignal(); err != nil {
+		if err := a.scrubCopiedRestoreState("cloned from " + dec.Target); err != nil {
+			// The clone succeeded and provisioned this node's slot on the source: latch it even
+			// though the start is refused, or the next re-home leaks that slot.
+			a.latchFollow(dec.Target)
 			return err
 		}
 		// #308: patch primary_conninfo's dbname while stopped so Start below picks it up
@@ -3825,10 +3832,12 @@ func (a *agent) verifyTLSActive(ctx context.Context) {
 // throttled check last saw: without the re-arm, a restart into plaintext stayed Ready for up to
 // tlsVerifyInterval, where the exec probe it replaced refused readiness on its first run.
 func (a *agent) startPostgres(ctx context.Context) error {
-	if !a.sup.Running() {
-		if err := a.clearRecoveryTargets(); err != nil {
-			return err
-		}
+	if a.sup.Running() {
+		// Start is a no-op on a running (or still-exiting) postmaster, and ALTER SYSTEM rewrites
+		// auto.conf wholesale, so the targets are not touched here.
+		a.log.Debug("startPostgres: postmaster still running; recovery targets left for the next start (#406)")
+	} else if err := a.clearRecoveryTargets(); err != nil {
+		return err
 	}
 	a.tlsCheckedAt = time.Time{}
 	return a.sup.Start(ctx)
@@ -3849,6 +3858,11 @@ func (a *agent) startPostgres(ctx context.Context) error {
 // postmaster: StartLocal, StartRecovery, boot, a clone or rejoin, and the control API's restart.
 // Only called with the postmaster stopped: ALTER SYSTEM rewrites this file wholesale.
 func (a *agent) clearRecoveryTargets() error {
+	if a.copiedRestoreStatePending {
+		if err := a.scrubCopiedRestoreState("copied from a peer"); err != nil {
+			return fmt.Errorf("refusing to start a cloned or rewound data directory that may still keep a restore's recovery target: %w", err)
+		}
+	}
 	recoverySig, err := fileExists(filepath.Join(a.cfg.PGDATA, "recovery.signal"))
 	if err != nil {
 		return err
@@ -3871,7 +3885,7 @@ func (a *agent) clearRecoveryTargets() error {
 	if recoverySig {
 		claim, err := a.restoreClaim()
 		if err != nil {
-			return fmt.Errorf("read the restore record to decide whether to keep the recovery target (#406): %w", err)
+			return fmt.Errorf("read the restore record %s to decide whether to keep the recovery target (#406); fix or remove that file: %w", a.cfg.RestoreStatusPath(), err)
 		}
 		if claim != "" {
 			a.log.Info("keeping the recovery target: this volume carries an unfinished restore (#406)",
@@ -4737,8 +4751,8 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 		a.endClone()
 		// A full re-clone: this directory's contents now come from the peer, not from
 		// whatever restore the record beside it describes.
-		a.dropRestoreRecord("the data directory was re-cloned from " + target)
-		if err := a.dropCopiedRecoverySignal(); err != nil {
+		if err := a.scrubCopiedRestoreState("re-cloned from " + target); err != nil {
+			a.latchFollow(target) // the slot on target exists either way; see the latch below
 			return err
 		}
 	} else {
@@ -4754,8 +4768,8 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 		// the rewound node kept its restore identity, so a later lease landing on it made it
 		// skip a peer holding more WAL and promote anyway -- data loss with no restore in
 		// flight. Only the node that still carries the restored history keeps the claim.
-		a.dropRestoreRecord("the data directory was rewound onto " + target)
-		if err := a.dropCopiedRecoverySignal(); err != nil {
+		if err := a.scrubCopiedRestoreState("rewound onto " + target); err != nil {
+			a.latchFollow(target) // the slot on target exists either way; see the latch below
 			return err
 		}
 	}

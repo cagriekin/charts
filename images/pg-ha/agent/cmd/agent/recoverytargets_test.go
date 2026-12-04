@@ -158,6 +158,39 @@ func TestDropCopiedRecoverySignal(t *testing.T) {
 	}
 }
 
+// A copy whose restore record cannot be removed must never start with the copied target: the
+// scrub fails, the start is refused, and a later start retries the scrub first.
+func TestScrubCopiedRestoreStateRefusesUntilItSucceeds(t *testing.T) {
+	pm := &fakePostmaster{}
+	a, pgdata := newRecoveryTargetAgent(t, pm, "recovery.signal", "standby.signal")
+	rec := a.cfg.RestoreStatusPath()
+	// A non-empty directory at the record path makes os.Remove fail.
+	if err := os.MkdirAll(filepath.Join(rec, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.scrubCopiedRestoreState("cloned from pg-1"); err == nil {
+		t.Fatal("scrub must fail when the restore record cannot be removed")
+	}
+	if _, err := os.Stat(filepath.Join(pgdata, "recovery.signal")); !os.IsNotExist(err) {
+		t.Errorf("the copied recovery.signal must still be removed: %v", err)
+	}
+	if err := a.startPostgres(context.Background()); err == nil || pm.started {
+		t.Fatal("a start must be refused while the scrub keeps failing")
+	}
+	if err := os.RemoveAll(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.startPostgres(context.Background()); err != nil {
+		t.Fatalf("startPostgres after the record is gone: %v", err)
+	}
+	if a.copiedRestoreStatePending {
+		t.Error("a successful scrub must clear the pending flag")
+	}
+	if strings.Contains(readAutoConf(t, pgdata), "recovery_target_time") {
+		t.Error("the copied target must be stripped once the scrub succeeds")
+	}
+}
+
 // ALTER SYSTEM rewrites postgresql.auto.conf wholesale, so a running postmaster's file is never
 // edited; Start is a no-op there anyway.
 func TestStartPostgresLeavesARunningServersAutoConf(t *testing.T) {

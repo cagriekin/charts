@@ -340,6 +340,27 @@ func (a *agent) dropCopiedRecoverySignal() error {
 	return nil
 }
 
+// scrubCopiedRestoreState makes a cloned or rewound data directory unable to keep a restore's
+// recovery target (#406 review). clearRecoveryTargets keeps a target only when recovery.signal
+// AND an unadopted restore record are both present, so this removes the copied signal and the
+// record, and returns an error when either removal fails. A failure keeps
+// copiedRestoreStatePending set: clearRecoveryTargets re-runs this before any later start and
+// refuses that start while it still fails, so a copy can never come up holding the target.
+func (a *agent) scrubCopiedRestoreState(why string) error {
+	a.copiedRestoreStatePending = true
+	if err := a.dropCopiedRecoverySignal(); err != nil {
+		return err
+	}
+	p := a.cfg.RestoreStatusPath()
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove the restore record %s from a data directory that was %s (#406): %w", p, why, err)
+	} else if err == nil {
+		a.log.Info("removed the restore record: it no longer describes this data directory", "path", p, "reason", why)
+	}
+	a.copiedRestoreStatePending = false
+	return nil
+}
+
 // adoptRestoreIfServing stamps the restore record as adopted when this node is serving as
 // primary and still carries an unexpired claim (#288 review, round 4).
 //
