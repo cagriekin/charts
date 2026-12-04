@@ -10,6 +10,19 @@ import (
 	"time"
 )
 
+// #404 review: a rejoin that fails before pg_rewind is invoked is tagged ErrRewindNotRun, so the
+// caller does not count it as a rewind that ran and did not converge.
+func TestNativeRewindTagsFailuresBeforePgRewindAsNotRun(t *testing.T) {
+	fr := &fakeRunner{}
+	n, _ := newTestNative(t, fr)
+	if err := n.RejoinForceRewind(context.Background(), Conn{}); !errors.Is(err, ErrRewindNotRun) {
+		t.Fatalf("missing target host: err = %v, want ErrRewindNotRun", err)
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("pg_rewind must not run, got calls %v", fr.calls)
+	}
+}
+
 // newTestNative wires a Native against a fresh PGDATA containing a minimal
 // postgresql.conf, mirroring what the chart's initdb step always leaves behind.
 func newTestNative(t *testing.T, fr *fakeRunner) (*Native, string) {

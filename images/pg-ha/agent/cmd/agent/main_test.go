@@ -3776,6 +3776,31 @@ func TestRejoinRewindBackstopResetsAfterASuccess(t *testing.T) {
 	}
 }
 
+// #404 review: the rejoin that defers an unstartable re-clone counts only when pg_rewind ran.
+// A failure before it was invoked (ErrRewindNotRun) or an unreachable target leaves it unspent.
+func TestRejoinCountsTowardUnstartableOnlyWhenRewindRan(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"not run", fmt.Errorf("%w: could not move standby.signal aside", mechanism.ErrRewindNotRun), false},
+		{"unreachable", fmt.Errorf("%w: connection refused", mechanism.ErrRewindUnreachable), false},
+		{"ran and failed", errors.New("pg_rewind: error: target server must be shut down cleanly"), true},
+		{"ran and succeeded", nil, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
+			a.mech = &rewindStubMech{rejoinErrs: []error{c.err}}
+			a.standbyStartFailures = standbyStartFailureLimit
+			_ = a.rejoinOnto(context.Background(), "pg-1")
+			if a.unstartableRejoinTried != c.want {
+				t.Fatalf("unstartableRejoinTried = %v, want %v", a.unstartableRejoinTried, c.want)
+			}
+		})
+	}
+}
+
 // #298 review: an UNREACHABLE target is exempt from the backstop entirely. Escalating on it
 // converges on nothing -- ReclonePreserving dials the same target with the same credentials, so
 // it fails where the rewind just failed to connect, after renaming PGDATA aside and leaving an
@@ -5323,6 +5348,16 @@ func TestDataUnrecoverableEvidence(t *testing.T) {
 			t.Errorf("%q: evidence=%v, want %v", c.line, got, c.want)
 		}
 	}
+	// #404 review: storage trouble on its own line before a matching PANIC discards the tail.
+	for _, io := range []string{
+		"[44] LOG:  could not read from log segment 000000030000000000000005, offset 0: Input/output error",
+		"[44] LOG:  could not write to file \"pg_wal/xlogtemp.44\": No space left on device",
+	} {
+		tail := "LOG:  starting\n" + io + "\n[44] PANIC:  could not locate a valid checkpoint record at 0/5000060\n"
+		if got := dataUnrecoverableEvidence(tail); got != "" {
+			t.Errorf("tail with %q: evidence=%q, want none", io, got)
+		}
+	}
 }
 
 // #404 review: pause-gated like the stall counter. While paused the operator may stop and start
@@ -5394,9 +5429,9 @@ func TestAVolumeWithoutProofIsUnproven(t *testing.T) {
 	}
 }
 
-// #404 review: with cascadeReplication, streaming from a cascade upstream (not the holder) proves
-// the data, or a rejoined old primary would stay unproven forever.
-func TestCascadeStreamingProvesTheStandby(t *testing.T) {
+// #404 review: with cascadeReplication, streaming from a cascade upstream (not the holder) does
+// not prove the data: the cascade upstream may itself be unproven.
+func TestCascadeStreamingDoesNotProveTheStandby(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
 	a.cfg.CascadeReplication = true
 	streaming := true
@@ -5405,8 +5440,8 @@ func TestCascadeStreamingProvesTheStandby(t *testing.T) {
 	a.standbyServingSince = time.Now().Add(-standbyServeProof - time.Minute)
 	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}, LocalProcessAlive: true}
 	a.observeStandbyStartFailures(&o, false)
-	if o.LocalStandbyUnproven {
-		t.Fatal("streaming from a cascade upstream past the proof window must prove the standby")
+	if !o.LocalStandbyUnproven {
+		t.Fatal("streaming from a cascade upstream must not prove the standby")
 	}
 }
 
@@ -5526,6 +5561,13 @@ func TestTheUnstartableGaugeFollowsTheDecision(t *testing.T) {
 	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 0" {
 		t.Fatalf("a re-clone that started is not stuck, got %q", got)
 	}
+	// A node serving again is not stuck either, even before the proof window clears the count.
+	a.standbyStartFailures = standbyStartFailureLimit
+	a.standbyServingSince = time.Now()
+	a.publishStandbyUnstartable()
+	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 0" {
+		t.Fatalf("a serving node must not page, got %q", got)
+	}
 }
 
 // The marker is removed once after the node serves, not on every tick it keeps serving; a
@@ -5577,13 +5619,10 @@ func TestRecloneLocalResetsTheRewindFailureStreak(t *testing.T) {
 
 // #404 review: serving read-only for the proof window is not evidence the leader has an old
 // primary's commits (a StartRecovery start serves while replaying its own diverged WAL). The
-// standby proof is recorded only once the node streams from the lease holder (no cascade).
+// standby proof is recorded only once never-revoked data streams from the lease holder (no cascade).
 func TestStandbyProofOnlyWhenStreamingFromTheHolder(t *testing.T) {
 	d := &fakeDCS{holder: "pg-0"}
 	a := newTestAgent(t, &fakePostmaster{}, d)
-	if err := a.revokeStandbyProof(); err != nil {
-		t.Fatal(err)
-	}
 	serve := func() reconcile.Observation {
 		a.standbyServingSince = time.Now().Add(-standbyServeProof - time.Minute)
 		o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}, LocalProcessAlive: true}
@@ -5602,6 +5641,35 @@ func TestStandbyProofOnlyWhenStreamingFromTheHolder(t *testing.T) {
 	a.followUpstream = "pg-0"
 	if o := serve(); o.LocalStandbyUnproven {
 		t.Fatal("streaming from the lease holder past the proof window must clear the mark")
+	}
+}
+
+// #404 review: a walsender also serves a diverged old primary whose replay is behind the fork
+// point, so once the proof is revoked streaming never restores it; only a completed clone does.
+func TestARevokedProofIsRestoredOnlyByACompletedClone(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
+	a.proveClonedData()
+	if err := a.revokeStandbyProof(); err != nil {
+		t.Fatal(err)
+	}
+	streaming := true
+	a.localStreaming = &streaming
+	a.followUpstream = "pg-0"
+	serve := func() reconcile.Observation {
+		a.standbyServingSince = time.Now().Add(-standbyServeProof - time.Minute)
+		o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}, LocalProcessAlive: true}
+		a.observeStandbyStartFailures(&o, false)
+		return o
+	}
+	if o := serve(); !o.LocalStandbyUnproven {
+		t.Fatal("streaming from the holder must not restore a revoked proof")
+	}
+	a.proveClonedData()
+	if o := serve(); o.LocalStandbyUnproven {
+		t.Fatal("a completed clone must restore the proof")
+	}
+	if a.standbyProofRevoked() {
+		t.Fatal("a completed clone must clear the revocation mark")
 	}
 }
 

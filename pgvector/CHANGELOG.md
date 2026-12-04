@@ -12,7 +12,8 @@
   the lease holder, the agent re-clones a standby from the holder (the old copy is kept if the
   clone fails). An old primary's data is never re-cloned automatically, since its WAL past the
   last checkpoint can hold acknowledged commits: only data proven to be a standby (a completed
-  clone, or five minutes streaming from its upstream) is eligible, so a volume an earlier agent
+  clone, or five minutes streaming from the lease holder on data never started as a primary since
+  its last clone) is eligible, so a volume an earlier agent
   demoted waits until it proves itself. A pg_rewind-repairable fork gets one rejoin first. A
   bad setting, an OOM kill, a full or failing volume, or a start while the agent is paused never
   counts. The count and the one-shot record live on the volume. Whenever such a node is not

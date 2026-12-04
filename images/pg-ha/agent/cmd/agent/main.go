@@ -4680,9 +4680,10 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	a.clearServingRWForPlannedStepDown()
 	rewindErr := a.beatDuring(func() error { return a.mech.RejoinForceRewind(ctx, a.peerMechConn(target)) })
 	// The rejoin that defers a #404 re-clone counts only once pg_rewind actually ran against
-	// the target (#404 review): a refusal or an unreachable target before it is no evidence
-	// that rewinding does not converge.
-	if a.standbyStartFailures >= standbyStartFailureLimit && !errors.Is(rewindErr, mechanism.ErrRewindUnreachable) {
+	// the target (#404 review): a failure before it was invoked (ErrRewindNotRun) or an
+	// unreachable target is no evidence that rewinding does not converge.
+	if a.standbyStartFailures >= standbyStartFailureLimit &&
+		!errors.Is(rewindErr, mechanism.ErrRewindUnreachable) && !errors.Is(rewindErr, mechanism.ErrRewindNotRun) {
 		a.unstartableRejoinTried = true
 	}
 	if err := rewindErr; err != nil {
@@ -4852,9 +4853,11 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 		a.setStandbyStartFailures(0)
 		// Serving read-only says nothing about whether the leader has an old primary's commits:
 		// a StartRecovery start serves while replaying its own diverged local WAL (#404 review).
-		// The proof is recorded only once the node streams from its upstream, which a walsender
-		// refuses to a standby whose history the upstream does not share.
-		if o.Local.InRecovery && a.streamingFromUpstream() {
+		// The proof is recorded only once the node streams from the lease holder, and never for
+		// data whose proof was revoked: a walsender also serves a diverged old primary whose
+		// replay is still behind the fork point, so streaming proves nothing for primary-state
+		// data (#404 review). Only a completed clone restores a revoked proof.
+		if o.Local.InRecovery && a.streamingFromLeader() && !a.standbyProofRevoked() {
 			a.recordStandbyProof()
 		}
 		if !a.unstartableMarkerCleared {
@@ -4924,8 +4927,11 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 // reachable leader, unreadable pg_wal) or in act (a refused target, an unwritable marker). A
 // re-clone that starts resets the count in beginClone, so the count alone says it: nothing here
 // re-derives Decide's guards, and a new guard cannot silently disarm the page.
+//
+// A node serving again is not stuck: the gauge drops at once rather than after standbyServeProof,
+// which only governs when the count itself is cleared (#404 review).
 func (a *agent) publishStandbyUnstartable() {
-	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit)
+	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit && a.standbyServingSince.IsZero())
 }
 
 // standbyServeProof is how long a start must keep serving before it counts as good.
@@ -4935,14 +4941,14 @@ const standbyServeProof = 5 * time.Minute
 // the re-clone counts as spent for this incarnation.
 const recloneRefusalLimit = 3
 
-// streamingFromUpstream reports whether this tick saw the local standby streaming from the
-// upstream it follows: the lease holder, or with cascadeReplication any cascade target, which is
-// itself a standby streaming the holder's history (#404 review).
-func (a *agent) streamingFromUpstream() bool {
+// streamingFromLeader reports whether this tick saw the local standby streaming from the lease
+// holder. A cascade upstream does not count even with cascadeReplication (#404 review): it may
+// itself be unproven, so streaming from it says nothing about the holder's history.
+func (a *agent) streamingFromLeader() bool {
 	if a.localStreaming == nil || !*a.localStreaming || a.followUpstream == "" {
 		return false
 	}
-	return a.cfg.CascadeReplication || a.followUpstream == a.dcs.Leader()
+	return a.followUpstream == a.dcs.Leader()
 }
 
 // standbyStartFailuresPath holds the failure count beside PGDATA, on the PVC (#404 review). In
@@ -4983,7 +4989,7 @@ func (a *agent) setStandbyStartFailures(n int) {
 
 // standbyProofPath marks, beside PGDATA, that this volume's data is a proven standby of the
 // cluster's history: a clone from the lease holder that completed, or a start that streamed from
-// its upstream past standbyServeProof (#404 review). RecloneLocal requires it.
+// the holder past standbyServeProof on data never revoked (#404 review). RecloneLocal requires it.
 //
 // Positive proof rather than a "primary history" mark, so a missing file is the side that never
 // deletes data. A volume whose primary-state starts ran under an earlier agent that wrote no mark
@@ -4992,10 +4998,28 @@ func (a *agent) standbyProofPath() string {
 	return strings.TrimRight(a.cfg.PGDATA, "/") + ".standby-proven"
 }
 
+// standbyRevokedPath marks, beside PGDATA, that this volume held primary-state data since its
+// last completed clone (#404 review). While it exists streaming cannot record the proof; only a
+// completed clone can, and that clone removes the mark.
+func (a *agent) standbyRevokedPath() string {
+	return strings.TrimRight(a.cfg.PGDATA, "/") + ".standby-revoked"
+}
+
+// standbyProofRevoked reads the revocation mark. Unreadable counts as revoked: the side that
+// never deletes data.
+func (a *agent) standbyProofRevoked() bool {
+	_, err := os.Stat(a.standbyRevokedPath())
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 // revokeStandbyProof drops the proof before primary-state data is started read-only or rejoined.
-// A failure stops the start: with the proof left, a later PANIC could make the old primary's only
-// copy of its commits eligible for a re-clone.
+// The revocation mark is written first, so a crash between the two leaves the data revoked, not
+// provable by streaming. A failure stops the start: with the proof left, a later PANIC could make
+// the old primary's only copy of its commits eligible for a re-clone.
 func (a *agent) revokeStandbyProof() error {
+	if err := atomicfile.Write(a.standbyRevokedPath(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+		return fmt.Errorf("mark the standby proof revoked at %s: %w", a.standbyRevokedPath(), err)
+	}
 	if err := os.Remove(a.standbyProofPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("revoke the standby proof at %s: %w", a.standbyProofPath(), err)
 	}
@@ -5014,6 +5038,14 @@ func (a *agent) hasStandbyProof() bool {
 func (a *agent) proveClonedData() {
 	a.standbyProofRecorded = false
 	a.recordStandbyProof()
+	if !a.standbyProofRecorded {
+		return
+	}
+	// The clone replaced the primary-state data the mark described. A mark that cannot be removed
+	// only keeps streaming from re-recording a proof that is already on disk.
+	if err := os.Remove(a.standbyRevokedPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		a.log.Warn("clear the standby proof revocation after a completed clone", "path", a.standbyRevokedPath(), "err", err)
+	}
 }
 
 // recordStandbyProof writes the proof durably, once per incarnation of the data.
@@ -5088,16 +5120,18 @@ func (a *agent) warnOnce(latch *bool, msg string, args ...any) {
 // PANIC. So a checkpoint PANIC there means the record that IS there is not the one pg_control
 // expects: diverged data, not an outage (#404 review). "could not locate required checkpoint
 // record" (a backup_label whose WAL cannot be fetched) is that outage shape and is not matched.
-// A line naming an out-of-space or I/O error never counts, even if it also matches.
+// Any out-of-space or I/O error anywhere in the tail discards the whole tail as evidence (#404
+// review): postgres logs the failed read or write on its own line and the checkpoint PANIC it
+// causes on the next, so skipping only the matching line still counted storage trouble as bad data.
 //
 // It reads the postmaster's stderr. With logging_collector=on (default off in this image), or
 // with lc_messages set to a language that translates these messages, nothing matches and no
 // start is counted. That is the safe side: the node keeps starting as it did before #404.
 func dataUnrecoverableEvidence(stderr string) string {
+	if strings.Contains(stderr, "No space left on device") || strings.Contains(stderr, "Input/output error") {
+		return ""
+	}
 	for _, line := range strings.Split(stderr, "\n") {
-		if strings.Contains(line, "No space left on device") || strings.Contains(line, "Input/output error") {
-			continue
-		}
 		if strings.Contains(line, "PANIC:") && (strings.Contains(line, "could not locate a valid checkpoint record") ||
 			strings.Contains(line, "invalid checkpoint record") ||
 			strings.Contains(line, "could not find redo location") ||
