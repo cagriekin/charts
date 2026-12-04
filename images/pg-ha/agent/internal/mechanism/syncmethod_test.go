@@ -55,6 +55,44 @@ func TestSyncMethodArgsFilesystemGate(t *testing.T) {
 	}
 }
 
+// overlay reports its upper filesystem's writeback errors through syncfs only from Linux
+// 5.15; between 5.8 and 5.14 it keeps fsync while ext4 still gets syncfs (#402 review).
+func TestSyncMethodArgsOverlayNeedsKernel515(t *testing.T) {
+	dir := t.TempDir()
+	for rel, want := range map[string]bool{
+		"5.10.0-28-amd64": false, "5.14.21": false, "5.15.0": true, "6.1.0": true, "5.15rc2": true,
+	} {
+		pinKernelRelease(t, rel, nil)
+		pinFSType(t, fsMagicOverlay, nil)
+		if got := syncMethodArgs(dir, pg18Bindir); (len(got) == 1) != want {
+			t.Errorf("overlay on %s: got %v, want syncfs=%v", rel, got, want)
+		}
+		pinFSType(t, fsMagicExt4, nil)
+		if got := syncMethodArgs(dir, pg18Bindir); len(got) != 1 {
+			t.Errorf("ext4 on %s: got %v, want syncfs", rel, got)
+		}
+	}
+}
+
+// A dangling tablespace or pg_wal link has no filesystem to clear: statfs of the missing
+// target must not fall back to the data filesystem (#402 review).
+func TestSyncMethodArgsDanglingLinkKeepsFsync(t *testing.T) {
+	pinKernelRelease(t, "6.1.0", nil)
+	pinFSType(t, fsMagicExt4, nil)
+	for _, layout := range []string{"pg_wal", "pg_tblspc/16384"} {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, layout)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(dir, layout)); err != nil {
+			t.Fatal(err)
+		}
+		if got := syncMethodArgs(dir, pg18Bindir); len(got) != 0 {
+			t.Errorf("dangling %s: got %v, want fsync default (no flag)", layout, got)
+		}
+	}
+}
+
 // syncfs also reaches a symlinked pg_wal and every tablespace link: a FUSE filesystem behind
 // one of them keeps fsync even with the data directory on ext4 (#402 review).
 func TestSyncMethodArgsChecksLinkedFilesystems(t *testing.T) {

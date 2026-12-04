@@ -22,7 +22,7 @@
   - The pg-ha image's `initdb` flushes with one `syncfs` instead of an fsync per file
     (`--sync-method=syncfs`; 10.1s -> 0.8s measured), and so do the agent's `pg_basebackup`
     clones and `pg_rewind`. Durability is unchanged: on a node kernel older than Linux 5.8
-    (where `syncfs` does not report write errors), with `pg_wal` on its own mount, on a data filesystem other than ext2/3/4, xfs, btrfs, overlay or tmpfs (FUSE volumes may not flush on `syncfs`), or on a
+    (where `syncfs` does not report write errors), with `pg_wal` on its own mount, on a data filesystem other than ext2/3/4, xfs, btrfs or tmpfs (overlay from Linux 5.15; FUSE volumes may not flush on `syncfs`), behind a dangling tablespace link, or on a
     PostgreSQL major before 17 (no `--sync-method`), they keep the per-file fsync. `syncfs`
     flushes the whole filesystem: on storage that shares the node's root filesystem
     (local-path, hostPath, KinD/k3s) it also waits for other pods' writes, so the speedup is

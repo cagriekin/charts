@@ -84,7 +84,7 @@ for case_ in "18:--sync-method=syncfs" "17:--sync-method=syncfs" "16:" ":" "x:";
     bad "sync_method_flag PG major '${pgm}'" "want '${want}', got '${got}'"
   fi
 done
-# Filesystem allow-list: ext2/3/4, xfs, btrfs, overlay, tmpfs. FUSE (65735546), NFS (6969) and
+# Filesystem allow-list: ext2/3/4, xfs, btrfs, overlay (kernel 6.1 here), tmpfs. FUSE (65735546), NFS (6969) and
 # an unreadable type keep fsync.
 for case_ in "ef53:--sync-method=syncfs" "58465342:--sync-method=syncfs" "9123683e:--sync-method=syncfs" \
              "794c7630:--sync-method=syncfs" "1021994:--sync-method=syncfs" "65735546:" "6969:" ":"; do
@@ -105,6 +105,23 @@ for case_ in "1:2" "1:" ":1" ":"; do
     ok "sync_method_flag pg_wal device '${dd}' vs '${dw}' -> fsync (no flag)"
   else
     bad "sync_method_flag pg_wal device '${dd}' vs '${dw}'" "want '', got '${got}'"
+  fi
+done
+# overlay reports syncfs write errors only from Linux 5.15; ext4 on the same kernels still
+# gets syncfs (#402 review).
+for case_ in "5.10.0-28-amd64:" "5.14.21:" "5.15.0:--sync-method=syncfs" "6.1.0:--sync-method=syncfs"; do
+  rel="${case_%%:*}"; want="${case_#*:}"
+  got=$(smf 794c7630 1 1 "$rel" 18)
+  if [ "$got" = "$want" ]; then
+    ok "sync_method_flag overlay on kernel '${rel}' -> '${want}'"
+  else
+    bad "sync_method_flag overlay on kernel '${rel}'" "want '${want}', got '${got}'"
+  fi
+  got=$(smf ef53 1 1 "$rel" 18)
+  if [ "$got" = "--sync-method=syncfs" ]; then
+    ok "sync_method_flag ext4 on kernel '${rel}' -> syncfs"
+  else
+    bad "sync_method_flag ext4 on kernel '${rel}'" "want syncfs, got '${got}'"
   fi
 done
 rm -rf "${smf_dir}" "${smf_bin}"

@@ -42,7 +42,7 @@ require_pg_bindir() {
 #   - syncfs reaches pg_wal only through a symlink; a separate filesystem mounted directly at
 #     <pgdata>/pg_wal would be skipped.
 #   - syncfs(2) flushes nothing on FUSE without FUSE_SYNCFS, so the data directory's
-#     filesystem must be ext2/3/4, xfs, btrfs, overlay or tmpfs (statfs f_type).
+#     filesystem must be ext2/3/4, xfs, btrfs or tmpfs, or overlay on Linux 5.15+ (statfs f_type).
 # Anything unparseable selects fsync: slower, never less durable. A stat that fails is
 # reported on stderr, not swallowed.
 sync_method_flag() {
@@ -66,7 +66,14 @@ sync_method_flag() {
         return 0
     fi
     case "$fstype" in
-        ef53|58465342|9123683e|794c7630|1021994) ;;
+        ef53|58465342|9123683e|1021994) ;;
+        794c7630)
+            # overlay hands its upper filesystem's writeback errors back to syncfs only from 5.15.
+            if [ "$major" -lt 5 ] || { [ "$major" -eq 5 ] && [ "$minor" -lt 15 ]; }; then
+                echo "sync_method_flag: overlay on kernel ${release} (before 5.15) does not report syncfs write errors; keeping per-file fsync" >&2
+                return 0
+            fi
+            ;;
         *) echo "sync_method_flag: filesystem type 0x${fstype} of ${fsdir} is not on the syncfs allow-list; keeping per-file fsync" >&2; return 0 ;;
     esac
     if [ -d "$pgdata/pg_wal" ] && [ ! -L "$pgdata/pg_wal" ]; then

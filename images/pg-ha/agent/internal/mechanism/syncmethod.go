@@ -18,7 +18,7 @@ import (
 // hostPath, KinD/k3s: the node's root filesystem) it also waits for their dirty pages and can
 // be slower than per-file fsync on a busy node; a dedicated block-device PVC avoids that.
 //
-// It is only accepted, and only as durable as fsync, under four conditions, checked per call
+// It is only accepted, and only as durable as fsync, under the conditions below, checked per call
 // by syncMethodArgs (#402 review). Any doubt selects PostgreSQL's default per-file fsync: slower, never less
 // durable, so failing towards it hides no error.
 const syncMethodSyncfs = "--sync-method=syncfs"
@@ -48,7 +48,14 @@ var kernelRelease = func() (string, error) {
 //   - syncfs(2) is only as good as the filesystem's sync_fs. On FUSE (CephFS-fuse,
 //     GlusterFS-fuse, JuiceFS and other FUSE CSI drivers) it flushes nothing unless the
 //     server implements FUSE_SYNCFS, so the data directory's filesystem must be on a short
-//     allow-list of local filesystems whose syncfs is known to flush (syncfsSafeFS).
+//     allow-list of local filesystems whose syncfs is known to flush (syncfsSafeFS). overlay
+//     only counts from Linux 5.15: before that its sync_fs did not hand the upper
+//     filesystem's writeback errors back to syncfs(2), so a failed write went unreported.
+//
+//   - Every pg_wal/tablespace link must resolve. A dangling link has no filesystem to clear,
+//     and statfs of a missing path must not fall back to the parent the way a not-yet-created
+//     data directory does: that parent is the data filesystem, which proves nothing about
+//     where the tablespace was meant to live.
 //
 // Each fallback is logged with its reason, so an operator can see why a clone or rewind did
 // not get the syncfs speedup (they are rare, so one line per call is not noise). An
@@ -73,8 +80,8 @@ func syncMethodArgs(dataDir, pgBindir string) []string {
 		slog.Warn("native: per-file fsync, not syncfs: data directory filesystem type unreadable", "pgdata", dataDir, "err", err)
 		return nil
 	}
-	if !syncfsSafeFS[fsType] {
-		slog.Info("native: per-file fsync, not syncfs: data directory filesystem is not on the syncfs allow-list (ext4, xfs, btrfs, overlay, tmpfs)", "pgdata", dataDir, "fsType", fmt.Sprintf("0x%x", fsType))
+	if !syncfsSafe(fsType, rel) {
+		slog.Info("native: per-file fsync, not syncfs: data directory filesystem is not on the syncfs allow-list (ext4, xfs, btrfs, tmpfs; overlay from Linux 5.15)", "pgdata", dataDir, "fsType", fmt.Sprintf("0x%x", fsType), "release", rel)
 		return nil
 	}
 	if walOnSeparateMount(dataDir) {
@@ -89,13 +96,17 @@ func syncMethodArgs(dataDir, pgBindir string) []string {
 		return nil
 	}
 	for _, link := range links {
+		if _, err := os.Stat(link); err != nil {
+			slog.Warn("native: per-file fsync, not syncfs: a pg_wal/tablespace link does not resolve", "link", link, "err", err)
+			return nil
+		}
 		t, err := dataFSType(link)
 		if err != nil {
 			slog.Warn("native: per-file fsync, not syncfs: filesystem type behind a pg_wal/tablespace link unreadable", "link", link, "err", err)
 			return nil
 		}
-		if !syncfsSafeFS[t] {
-			slog.Info("native: per-file fsync, not syncfs: a pg_wal/tablespace link points at a filesystem not on the syncfs allow-list", "link", link, "fsType", fmt.Sprintf("0x%x", t))
+		if !syncfsSafe(t, rel) {
+			slog.Info("native: per-file fsync, not syncfs: a pg_wal/tablespace link points at a filesystem not on the syncfs allow-list", "link", link, "fsType", fmt.Sprintf("0x%x", t), "release", rel)
 			return nil
 		}
 	}
@@ -130,7 +141,8 @@ func linkedDirs(dataDir string) ([]string, error) {
 }
 
 // Filesystem magic numbers (statfs f_type, linux/magic.h) whose sync_fs flushes the whole
-// filesystem. ext2/3/4 share one magic. Overlay passes syncfs to its upper filesystem.
+// filesystem. ext2/3/4 share one magic. Overlay passes syncfs to its upper filesystem, but
+// reports the upper filesystem's writeback errors only from Linux 5.15 (syncfsSafe).
 const (
 	fsMagicExt4    = 0xEF53
 	fsMagicXFS     = 0x58465342
@@ -141,6 +153,17 @@ const (
 
 var syncfsSafeFS = map[int64]bool{
 	fsMagicExt4: true, fsMagicXFS: true, fsMagicBtrfs: true, fsMagicOverlay: true, fsMagicTmpfs: true,
+}
+
+// syncfsSafe reports whether syncfs on fsType flushes and reports errors on kernel release.
+func syncfsSafe(fsType int64, release string) bool {
+	if !syncfsSafeFS[fsType] {
+		return false
+	}
+	if fsType == fsMagicOverlay {
+		return kernelAtLeast(release, 5, 15)
+	}
+	return true
 }
 
 // dataFSType is the statfs f_type of dataDir's filesystem, or of its parent while dataDir
@@ -176,6 +199,12 @@ func bindirMajor(pgBindir string) int {
 // kernelSyncfsReportsErrors reports whether a kernel release string ("6.1.0-18-amd64",
 // "5.8.0") is 5.8 or later. Unparseable is false.
 func kernelSyncfsReportsErrors(release string) bool {
+	return kernelAtLeast(release, 5, 8)
+}
+
+// kernelAtLeast reports whether a kernel release string is wantMajor.wantMinor or later.
+// Unparseable is false.
+func kernelAtLeast(release string, wantMajor, wantMinor int) bool {
 	parts := strings.SplitN(release, ".", 3)
 	if len(parts) < 2 {
 		return false
@@ -195,7 +224,7 @@ func kernelSyncfsReportsErrors(release string) bool {
 	if err != nil {
 		return false
 	}
-	return major > 5 || (major == 5 && minor >= 8)
+	return major > wantMajor || (major == wantMajor && minor >= wantMinor)
 }
 
 // walOnSeparateMount reports whether dataDir/pg_wal is a real directory on a different
