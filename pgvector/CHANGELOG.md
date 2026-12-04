@@ -1,6 +1,6 @@
 # pgvector chart changelog
 
-## Unreleased
+## 2.10.0 - 2026-12-05
 
 ### Upgrade note
 
@@ -20,6 +20,8 @@
 
 ### Changed
 
+- **pg-ha image 2.7.0.** `ha.image.tag` (and `etcd.rbac.bootstrapImage.tag`) default to
+  `2.7.0-pg18`, which carries the agent changes from #401, #404 and #406.
 - **Faster first install and scale-up (#401).** A fresh 3-pod install measured 79s on KinD, mostly
   waiting rather than working:
   - The pg-ha image's `initdb` flushes with one `syncfs` instead of an fsync per file
