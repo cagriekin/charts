@@ -570,13 +570,18 @@ func Decide(o Observation) Decision {
 		// as before.
 		//
 		// The lease holder only, for BootstrapClone's reason: a read-write node that is not the
-		// leader is an old primary about to be fenced. And only when the leader's timeline is
-		// known and not behind ours: an ex-primary that StartRecovery started read-only on a
-		// NEWER timeline also reads InRecovery once archive recovery has begun, and a successful
-		// re-clone deletes the old copy -- that would discard its history.
-		if o.StandbyUnstartable && o.Local.InRecovery && !o.UnstartableRecloneSpent {
+		// leader is an old primary about to be fenced. And only when nothing local is ahead of
+		// the leader (recloneKeepsNoNewerHistory), because a successful re-clone deletes the old
+		// copy.
+		//
+		// Primary-state data qualifies too (#404 review). An old primary that diverged on the
+		// same timeline is started read-only by StartRecovery, PANICs in recovery, and its control
+		// file never leaves primary state; gated on InRecovery it was never re-cloned and looped
+		// on StartRecovery forever. StandbyUnstartable only ever counts starts in recovery, so a
+		// node that has not failed there three times is unaffected.
+		if o.StandbyUnstartable && !o.UnstartableRecloneSpent {
 			if p := primaryNamed(o, o.LeaderIdentity); p != nil && recloneKeepsNoNewerHistory(o, p) {
-				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline); re-clone from the lease holder (the old copy is kept only if the clone fails)")
+				return d(RecloneLocal, p.Name, "data keeps failing to start in recovery (diverged on the same timeline); re-clone from the lease holder (the old copy is kept only if the clone fails)")
 			}
 		}
 		if newer != nil {

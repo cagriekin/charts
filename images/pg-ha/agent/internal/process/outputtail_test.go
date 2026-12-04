@@ -41,6 +41,38 @@ func TestChildPostmasterExitIsNotHeldOpenByAnInheritedStderr(t *testing.T) {
 	waitFor(t, func() bool { return !p.Running() })
 }
 
+// #404 review: Running() goes false at the postmaster's exit, before the stderr copy has caught
+// up, so the line that explains the exit can still be in flight. OutputTail waits for it.
+func TestChildPostmasterOutputTailWaitsForTheExitedChildsLastLines(t *testing.T) {
+	dir := t.TempDir()
+	p := NewChildPostmaster(writeFakePG(t, dir, `(sleep 0.3; echo "PANIC:  late line" >&2) & exit 1`), dir)
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitFor(t, func() bool { return !p.Running() })
+	if !strings.Contains(p.OutputTail(), "late line") {
+		t.Fatalf("the tail of an exited postmaster must include output still draining at its exit: %q", p.OutputTail())
+	}
+}
+
+// #404 review: a start that fails before the new pipe exists must not leave the previous start's
+// output (possibly a PANIC already counted) to be read as its own.
+func TestChildPostmasterFailedStartDropsThePreviousTail(t *testing.T) {
+	dir := t.TempDir()
+	p := NewChildPostmaster(writeFakePG(t, dir, `echo "PANIC:  could not locate a valid checkpoint record" >&2; exit 1`), dir)
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitFor(t, func() bool { return !p.Running() && strings.Contains(p.OutputTail(), "PANIC:") })
+	p.PostgresBin = dir + "/does-not-exist"
+	if err := p.Start(context.Background()); err == nil {
+		t.Fatal("a start of a missing binary must fail")
+	}
+	if got := p.OutputTail(); got != "" {
+		t.Fatalf("a failed start must leave no tail, got %q", got)
+	}
+}
+
 func TestTailBufferKeepsTheLastBytes(t *testing.T) {
 	b := newTailBuffer(8)
 	_, _ = b.Write([]byte("0123456789"))

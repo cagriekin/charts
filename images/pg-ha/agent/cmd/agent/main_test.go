@@ -127,6 +127,7 @@ func TestLogStartupConfigNamesTheKubeconfigRoute(t *testing.T) {
 // --- fakes for the act() path ---
 
 type fakePostmaster struct {
+	startErr  error // returned by Start, which then starts nothing
 	started   bool
 	stopped   bool
 	stopMode  process.StopMode
@@ -143,7 +144,13 @@ type fakePostmaster struct {
 	outputTail string
 }
 
-func (f *fakePostmaster) Start(context.Context) error { f.started = true; return nil }
+func (f *fakePostmaster) Start(context.Context) error {
+	if f.startErr != nil {
+		return f.startErr
+	}
+	f.started = true
+	return nil
+}
 func (f *fakePostmaster) Stop(ctx context.Context, m process.StopMode) error {
 	f.stopped, f.stopMode = true, m
 	_, f.stopCtxHadDeadline = ctx.Deadline()
@@ -179,6 +186,8 @@ type fakeDCS struct {
 	// candidacySet/candidate record the last SetCandidate call (#275).
 	candidacySet bool
 	candidate    bool
+	// holder is what Leader() reports: the current lease holder's identity. Default "".
+	holder string
 }
 
 func (f *fakeDCS) Run(context.Context, string, dcs.Callbacks) {}
@@ -193,7 +202,7 @@ func (f *fakeDCS) IsLeader() bool {
 	}
 	return f.leader
 }
-func (f *fakeDCS) Leader() string { return "" }
+func (f *fakeDCS) Leader() string { return f.holder }
 func (f *fakeDCS) Release()       { f.released = true }
 func (f *fakeDCS) SetCandidate(c bool) {
 	f.candidacySet = true
@@ -5040,6 +5049,7 @@ func TestRecloneLocalReclonesWithoutRewindAndRecordsTheMarker(t *testing.T) {
 	m := &rewindStubMech{}
 	a.mech = m
 	a.standbyStartPending, a.standbyStartFailures = true, standbyStartFailureLimit
+	a.dcs = &fakeDCS{holder: "pg-1"}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err != nil {
 		t.Fatalf("act: %v", err)
 	}
@@ -5068,6 +5078,7 @@ func TestRecloneLocalSpendsTheAttemptEvenWhenTheCloneFails(t *testing.T) {
 	pm := &fakePostmaster{}
 	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, pm)
 	a.mech = &rewindStubMech{recloneErr: errors.New("follow failed after the base backup")}
+	a.dcs = &fakeDCS{holder: "pg-1"}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err == nil {
 		t.Fatal("a failed re-clone must surface its error")
 	}
@@ -5089,6 +5100,7 @@ func TestRecloneLocalDoesNotCloneWhenTheAttemptCannotBeRecorded(t *testing.T) {
 	if err := os.Mkdir(a.unstartableRecloneMarker(), 0o700); err != nil { // a directory: WriteFile fails
 		t.Fatal(err)
 	}
+	a.dcs = &fakeDCS{holder: "pg-1"}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err == nil {
 		t.Fatal("an unrecordable re-clone must be refused")
 	}
@@ -5134,7 +5146,7 @@ func TestRecloneLocalRefusesTheLeaseHolder(t *testing.T) {
 	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
 	m := &rewindStubMech{}
 	a.mech = m
-	a.dcs = &fakeDCS{leader: true}
+	a.dcs = &fakeDCS{leader: true, holder: "pg-1"}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err == nil {
 		t.Fatal("re-cloning the lease holder must be refused")
 	}
@@ -5143,11 +5155,71 @@ func TestRecloneLocalRefusesTheLeaseHolder(t *testing.T) {
 	}
 }
 
+// #404 review: leadership can move between observe and act. Cloning from a node that no longer
+// holds the lease would spend the one attempt on a copy that needs rewinding again.
+func TestRecloneLocalRefusesATargetThatNoLongerHoldsTheLease(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, pm)
+	m := &rewindStubMech{}
+	a.mech = m
+	a.dcs = &fakeDCS{holder: "pg-2"}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err != nil {
+		t.Fatalf("a moved lease is a re-decide, not an error: %v", err)
+	}
+	if m.reclones != 0 || pm.started {
+		t.Fatalf("re-cloned from a former holder: reclones=%d started=%v", m.reclones, pm.started)
+	}
+	if _, err := os.Stat(a.unstartableRecloneMarker()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the attempt must not be spent when nothing was cloned, stat err = %v", err)
+	}
+}
+
+// #404 review: an old primary that diverged on the same timeline is started read-only by
+// StartRecovery and PANICs there; those starts must count, or it is never re-cloned.
+func TestStartRecoveryMarksTheStartPending(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartRecovery}, o); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if !pm.started || !a.standbyStartPending {
+		t.Fatalf("a read-only recovery start must be pending: started=%v pending=%v", pm.started, a.standbyStartPending)
+	}
+}
+
+// #404 review: a start that fails outright has no stderr of its own; marking it pending would
+// re-read the previous start's PANIC and count one failure several times.
+func TestAFailedStartIsNotMarkedPending(t *testing.T) {
+	pm := &fakePostmaster{startErr: errors.New("exec: no such file")}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	if err := a.startStandby(context.Background()); err == nil {
+		t.Fatal("the start error must surface")
+	}
+	if a.standbyStartPending {
+		t.Fatal("a start that never ran must not be pending")
+	}
+}
+
+// #404 review: a saturated standby is past recovery and answering, only out of slots. It counts
+// as having served, so a crash hours later is not read as a failed start.
+func TestASaturatedStandbyCountsAsServing(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{outputTail: recoveryPanicTail}, &fakeDCS{})
+	a.standbyStartPending, a.standbyStartFailures = true, 1
+	a.localSaturated = true
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}, LocalProcessAlive: true}
+	a.observeStandbyStartFailures(&o, false)
+	if a.standbyStartPending || a.standbyStartFailures != 0 {
+		t.Fatalf("a saturated standby must clear the pending start and the count: pending=%v failures=%d", a.standbyStartPending, a.standbyStartFailures)
+	}
+}
+
 // Never re-clone under a live postmaster.
 func TestRecloneLocalRefusesARunningPostmaster(t *testing.T) {
 	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{running: true})
 	m := &rewindStubMech{}
 	a.mech = m
+	a.dcs = &fakeDCS{holder: "pg-1"}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err == nil {
 		t.Fatal("re-cloning under a running postmaster must be refused")
 	}
@@ -5214,7 +5286,16 @@ func TestDataUnrecoverableEvidence(t *testing.T) {
 		want bool
 	}{
 		{"[44] PANIC:  could not locate a valid checkpoint record at 0/5000060", true},
-		{"[41] LOG:  startup process (PID 44) was terminated by signal 6: Aborted", true},
+		{"[44] PANIC:  invalid checkpoint record", true},
+		{"[44] PANIC:  WAL contains references to invalid pages", true},
+		{"[44] PANIC:  could not find redo location 0/5000028 referenced by checkpoint record at 0/5000060", true},
+		// The abort that reports ANY startup PANIC is not evidence on its own (#404 review), and
+		// neither is a PANIC on a full or failing volume: a re-clone onto it would only fail too.
+		{"[41] LOG:  startup process (PID 44) was terminated by signal 6: Aborted", false},
+		{"[44] PANIC:  could not write to file \"pg_wal/xlogtemp.44\": No space left on device", false},
+		{"[44] PANIC:  could not fsync file \"global/pg_control\": Input/output error", false},
+		{"[44] PANIC:  could not write to file \"global/pg_control\": No space left on device (checkpoint record)", false},
+		{"[44] LOG:  invalid record length at 0/5000060: expected at least 24, got 0", false},
 		{"[44] FATAL:  requested timeline 4 is not a child of this server's history", true},
 		{"[44] FATAL:  requested timeline 4 does not contain minimum recovery point 0/9000000 on timeline 3", true},
 		{"[41] LOG:  startup process (PID 44) was terminated by signal 9: Killed", false},
@@ -5260,6 +5341,7 @@ func TestTheSpentMarkerIsClearedOncePerServingEpisode(t *testing.T) {
 		t.Fatalf("the marker was unlinked again on a later serving tick: %v", err)
 	}
 	a.mech = &rewindStubMech{}
+	a.dcs = &fakeDCS{holder: "pg-1"}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err != nil {
 		t.Fatalf("re-clone: %v", err)
 	}
@@ -5276,6 +5358,7 @@ func TestRecloneLocalResetsTheRewindFailureStreak(t *testing.T) {
 	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
 	a.mech = &rewindStubMech{}
 	a.rewindFailures, a.rewindFailureTarget = rewindFailureLimit-1, "pg-1"
+	a.dcs = &fakeDCS{holder: "pg-1"}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err != nil {
 		t.Fatalf("re-clone: %v", err)
 	}

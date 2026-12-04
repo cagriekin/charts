@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cagriekin/pg-ha-agent/internal/atomicfile"
 	"github.com/cagriekin/pg-ha-agent/internal/config"
 	"github.com/cagriekin/pg-ha-agent/internal/control"
 	"github.com/cagriekin/pg-ha-agent/internal/dcs"
@@ -240,6 +241,10 @@ type agent struct {
 	// unstartableMarkerCleared: the re-clone marker has been removed since the node last served,
 	// so observeStandbyStartFailures does not unlink it on every tick. recloneUnstartable resets it.
 	unstartableMarkerCleared bool
+	// unstartableWALWarned / unstartableMarkerWarned rate-limit the two per-tick read warnings
+	// of observeStandbyStartFailures to once per episode.
+	unstartableWALWarned    bool
+	unstartableMarkerWarned bool
 
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
@@ -2506,7 +2511,10 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 				return err
 			}
-			if err := a.startPostgres(ctx); err != nil {
+			// startStandby, not startPostgres (#404 review): an old primary that diverged on the
+			// same timeline PANICs here in recovery exactly like a standby, and its control file
+			// never leaves primary state, so only these starts can count toward its re-clone.
+			if err := a.startStandby(ctx); err != nil {
 				return err
 			}
 			a.metr.IncRecoveryStart()
@@ -3829,12 +3837,18 @@ func (a *agent) verifyTLSActive(ctx context.Context) {
 	}
 }
 
-// startStandby starts standby-state data and marks the start pending, so a postmaster that exits
-// before it serves counts toward StandbyUnstartable whichever path launched it (#404 review).
-// Marked before the start: a start that fails outright is a failed start too.
+// startStandby starts data in recovery (standby.signal) and marks the start pending, so a
+// postmaster that exits before it serves counts toward StandbyUnstartable whichever path launched
+// it (#404 review). Marked only after the start succeeds: a start that fails outright (stale pid,
+// exec error) leaves no stderr of its own, and counting it would read the previous start's output,
+// so one PANIC could be counted several times. (The supervisor also drops the old output at the
+// top of every start, for the same reason.)
 func (a *agent) startStandby(ctx context.Context) error {
+	if err := a.startPostgres(ctx); err != nil {
+		return err
+	}
 	a.standbyStartPending = true
-	return a.startPostgres(ctx)
+	return nil
 }
 
 // startPostgres starts the supervised postmaster and re-arms the TLS check (#395). /readyz
@@ -4748,9 +4762,12 @@ func (a *agent) unstartableRecloneMarker() string {
 // start postgres by hand, for example around an in-place PITR restore, so starts that fail then
 // are not the agent's evidence. A pause clears the pending start and the count; a resume starts
 // from zero.
+//
+// A saturated postmaster (too_many_connections) counts as serving: it is past recovery and
+// answering, only out of slots. Left pending, a crash hours later would count as a failed start.
 func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused bool) {
 	switch {
-	case o.Local.Running:
+	case o.Local.Running || a.localSaturated:
 		a.standbyStartPending, a.standbyStartFailures = false, 0
 		if !a.unstartableMarkerCleared {
 			if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -4779,9 +4796,11 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 		tl, err := highestWALTimeline(filepath.Join(a.cfg.PGDATA, "pg_wal"))
 		if err != nil {
 			// Without it a re-clone cannot rule out local history newer than the leader's;
-			// keep the ordinary start.
-			a.log.Warn("read the local pg_wal timelines; not re-cloning", "err", err)
+			// keep the ordinary start. Logged once per episode: this runs every tick.
+			a.warnOnce(&a.unstartableWALWarned, "read the local pg_wal timelines; not re-cloning", "err", err)
 			o.StandbyUnstartable = false
+		} else {
+			a.unstartableWALWarned = false
 		}
 		o.LocalWALTimeline = tl
 	}
@@ -4789,14 +4808,28 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	switch {
 	case err == nil:
 		o.UnstartableRecloneSpent = true
+		a.unstartableMarkerWarned = false
 	case errors.Is(err, os.ErrNotExist):
 		o.UnstartableRecloneSpent = false
+		a.unstartableMarkerWarned = false
 	default:
 		// Unreadable: fail closed. Treating it as spent keeps the ordinary start, which is what
 		// every version before this path did; treating it as unspent could re-clone in a loop.
-		a.log.Warn("read the unstartable re-clone marker; treating the re-clone as spent", "path", a.unstartableRecloneMarker(), "err", err)
+		a.warnOnce(&a.unstartableMarkerWarned, "read the unstartable re-clone marker; treating the re-clone as spent", "path", a.unstartableRecloneMarker(), "err", err)
 		o.UnstartableRecloneSpent = true
 	}
+	// Exhausted: the one re-clone is spent and starts still fail on the data. Decide escalates no
+	// further, so this gauge is what pages (#404 review).
+	a.metr.SetStandbyUnstartable(o.StandbyUnstartable && o.UnstartableRecloneSpent)
+}
+
+// warnOnce logs msg once until the caller resets *latch, for conditions observed every tick.
+func (a *agent) warnOnce(latch *bool, msg string, args ...any) {
+	if *latch {
+		return
+	}
+	*latch = true
+	a.log.Warn(msg, args...)
 }
 
 // dataUnrecoverableEvidence returns the first stderr line of a failed standby start that shows
@@ -4806,24 +4839,35 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 // once and left the setting broken. An OOM kill, an out-of-disk exit or a parameter mismatch
 // with the primary would also have cost a full base backup.
 //
-// The evidence:
-//   - a PANIC: in startup recovery this is the #404 shape, "could not locate a valid checkpoint
-//     record", or a WAL record recovery cannot apply;
-//   - the startup process killed by signal 6 (abort), which is how the postmaster reports such a
-//     PANIC;
+// The evidence is a recovery-specific message, never a PANIC as such (#404 review): a PANIC on
+// ENOSPC or EIO while writing pg_control or a restartpoint is a full or failing volume, and a
+// re-clone onto it can only fail too, wasting the one attempt. Matched:
+//   - the checkpoint record recovery starts from is missing or unreadable (the #404 shape,
+//     "could not locate a valid checkpoint record", and its "invalid ... checkpoint record"
+//     variants), or its redo location cannot be found;
+//   - the checkpoint's timeline does not fit this directory's history;
+//   - WAL replay hit references to pages the data directory does not have;
 //   - a requested timeline that is not in, or does not cover, this data directory's history.
+//
+// A line naming an out-of-space or I/O error never counts, even if it also matches.
 //
 // It reads the postmaster's stderr. With logging_collector=on (default off in this image), or
 // with lc_messages set to a language that translates these messages, nothing matches and no
 // start is counted. That is the safe side: the node keeps starting as it did before #404.
 func dataUnrecoverableEvidence(stderr string) string {
 	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(line, "No space left on device") || strings.Contains(line, "Input/output error") {
+			continue
+		}
 		switch {
-		case strings.Contains(line, "PANIC:  "),
-			strings.Contains(line, "startup process") && strings.Contains(line, "terminated by signal 6"),
+		case strings.Contains(line, "checkpoint record"),
+			strings.Contains(line, "could not find redo location"),
+			strings.Contains(line, "WAL contains references to invalid pages"),
 			strings.Contains(line, "is not a child of this server's history"),
 			strings.Contains(line, "does not contain minimum recovery point"):
-			return strings.TrimSpace(line)
+			if strings.Contains(line, "PANIC:") || strings.Contains(line, "FATAL:") {
+				return strings.TrimSpace(line)
+			}
 		}
 	}
 	return ""
@@ -4868,10 +4912,18 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 	if !a.validPeerName(target) {
 		return fmt.Errorf("refusing to re-clone from %q: not a valid cluster pod name (possible tampering)", target)
 	}
-	// Decide routes only a stopped, standby-state non-holder here; re-assert the two facts a
+	// Decide routes only a stopped non-holder whose starts in recovery keep failing here (standby
+	// state, or an old primary StartRecovery started read-only); re-assert the two facts a
 	// re-clone must never get wrong, since both are samples from the top of the tick.
 	if a.dcs.IsLeader() {
 		return fmt.Errorf("refusing to re-clone %s: this node holds the leader lease", a.cfg.PGDATA)
+	}
+	// The target must still be the holder (#404 review). Leadership can move between observe and
+	// here, and cloning from a node about to be fenced would spend the one attempt on a copy
+	// that has to be rewound again. The next tick decides afresh.
+	if holder := a.dcs.Leader(); holder != target {
+		a.log.Warn("lease holder changed since this tick's observation; not re-cloning", "target", target, "holder", holder)
+		return nil
 	}
 	if a.sup.Running() {
 		return fmt.Errorf("refusing to re-clone %s: the postmaster is running", a.cfg.PGDATA)
@@ -4884,7 +4936,8 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 	// after pg_basebackup finished (its Follow step) and leave a complete copy plus a .diverged
 	// one, and re-earning the attempt from there would repeat full base backups for a cause the
 	// data never had. If the record cannot be written, nothing is cloned.
-	if err := os.WriteFile(a.unstartableRecloneMarker(), []byte(time.Now().UTC().Format(time.RFC3339)+" "+target+"\n"), 0o600); err != nil {
+	// Durably (file and directory fsync): a marker lost to a power cut would allow a second clone.
+	if err := atomicfile.Write(a.unstartableRecloneMarker(), []byte(time.Now().UTC().Format(time.RFC3339)+" "+target+"\n"), 0o600); err != nil {
 		return fmt.Errorf("record the unstartable re-clone at %s: %w", a.unstartableRecloneMarker(), err)
 	}
 	a.unstartableMarkerCleared = false

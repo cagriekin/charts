@@ -107,6 +107,10 @@ func (p *ChildPostmaster) Start(_ context.Context) error {
 	// incarnation -- and postgres itself cannot tell, because its kill(pid, 0) stale-lock
 	// check also matches a bare thread TID of this agent (#346). Clear it, or the lease
 	// holder loops on "lock file \"postmaster.pid\" already exists" forever.
+	// The previous start's stderr goes first (#404 review): a start that fails before the new
+	// pipe exists (stale-pid check, pipe or exec error) must not leave the OLD postmaster's
+	// output -- possibly a PANIC already counted once -- to be read as this start's.
+	p.tail = nil
 	if err := clearStalePostmasterPid(p.DataDir, p.procRoot); err != nil {
 		return err
 	}
@@ -140,6 +144,7 @@ func (p *ChildPostmaster) Start(_ context.Context) error {
 	go func() {
 		_, _ = io.Copy(stderrTee{tail: tail}, r)
 		_ = r.Close()
+		close(tail.drained)
 	}()
 	// The waiter sends on THIS channel value, captured here, never on p.exited read at
 	// send time (#298 review). Reading the field would be both a data race (the field is
@@ -243,15 +248,31 @@ func (p *ChildPostmaster) Reload(_ context.Context) error {
 }
 
 // OutputTail implements Postmaster.
+//
+// Once the child has exited, it first waits up to tailDrainWait for the stderr copy to reach EOF
+// (#404 review): the exit is published by cmd.Wait, which does not wait for the pipe reader, so
+// the last lines -- the PANIC that explains the exit -- could still be in flight. The wait is
+// bounded because EOF needs every holder of the pipe gone, and backends a SIGKILLed postmaster
+// left behind can keep it open.
 func (p *ChildPostmaster) OutputTail() string {
 	p.mu.Lock()
 	t := p.tail
+	exited := p.cmd != nil && p.done.Load()
 	p.mu.Unlock()
 	if t == nil {
 		return ""
 	}
+	if exited {
+		select {
+		case <-t.drained:
+		case <-time.After(tailDrainWait):
+		}
+	}
 	return t.String()
 }
+
+// tailDrainWait bounds OutputTail's wait for an exited postmaster's stderr to drain.
+const tailDrainWait = 2 * time.Second
 
 // stderrTailBytes bounds the kept stderr: enough for the last few dozen log lines of a
 // failed startup, which is where the evidence is.
@@ -270,12 +291,15 @@ func (t stderrTee) Write(b []byte) (int, error) {
 
 // tailBuffer keeps the last max bytes written to it.
 type tailBuffer struct {
-	mu  sync.Mutex
-	buf []byte
-	max int
+	mu      sync.Mutex
+	buf     []byte
+	max     int
+	drained chan struct{} // closed once the writer side reached EOF
 }
 
-func newTailBuffer(max int) *tailBuffer { return &tailBuffer{max: max} }
+func newTailBuffer(max int) *tailBuffer {
+	return &tailBuffer{max: max, drained: make(chan struct{})}
+}
 
 func (t *tailBuffer) Write(b []byte) (int, error) {
 	t.mu.Lock()

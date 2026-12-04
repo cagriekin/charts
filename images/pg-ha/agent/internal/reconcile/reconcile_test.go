@@ -914,17 +914,37 @@ func TestDecideDoesNotRecloneFromANonLeaderPrimary(t *testing.T) {
 	}
 }
 
-// Primary-state data is never re-cloned by this path: it may be the only copy of committed
-// writes, and the existing RejoinForward/StartRecovery routing owns it.
-func TestDecideNeverReclonesPrimaryStateData(t *testing.T) {
+// #404 review: an old primary that diverged on the same timeline is started read-only by
+// StartRecovery, PANICs in recovery, and its control file stays in primary state. Gated on
+// InRecovery it was never re-cloned and looped forever; once its starts keep failing and nothing
+// local is ahead of the leader, it is re-cloned like a standby.
+func TestDecideReclonesPrimaryStateDataWhoseRecoveryStartsKeepFailing(t *testing.T) {
 	o := Observation{
 		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: false, Timeline: 3, TimelineOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
+		Local:              LocalState{HasData: true, InRecovery: false, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x5000000}, LSNOK: true},
+		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
+		StandbyUnstartable: true,
+	}
+	if d := Decide(o); d.Action != RecloneLocal || d.Target != "pg-0" {
+		t.Fatalf("got %v %q (%s), want RecloneLocal pg-0", d.Action, d.Target, d.Reason)
+	}
+	o.StandbyUnstartable = false
+	if d := Decide(o); d.Action == RecloneLocal {
+		t.Fatalf("re-cloned primary-state data without repeated failed starts: %s", d.Reason)
+	}
+}
+
+// Primary-state data ahead of the leader may be the only copy of committed writes: never re-cloned
+// by this path, whatever its starts do.
+func TestDecideNeverReclonesPrimaryStateDataAheadOfTheLeader(t *testing.T) {
+	o := Observation{
+		LeaderIdentity:     "pg-0",
+		Local:              LocalState{HasData: true, InRecovery: false, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000001}, LSNOK: true},
+		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
 		StandbyUnstartable: true,
 	}
 	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned primary-state data: %s", d.Reason)
+		t.Fatalf("re-cloned primary-state data ahead of the leader: %s", d.Reason)
 	}
 }
 
