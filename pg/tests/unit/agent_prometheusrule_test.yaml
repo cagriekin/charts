@@ -39,3 +39,80 @@ tests:
       ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 0
     asserts:
       - failedTemplate: {}
+
+  # CodeRabbit on #403: the old leader's last sample counts for up to the cutoff after a
+  # failover, so a 1m hold under a 90s cutoff still paged on the overlap. The hold is
+  # max(60s, cutoff).
+  - it: PGHAAgentMultipleLeaders holds for at least the cutoff
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 90s
+
+  - it: PGHAAgentMultipleLeaders holds for at least 60s under a short cutoff
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 45
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 60s
+
+  # A cutoff at or below the scrape interval lets the count drop between scrapes, so the
+  # alert could never fire during a real split-brain.
+  - it: leaderSampleMaxAgeSeconds at or below the ServiceMonitor interval fails the render
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 1m30s
+    asserts:
+      - failedTemplate:
+          errorPattern: 'leaderSampleMaxAgeSeconds \(90\) must be greater than ha\.agent\.monitoring\.serviceMonitor\.interval \(1m30s\)'
+
+  - it: leaderSampleMaxAgeSeconds above the ServiceMonitor interval renders
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 1m29s
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: the interval comparison is skipped without the agent ServiceMonitor
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 5m
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: a ServiceMonitor interval that is not a Prometheus duration fails the render
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 30sec
+    asserts:
+      - failedTemplate:
+          errorPattern: 'interval "30sec" is not a Prometheus duration'
+
+  - it: a nulled leaderSampleMaxAgeSeconds fails instead of using a hidden default
+    values:
+      - ../values-agent.yaml
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: null
+    asserts:
+      - failedTemplate:
+          errorPattern: 'leaderSampleMaxAgeSeconds is missing'

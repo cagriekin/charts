@@ -9,8 +9,12 @@
   old leader's last `is_leader=1` stayed visible for the 5m lookback beside the new leader's
   `1`, and the rule read two leaders. It now counts only samples younger than
   `ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (new, default `90`, a positive
-  integer; keep it above the ServiceMonitor interval). A real split-brain still fires: both
-  agents keep reporting fresh samples.
+  integer). A real split-brain still fires: both agents keep reporting fresh samples. The
+  alert now holds for max(60s, the cutoff), 90s by default, because the old leader's last
+  sample keeps counting for up to the cutoff after a failover and a 1m hold could still page
+  on that overlap. The render fails when the cutoff is not greater than
+  `ha.agent.monitoring.serviceMonitor.interval` (with that ServiceMonitor enabled), since such
+  a cutoff renders an alert that can never fire.
 
 ## 2.9.0 - 2026-11-29
 

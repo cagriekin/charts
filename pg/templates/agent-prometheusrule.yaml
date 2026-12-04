@@ -38,14 +38,30 @@ spec:
           {{- /* Only samples younger than leaderSampleMaxAgeSeconds count. A Prometheus that
                  restarts, or loses the target, writes no staleness marker, so the old leader's
                  last is_leader=1 is returned for the 5m lookback beside the new leader's 1: a
-                 failover across a Prometheus restart paged as a split-brain. */}}
-          expr: sum(pg_ha_agent_is_leader{ {{ $m }} } and (time() - timestamp(pg_ha_agent_is_leader{ {{ $m }} })) < {{ int64 (dig "prometheusRule" "leaderSampleMaxAgeSeconds" 90 (.Values.ha.agent.monitoring | default dict)) }}) > 1
-          for: 1m
+                 failover across a Prometheus restart paged as a split-brain.
+
+                 The hold is at least the cutoff. The old leader's last sample still counts for
+                 up to the cutoff after it was taken, so right after a failover the sum can read
+                 2 for anything up to that long -- a 1m hold under the 90s default still fired.
+                 That overlap ends before a hold of the cutoff elapses; a real split-brain, where
+                 both agents keep reporting fresh 1s, holds indefinitely and still fires.
+
+                 An old leader that Prometheus cannot scrape drops out of the count once its last
+                 sample ages past the cutoff, and that is deliberate: counting the last sample of
+                 an unscrapable target (up == 0) is exactly what re-creates the false page above,
+                 since a dead old leader is unscrapable too. That case belongs to PGHAAgentDown,
+                 and the agent itself self-fences when it cannot renew the Lease within
+                 renewDeadline (PGHAAgentLeaseRenewFailing). pg.validateLeaderSampleMaxAge keeps
+                 the cutoff above the scrape interval so a live sample is always counted. */}}
+          {{- include "pg.validateLeaderSampleMaxAge" . }}
+          {{- $leaderMaxAge := int64 .Values.ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds }}
+          expr: sum(pg_ha_agent_is_leader{ {{ $m }} } and (time() - timestamp(pg_ha_agent_is_leader{ {{ $m }} })) < {{ $leaderMaxAge }}) > 1
+          for: {{ max 60 $leaderMaxAge }}s
           labels:
             severity: critical
           annotations:
             summary: "Multiple pg-ha-agents report leadership ({{ include "pg.fullname" . }})"
-            description: "More than one agent reports is_leader=1 for 1m -- a possible split-brain. The single Lease should permit only one; investigate immediately."
+            description: "More than one agent reports is_leader=1 for {{ max 60 $leaderMaxAge }}s -- a possible split-brain. The single Lease should permit only one; investigate immediately."
         - alert: PGHAAgentDown
           expr: up{ {{ $m }} } == 0
           for: 5m

@@ -1833,6 +1833,52 @@ overriding a subchart value the operator set is worse than naming the two keys t
 and a legitimate BYO case (an air-gapped mirror holding only one of the two) has to be theirs
 to acknowledge, not the chart's to assume.
 */ -}}
+{{- /*
+pg.validateLeaderSampleMaxAge -- guards ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds,
+the freshness cutoff of PGHAAgentMultipleLeaders. Called from agent-prometheusrule.yaml, so it only
+runs where the rule renders.
+
+A cutoff at or below the agent ServiceMonitor interval renders a rule that cannot fire: each
+is_leader sample counts for less than the gap to the next one, so the sum drops below 2 between
+scrapes during a REAL split-brain, and every drop resets the `for:` hold. That is a dead alert that
+reads as coverage, so it fails here rather than in the schema, which cannot compare two keys.
+
+The interval is parsed with the Prometheus Operator's own ServiceMonitor pattern (integers, units
+y w d h m s ms, in that order), so this guard accepts exactly what the CRD accepts. Without the
+agent ServiceMonitor the scrape interval is not the chart's to know, and the comparison is skipped.
+
+An absent key fails rather than falling back to a copy of the default, the #367 rule: it is how
+`--reuse-values` from a chart before the key, or a nulled key, would otherwise render silently.
+*/ -}}
+{{- define "pg.validateLeaderSampleMaxAge" -}}
+{{- $mon := .Values.ha.agent.monitoring | default dict -}}
+{{- $rule := $mon.prometheusRule | default dict -}}
+{{- if or (not (hasKey $rule "leaderSampleMaxAgeSeconds")) (kindIs "invalid" $rule.leaderSampleMaxAgeSeconds) -}}
+{{- fail "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is missing. The chart's values.yaml sets it (90), so either it was nulled, or this is `helm upgrade --reuse-values` from a chart version that predates the key (Helm then renders on the OLD chart's values.yaml; use --reset-then-reuse-values). Set it to a whole number of seconds above the agent ServiceMonitor interval, e.g. 90, or drop the override." -}}
+{{- end -}}
+{{- $age := $rule.leaderSampleMaxAgeSeconds -}}
+{{- if or (not (or (kindIs "int" $age) (kindIs "int64" $age) (kindIs "float64" $age))) (ne (float64 $age) (floor (float64 $age))) (lt (float64 $age) 1.0) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds must be a whole number of seconds of at least 1, got %v. Set it above the agent ServiceMonitor interval, e.g. 90 for the 30s default." $age) -}}
+{{- end -}}
+{{- $sm := $mon.serviceMonitor | default dict -}}
+{{- if $sm.enabled -}}
+{{- $iv := $sm.interval | toString | trim -}}
+{{- if not (regexMatch "^(0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$" $iv) -}}
+{{- fail (printf "ha.agent.monitoring.serviceMonitor.interval %q is not a Prometheus duration. Use whole numbers with units in the order y w d h m s ms, e.g. \"30s\" or \"1m30s\"." $iv) -}}
+{{- end -}}
+{{- $ms := 0 -}}
+{{- range $tok := regexFindAll "[0-9]+(ms|y|w|d|h|m|s)" $iv -1 -}}
+{{- $n := regexFind "^[0-9]+" $tok | atoi -}}
+{{- $u := regexReplaceAll "^[0-9]+" $tok "" -}}
+{{- $mult := dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000 "d" 86400000 "w" 604800000 "y" 31536000000 -}}
+{{- $ms = add $ms (mul $n (index $mult $u)) -}}
+{{- end -}}
+{{- if le (mulf (float64 $age) 1000.0) (float64 $ms) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%v) must be greater than ha.agent.monitoring.serviceMonitor.interval (%s). PGHAAgentMultipleLeaders counts an is_leader sample only while it is younger than the cutoff, so a cutoff at or below the scrape interval lets the count drop between scrapes and the alert can never fire, even during a real split-brain. Raise leaderSampleMaxAgeSeconds to about 3x the interval (so one missed scrape does not reset the alert's hold), or shorten the interval." $age $iv) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "pg.validateEtcdBootstrapImage" -}}
 {{- if (.Values.etcd).enabled -}}
 {{- $ha := .Values.ha.image | default dict -}}

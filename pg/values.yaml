@@ -774,7 +774,13 @@ ha:
         # younger than this many seconds. Prometheus writes no staleness marker for a target
         # it lost while it was itself down, so without this the old leader's last sample
         # stays visible for the 5m lookback after a failover and pages as a split-brain.
-        # Keep it above the agent ServiceMonitor interval (3x the 30s default).
+        # It must be greater than the agent ServiceMonitor interval, or the count drops
+        # between scrapes and the alert can never fire; the render fails otherwise. About
+        # 3x the interval lets one missed scrape pass without resetting the hold. The
+        # alert's `for:` is max(60s, this value): the old leader's last sample counts for
+        # up to this long after a failover, and a shorter hold would page on that overlap.
+        # An old leader Prometheus cannot scrape drops out after this long; PGHAAgentDown
+        # covers it, and the agent self-fences when it cannot renew its Lease.
         leaderSampleMaxAgeSeconds: 90
 
     # Authenticated control REST API (#276), agent mode only. OFF by default: with
