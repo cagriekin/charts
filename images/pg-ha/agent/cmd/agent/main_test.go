@@ -5031,6 +5031,15 @@ func TestServingClearsTheStandbyStartFailuresAndTheSpentMarker(t *testing.T) {
 	}
 	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}}
 	a.observeStandbyStartFailures(&o, false)
+	if !a.standbyStartPending || a.standbyStartFailures != standbyStartFailureLimit {
+		t.Fatalf("one serving tick must not prove the start (#404 review): pending=%v failures=%d", a.standbyStartPending, a.standbyStartFailures)
+	}
+	if _, err := os.Stat(a.unstartableRecloneMarker()); err != nil {
+		t.Fatalf("one serving tick must not clear the spent marker: %v", err)
+	}
+	a.standbyServingSince = time.Now().Add(-standbyServeProof)
+	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
 	if o.StandbyUnstartable || o.UnstartableRecloneSpent || a.standbyStartPending || a.standbyStartFailures != 0 {
 		t.Fatalf("serving must clear everything: unstartable=%v spent=%v pending=%v failures=%d",
 			o.StandbyUnstartable, o.UnstartableRecloneSpent, a.standbyStartPending, a.standbyStartFailures)
@@ -5207,6 +5216,7 @@ func TestASaturatedStandbyCountsAsServing(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{outputTail: recoveryPanicTail}, &fakeDCS{})
 	a.standbyStartPending, a.standbyStartFailures = true, 1
 	a.localSaturated = true
+	a.standbyServingSince = time.Now().Add(-standbyServeProof)
 	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}, LocalProcessAlive: true}
 	a.observeStandbyStartFailures(&o, false)
 	if a.standbyStartPending || a.standbyStartFailures != 0 {
@@ -5325,12 +5335,64 @@ func TestAPauseClearsTheStandbyStartFailures(t *testing.T) {
 	}
 }
 
+// #404 review: the count lives on the volume. In memory alone, a node whose agent or container
+// restarted before the limit started from zero every time and never reached it.
+func TestTheStandbyStartFailureCountSurvivesARestart(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{outputTail: recoveryPanicTail}, &fakeDCS{})
+	for i := 0; i < 2; i++ {
+		a.standbyStartPending = true
+		o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+		a.observeStandbyStartFailures(&o, false)
+	}
+	b := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	b.cfg.PGDATA = a.cfg.PGDATA
+	b.loadStandbyStartFailures()
+	if b.standbyStartFailures != 2 {
+		t.Fatalf("a restarted agent must resume the count, got %d", b.standbyStartFailures)
+	}
+	b.setStandbyStartFailures(0)
+	if _, err := os.Stat(b.standbyStartFailuresPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a zero count must remove the file, stat err = %v", err)
+	}
+}
+
+// #404 review: a hot standby serves at consistency and can still PANIC later in replay. A start
+// that serves briefly and then dies on its data counts.
+func TestAStartThatServesBrieflyThenDiesOnItsDataCounts(t *testing.T) {
+	pm := &fakePostmaster{outputTail: recoveryPanicTail}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	a.standbyStartPending = true
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}, LocalProcessAlive: true}
+	a.observeStandbyStartFailures(&o, false)
+	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
+	if a.standbyStartFailures != 1 {
+		t.Fatalf("a PANIC within the serve proof must count, got %d", a.standbyStartFailures)
+	}
+}
+
+// #404 review: when pg_wal cannot be read the agent will not re-clone either, so the stuck gauge
+// must fire from the raw count rather than from the withheld StandbyUnstartable.
+func TestTheUnstartableGaugeFiresWhenPgWalIsUnreadable(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a.standbyStartFailures = standbyStartFailureLimit
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
+	if o.StandbyUnstartable {
+		t.Fatal("a missing pg_wal must withhold StandbyUnstartable")
+	}
+	if !strings.Contains(metricsText(a.metr), "pg_ha_agent_standby_unstartable 1") {
+		t.Fatal("the stuck gauge must be 1 when the re-clone is withheld")
+	}
+}
+
 // The marker is removed once after the node serves, not on every tick it keeps serving; a
 // re-clone re-arms the removal.
 func TestTheSpentMarkerIsClearedOncePerServingEpisode(t *testing.T) {
 	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
 	serving := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}}
 	o := serving
+	a.standbyServingSince = time.Now().Add(-standbyServeProof)
 	a.observeStandbyStartFailures(&o, false)
 	if err := os.WriteFile(a.unstartableRecloneMarker(), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
@@ -5345,7 +5407,11 @@ func TestTheSpentMarkerIsClearedOncePerServingEpisode(t *testing.T) {
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err != nil {
 		t.Fatalf("re-clone: %v", err)
 	}
+	if !a.standbyServingSince.IsZero() {
+		t.Fatal("a re-clone starts a new postmaster: its serving time must restart")
+	}
 	o = serving
+	a.standbyServingSince = time.Now().Add(-standbyServeProof)
 	a.observeStandbyStartFailures(&o, false)
 	if _, err := os.Stat(a.unstartableRecloneMarker()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("serving after a re-clone must clear its marker, stat err = %v", err)

@@ -800,9 +800,11 @@ func restoredAfter(a, b string) bool { return a != "" && a > b }
 // and none may be ahead of the leader:
 //   - the control-file timeline and the highest timeline in local pg_wal are at or below the
 //     leader's;
-//   - on the leader's timeline, the local checkpoint LSN is at or below the leader's LSN. This
-//     is the stopped node's position (see the pg_controldata fallback in the agent), so an
-//     ex-primary with WAL the leader never received is kept;
+//   - on the leader's timeline, the local checkpoint LSN is at or below the leader's LSN. For
+//     stopped data this is the pg_controldata checkpoint, not the end of local WAL, so it keeps
+//     a node whose last CHECKPOINT is ahead but not one with only WAL past its checkpoint. That
+//     WAL tail is not protected here: on the same timeline as the leader it is a diverged
+//     history (#404 shape), which a rewind onto the leader would discard just the same;
 //   - this volume was not restored more recently than the leader's (#288): a fresh PITR restore
 //     is the history the operator asked for, whatever the positions say.
 func recloneKeepsNoNewerHistory(o Observation, p *PeerState) bool {

@@ -1,5 +1,20 @@
 # pgvector chart changelog
 
+## Unreleased
+
+### Fixed
+
+- **A standby whose starts keep failing on its data is re-cloned once (#404).** Data that
+  diverged on the same timeline number (two nodes promoted from one timeline) cannot start:
+  recovery PANICs with `could not locate a valid checkpoint record`, and pg_rewind finds nothing
+  to rewind, so the node crash-looped forever. After three starts in recovery fail with a
+  recovery-specific message in the postmaster's stderr, and only when nothing local is ahead of
+  the lease holder, the agent re-clones the node from the holder (the old copy is kept if the
+  clone fails). A bad setting, an OOM kill, a full or failing volume, or a start while the agent
+  is paused never counts. The count and the one-shot record live on the volume. If the fresh copy
+  fails the same way, the agent stops escalating and sets `pg_ha_agent_standby_unstartable`,
+  which the new `PGHAStandbyUnstartable` rule pages on. Needs a pg-ha image with the fix.
+
 ## 2.9.0 - 2026-11-29
 
 ### Added

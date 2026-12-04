@@ -238,6 +238,10 @@ type agent struct {
 	// recovered. The count feeds reconcile.Observation.StandbyUnstartable.
 	standbyStartPending  bool
 	standbyStartFailures int
+	// standbyServingSince is when the current postmaster was first observed serving (SQL, or
+	// saturated). A start counts as good only after standbyServeProof of that: a hot standby
+	// serves at consistency and can still PANIC later in replay (#404 review).
+	standbyServingSince time.Time
 	// unstartableMarkerCleared: the re-clone marker has been removed since the node last served,
 	// so observeStandbyStartFailures does not unlink it on every tick. recloneUnstartable resets it.
 	unstartableMarkerCleared bool
@@ -245,6 +249,7 @@ type agent struct {
 	// of observeStandbyStartFailures to once per episode.
 	unstartableWALWarned    bool
 	unstartableMarkerWarned bool
+	unstartableCountWarned  bool
 
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
@@ -735,6 +740,7 @@ func (a *agent) boot(ctx context.Context) error {
 	// and takes the node off the BootstrapClone path forever (#288 review). Discard it first, so
 	// everything below sees an honest picture of the directory.
 	a.discardTornClone(ctx)
+	a.loadStandbyStartFailures()
 	// Same treatment for an interrupted bootstrap (#288 review). A clone and an initdb fail the
 	// same way -- PG_VERSION present, the directory unusable -- and neither is reachable through
 	// the ordinary has-data paths.
@@ -2901,7 +2907,8 @@ func (a *agent) beginClone() {
 	// Every clone path (BootstrapClone, including after /v1/reinitialize, a rejoin's re-clone and
 	// RecloneLocal) passes here: failed starts of the data being replaced say nothing about the
 	// fresh copy, so they must not carry over and re-clone it after a single failure.
-	a.standbyStartPending, a.standbyStartFailures = false, 0
+	a.standbyStartPending, a.standbyServingSince = false, time.Time{}
+	a.setStandbyStartFailures(0)
 	if err := os.WriteFile(a.cloneMarkerPath(), []byte(a.cfg.PodName+"\n"), 0o600); err != nil {
 		a.log.Warn("write the clone-in-progress marker; an interrupted clone will need a manual PVC delete", "err", err)
 	}
@@ -4754,8 +4761,11 @@ func (a *agent) unstartableRecloneMarker() string {
 }
 
 // observeStandbyStartFailures feeds Observation.StandbyUnstartable and UnstartableRecloneSpent.
-// A node observed serving SQL proves its data directory starts: the pending start, the failure
-// count and the spent marker all clear, so a later, unrelated incident can re-clone once again.
+// A node observed serving SQL for standbyServeProof proves its data directory starts: the pending
+// start, the failure count and the spent marker all clear, so a later, unrelated incident can
+// re-clone once again. One serving tick is not enough (#404 review): a hot standby accepts
+// connections at consistency and can still PANIC later in replay, and clearing the marker on
+// that tick would turn the one re-clone into a re-clone every few minutes.
 //
 // Pause-gated like the stall counter (#298 review): StandbyUnstartable feeds a re-clone that
 // deletes the old data directory once the clone succeeds. While paused the operator may stop and
@@ -4766,9 +4776,18 @@ func (a *agent) unstartableRecloneMarker() string {
 // A saturated postmaster (too_many_connections) counts as serving: it is past recovery and
 // answering, only out of slots. Left pending, a crash hours later would count as a failed start.
 func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused bool) {
+	serving := o.Local.Running || a.localSaturated
+	if !serving {
+		a.standbyServingSince = time.Time{}
+	} else if a.standbyServingSince.IsZero() {
+		a.standbyServingSince = time.Now()
+	}
 	switch {
-	case o.Local.Running || a.localSaturated:
-		a.standbyStartPending, a.standbyStartFailures = false, 0
+	case serving && time.Since(a.standbyServingSince) < standbyServeProof:
+		// Serving, not yet proven: the start stays pending and the count and marker stay.
+	case serving:
+		a.standbyStartPending = false
+		a.setStandbyStartFailures(0)
 		if !a.unstartableMarkerCleared {
 			if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
 				// Logged once, not every tick. A marker that stays behind keeps the re-clone
@@ -4778,20 +4797,22 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 			a.unstartableMarkerCleared = true
 		}
 	case paused:
-		a.standbyStartPending, a.standbyStartFailures = false, 0
+		a.standbyStartPending = false
+		a.setStandbyStartFailures(0)
 	case a.standbyStartPending && !o.LocalProcessAlive:
 		// Counted here, when the exit is observed, not when the next start is chosen (#404
 		// review): otherwise the limit is only reached by the start after it, one start too many.
 		// A postmaster that is still alive (replaying, not yet SQL-ready) stays pending.
 		a.standbyStartPending = false
 		if evidence := dataUnrecoverableEvidence(a.sup.OutputTail()); evidence != "" {
-			a.standbyStartFailures++
+			a.setStandbyStartFailures(a.standbyStartFailures + 1)
 			a.log.Warn("standby start failed on its data", "evidence", evidence, "failures", a.standbyStartFailures, "limit", standbyStartFailureLimit)
 		} else {
 			a.log.Info("standby start exited before serving with no sign of unrecoverable data; not counted toward a re-clone")
 		}
 	}
-	o.StandbyUnstartable = a.standbyStartFailures >= standbyStartFailureLimit
+	failing := a.standbyStartFailures >= standbyStartFailureLimit
+	o.StandbyUnstartable = failing
 	if o.StandbyUnstartable {
 		tl, err := highestWALTimeline(filepath.Join(a.cfg.PGDATA, "pg_wal"))
 		if err != nil {
@@ -4818,9 +4839,62 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 		a.warnOnce(&a.unstartableMarkerWarned, "read the unstartable re-clone marker; treating the re-clone as spent", "path", a.unstartableRecloneMarker(), "err", err)
 		o.UnstartableRecloneSpent = true
 	}
-	// Exhausted: the one re-clone is spent and starts still fail on the data. Decide escalates no
-	// further, so this gauge is what pages (#404 review).
-	a.metr.SetStandbyUnstartable(o.StandbyUnstartable && o.UnstartableRecloneSpent)
+	// Stuck: starts keep failing on the data and the agent will not re-clone, because the one
+	// re-clone is spent or pg_wal cannot be read. Decide escalates no further, so this gauge is
+	// what pages (#404 review). From the raw count, not o.StandbyUnstartable, which the pg_wal
+	// read failure withholds.
+	a.metr.SetStandbyUnstartable(failing && (o.UnstartableRecloneSpent || !o.StandbyUnstartable))
+}
+
+// standbyServeProof is how long a start must keep serving before it counts as good.
+const standbyServeProof = 5 * time.Minute
+
+// standbyStartFailuresPath holds the failure count beside PGDATA, on the PVC (#404 review). In
+// memory alone it reset on every agent or container restart, and a node whose restarts came
+// faster than standbyStartFailureLimit counted failures never reached it.
+func (a *agent) standbyStartFailuresPath() string {
+	return strings.TrimRight(a.cfg.PGDATA, "/") + ".unstartable-starts"
+}
+
+// setStandbyStartFailures sets the count and persists it; zero removes the file. A write that
+// fails leaves the in-memory count authoritative for this incarnation and is logged once.
+func (a *agent) setStandbyStartFailures(n int) {
+	if n == a.standbyStartFailures && n == 0 {
+		return
+	}
+	a.standbyStartFailures = n
+	var err error
+	if n == 0 {
+		if err = os.Remove(a.standbyStartFailuresPath()); errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+	} else {
+		err = atomicfile.Write(a.standbyStartFailuresPath(), []byte(strconv.Itoa(n)+"\n"), 0o600)
+	}
+	if err != nil {
+		a.warnOnce(&a.unstartableCountWarned, "persist the failed standby start count", "path", a.standbyStartFailuresPath(), "err", err)
+		return
+	}
+	a.unstartableCountWarned = false
+}
+
+// loadStandbyStartFailures restores the persisted count at boot. An unreadable or malformed file
+// counts as zero: the safe side, which only delays a re-clone.
+func (a *agent) loadStandbyStartFailures() {
+	b, err := os.ReadFile(a.standbyStartFailuresPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		a.log.Warn("read the failed standby start count; starting from zero", "path", a.standbyStartFailuresPath(), "err", err)
+		return
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n < 0 {
+		a.log.Warn("malformed failed standby start count; starting from zero", "path", a.standbyStartFailuresPath(), "content", strings.TrimSpace(string(b)))
+		return
+	}
+	a.standbyStartFailures = n
 }
 
 // warnOnce logs msg once until the caller resets *latch, for conditions observed every tick.

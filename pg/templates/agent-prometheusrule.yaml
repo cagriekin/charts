@@ -74,6 +74,18 @@ spec:
           annotations:
             summary: "pg-ha-agent fencing repeatedly ({{ include "pg.fullname" . }})"
             description: "More than 2 fences in 15m suggests instability (intermittent apiserver/node slowness or a flapping primary)."
+        {{- /* #404: a node whose starts in recovery keep PANICking on its data is re-cloned once
+               automatically. If the fresh copy fails the same way the cause is not the data
+               directory, the agent escalates no further and keeps retrying the start, and the
+               cluster runs a replica short. The gauge is the only signal. */}}
+        - alert: PGHAStandbyUnstartable
+          expr: max(pg_ha_agent_standby_unstartable{ {{ $m }} }) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "A pg-ha node keeps failing to start in recovery after its automatic re-clone ({{ include "pg.fullname" . }})"
+            description: "A node's starts in recovery keep failing on its data (a PANIC such as 'could not locate a valid checkpoint record'), and its one automatic re-clone (#404) is already spent, so the agent only retries the start. Read the postgresql container log of the pod with pg_ha_agent_standby_unstartable=1. If the data is at fault, re-clone it by hand (delete its PVC and pod); otherwise fix the cause and the node recovers on its next start."
         {{- /* #273: the lag gate refused an automatic promotion. The counter advances once per
                refusal (each lease acquisition a lagging standby ends by releasing) and stops
                when a candidate within the limit promotes, the primary returns, or an operator

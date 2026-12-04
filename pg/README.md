@@ -1490,7 +1490,7 @@ ha:
 
 The bundled `PrometheusRule` covers leadership/fencing health only; row-level **replication lag** alerts come from the PostgreSQL exporter (`prometheusExporter.enabled`).
 
-Two of the rules are worth calling out, because what they catch is otherwise **silent** — the
+Three of the rules are worth calling out, because what they catch is otherwise **silent** — the
 cluster keeps serving, every probe stays green, and nothing in the logs of a healthy pod says
 anything is wrong:
 
@@ -1503,6 +1503,11 @@ anything is wrong:
   Compare the ConfigMap's timeline against `SELECT timeline_id FROM pg_control_checkpoint()` on the
   primary — and review who can write ConfigMaps in that namespace, because a forged value is the
   case this exists for.
+- `PGHAStandbyUnstartable` (warning, 5m) — a node's starts in recovery keep failing on its data
+  (a PANIC such as `could not locate a valid checkpoint record`) and its one automatic re-clone
+  (#404) is already spent. The agent keeps retrying the start and escalates no further, so the
+  cluster runs a replica short until someone acts. Read the pod's `postgresql` log; if the data is
+  at fault, re-clone it by hand (delete its PVC and pod). Fed by `pg_ha_agent_standby_unstartable`.
 - `PGHAReplicasNotStreaming` (warning, 15m) — the primary sees fewer *identified* streaming
   standbys than there are live peer pods. Redundancy is reduced (a failover has fewer candidates,
   or none) and synchronous commit blocks if it is configured against a standby that is not there.
