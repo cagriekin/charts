@@ -812,14 +812,7 @@ func (a *agent) boot(ctx context.Context) error {
 		if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 			return err
 		}
-		if err := a.startPostgres(ctx); err != nil {
-			if errors.Is(err, errUnfinishedRestore) {
-				a.log.Error("boot: not starting", "err", err)
-				return nil
-			}
-			return err
-		}
-		return nil
+		return a.startPostgres(ctx)
 	}
 	a.log.Info("boot: on-disk primary state; deferring start until reconcile confirms holdership + highwater", "state", cd.State)
 	return nil
@@ -3854,21 +3847,6 @@ func (a *agent) clearRecoveryTargets() error {
 		return nil
 	}
 	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
-	if recoverySig {
-		// Both signals and a stop target: an unfinished restore (PostgreSQL removes
-		// recovery.signal when the restore promotes) that this start would run in standby mode,
-		// e.g. boot after the pod was killed mid-replay. Stripping the target would replay past
-		// it -- the point a PITR was run to avoid -- and keeping it in standby mode would let the
-		// node promote itself at the target. Refuse instead and let the operator decide.
-		stop, err := pgconf.HasStopTarget(autoConf)
-		if err != nil {
-			return fmt.Errorf("read a restore's recovery target before starting (#406): %w", err)
-		}
-		if stop {
-			return fmt.Errorf("%w: %s has recovery.signal, standby.signal and a recovery stop target in %s, so a restore did not finish; re-run the restore (paused cluster or StatefulSet scaled to 0), or remove recovery.signal to replay past the target as a standby",
-				errUnfinishedRestore, a.cfg.PGDATA, autoConf)
-		}
-	}
 	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
 	if err != nil {
 		return fmt.Errorf("clear a restore's recovery targets before starting (#406): %w", err)
@@ -3879,11 +3857,6 @@ func (a *agent) clearRecoveryTargets() error {
 	}
 	return nil
 }
-
-// errUnfinishedRestore marks a start refused because a restore did not finish (#406). Boot
-// defers it to the reconcile loop, which keeps refusing (logged per tick) until the operator acts,
-// instead of crash-looping the container.
-var errUnfinishedRestore = errors.New("refusing to start an unfinished restore in standby mode (#406)")
 
 func fileExists(path string) (bool, error) {
 	_, err := os.Stat(path)

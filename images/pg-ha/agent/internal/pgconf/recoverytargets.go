@@ -12,33 +12,6 @@ import (
 
 var recoveryTargetRe = regexp.MustCompile(`(?i)^[ \t]*(recovery_target(?:_[a-z]+)?)(?:[ \t]*=|[ \t]+)`)
 
-// stopTargets are the settings that end recovery early; the other recovery_target_* settings
-// (_action, _inclusive, _timeline) only qualify one of them or pick a timeline.
-var stopTargets = []string{"recovery_target", "recovery_target_lsn", "recovery_target_name", "recovery_target_time", "recovery_target_xid"}
-
-// HasStopTarget reports whether postgresql.auto.conf sets a recovery stop target. A missing file
-// sets none.
-func HasStopTarget(confPath string) (bool, error) {
-	data, err := os.ReadFile(confPath)
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("read %s: %w", confPath, err)
-	}
-	for _, ln := range strings.Split(string(data), "\n") {
-		m := recoveryTargetRe.FindStringSubmatch(ln)
-		if m == nil || !slices.Contains(stopTargets, strings.ToLower(m[1])) {
-			continue
-		}
-		// An empty value ('') is PostgreSQL's "unset", not a target.
-		if v := strings.TrimSpace(ln[len(m[0]):]); v != "" && v != "''" {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // RemoveRecoveryTargets removes every recovery_target* setting from postgresql.auto.conf and
 // returns the names removed, once each.
 //

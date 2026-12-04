@@ -283,20 +283,17 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 			"node", a.cfg.PodName)
 	}
 	// SAY SO when a pgBackRest restore's recovery.signal is also present (#298 review). When
-	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins -- so the restore
-	// cannot finish here: startPostgres refuses the start while a stop target is set and removes
-	// the leftovers otherwise (#406). A non-holder must not promote itself at the target (a second
-	// writer), so that is the right answer, but it is the most confusing shape on the documented
-	// restore-then-POST-/v1/restart path and must not be silent. The fix differs by holdership: a
-	// non-holder's restore is finished on the lease holder; on the holder this arm means the restore
-	// already replayed (pg_control in recovery) or the role is unknown, so it must be re-run.
+	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins -- so the restore's
+	// recovery_target/--target-action=promote is not honoured -- startPostgres removes the
+	// target before any standby-mode start (#406) -- and the node replays as a standby instead
+	// of coming up as a primary at the target. That is still the right answer here (a
+	// non-holder that promoted itself at the target would be a second writer, which is the whole
+	// point of this function), but it is the single most confusing shape an operator can hit on
+	// the documented restore-then-POST-/v1/restart path, so it must not be silent: the fix is to
+	// restart on the pod that holds the lease, which this function leaves untouched.
 	if _, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "recovery.signal")); serr == nil {
-		fix := "restart on the pod that holds the leader lease to finish the restore"
-		if holdsLease {
-			fix = "re-run the restore, or remove recovery.signal to replay past the target as a standby"
-		}
-		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, so the restore cannot finish here: the start is refused while a recovery stop target is set (#406)",
-			"fix", fix, "node", a.cfg.PodName, "pgdata", a.cfg.PGDATA)
+		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, so the restore's recovery target settings are removed before the start (#406) and the data replays as a standby instead of promoting at the target. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
+			"node", a.cfg.PodName, "pgdata", a.cfg.PGDATA)
 	}
 	if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 		return fmt.Errorf("control restart: assert standby.signal before starting: %w", err)
