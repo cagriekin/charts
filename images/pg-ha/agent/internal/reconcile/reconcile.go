@@ -575,8 +575,8 @@ func Decide(o Observation) Decision {
 		// NEWER timeline also reads InRecovery once archive recovery has begun, and a successful
 		// re-clone deletes the old copy -- that would discard its history.
 		if o.StandbyUnstartable && o.Local.InRecovery && !o.UnstartableRecloneSpent {
-			if p := primaryNamed(o, o.LeaderIdentity); p != nil && o.Local.TimelineOK && p.TimelineOK && o.Local.Timeline <= p.Timeline && o.LocalWALTimeline <= p.Timeline {
-				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline, or unreadable); re-clone from the lease holder (the old copy is kept only if the clone fails)")
+			if p := primaryNamed(o, o.LeaderIdentity); p != nil && recloneKeepsNoNewerHistory(o, p) {
+				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline); re-clone from the lease holder (the old copy is kept only if the clone fails)")
 			}
 		}
 		if newer != nil {
@@ -789,6 +789,29 @@ func primaryNamed(o Observation, name string) *PeerState {
 // RFC3339 timestamps or "", so lexical order is chronological and "" is oldest -- a node that
 // was never restored is never newer than one that was.
 func restoredAfter(a, b string) bool { return a != "" && a > b }
+
+// recloneKeepsNoNewerHistory reports whether re-cloning the local data from leader p can only
+// discard history the leader already supersedes (#404 review). Every position must be known,
+// and none may be ahead of the leader:
+//   - the control-file timeline and the highest timeline in local pg_wal are at or below the
+//     leader's;
+//   - on the leader's timeline, the local checkpoint LSN is at or below the leader's LSN. This
+//     is the stopped node's position (see the pg_controldata fallback in the agent), so an
+//     ex-primary with WAL the leader never received is kept;
+//   - this volume was not restored more recently than the leader's (#288): a fresh PITR restore
+//     is the history the operator asked for, whatever the positions say.
+func recloneKeepsNoNewerHistory(o Observation, p *PeerState) bool {
+	if !o.Local.TimelineOK || !p.TimelineOK || !o.Local.LSNOK || !p.LSNOK {
+		return false
+	}
+	if o.Local.Timeline > p.Timeline || o.LocalWALTimeline > p.Timeline {
+		return false
+	}
+	if o.Local.Timeline == p.Timeline && o.Local.LSN.Greater(p.LSN) {
+		return false
+	}
+	return !restoredAfter(o.Local.RestoredAt, p.RestoredAt)
+}
 
 // moreAdvancedPeer returns the name of the peer strictly ahead of the local node
 // (higher timeline, or same timeline + higher LSN), or "", and whether that peer is

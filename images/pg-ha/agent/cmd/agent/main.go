@@ -232,11 +232,14 @@ type agent struct {
 
 	// standbyStartPending is set by startStandby (every start of standby-state data: boot,
 	// StartLocal, BootstrapClone, a rejoin, a re-clone). observeStandbyStartFailures clears it when
-	// the node serves SQL, or counts it into standbyStartFailures once the postmaster that start
-	// launched is observed dead without having served. The count feeds
-	// reconcile.Observation.StandbyUnstartable.
+	// the node serves SQL, or, once the postmaster that start launched is observed dead without
+	// having served, counts it into standbyStartFailures if its stderr shows the data could not be
+	// recovered. The count feeds reconcile.Observation.StandbyUnstartable.
 	standbyStartPending  bool
 	standbyStartFailures int
+	// unstartableMarkerCleared: the re-clone marker has been removed since the node last served,
+	// so observeStandbyStartFailures does not unlink it on every tick. recloneUnstartable resets it.
+	unstartableMarkerCleared bool
 
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
@@ -1437,7 +1440,7 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	} else {
 		a.observeStandbyStall(ctx, &o)
 	}
-	a.observeStandbyStartFailures(&o)
+	a.observeStandbyStartFailures(&o, m.Paused)
 	// Cascading replication (#29): when enabled, a standby may follow another standby
 	// (the pure cascadeFollowTarget decides; default off -> follow the primary).
 	o.Cascade = a.cfg.CascadeReplication
@@ -4729,7 +4732,9 @@ const standbyStartFailureLimit = 3
 
 // unstartableRecloneMarker records that this volume was re-cloned because its standby kept failing
 // to start. It sits BESIDE PGDATA rather than inside it: ReclonePreserving renames PGDATA aside,
-// and the marker has to outlive that and the container restarts the startup probe causes.
+// and the marker has to outlive that and the container restarts the startup probe causes. The
+// chart mounts the volume at /var/lib/postgresql/data and sets PGDATA to its pgdata
+// subdirectory, so the marker lands on the PVC, not in the container's writable layer.
 func (a *agent) unstartableRecloneMarker() string {
 	return strings.TrimRight(a.cfg.PGDATA, "/") + ".unstartable-reclone"
 }
@@ -4737,19 +4742,37 @@ func (a *agent) unstartableRecloneMarker() string {
 // observeStandbyStartFailures feeds Observation.StandbyUnstartable and UnstartableRecloneSpent.
 // A node observed serving SQL proves its data directory starts: the pending start, the failure
 // count and the spent marker all clear, so a later, unrelated incident can re-clone once again.
-func (a *agent) observeStandbyStartFailures(o *reconcile.Observation) {
+//
+// Pause-gated like the stall counter (#298 review): StandbyUnstartable feeds a re-clone that
+// deletes the old data directory once the clone succeeds. While paused the operator may stop and
+// start postgres by hand, for example around an in-place PITR restore, so starts that fail then
+// are not the agent's evidence. A pause clears the pending start and the count; a resume starts
+// from zero.
+func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused bool) {
 	switch {
 	case o.Local.Running:
 		a.standbyStartPending, a.standbyStartFailures = false, 0
-		if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			a.log.Warn("clear the unstartable re-clone marker", "path", a.unstartableRecloneMarker(), "err", err)
+		if !a.unstartableMarkerCleared {
+			if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				// Logged once, not every tick. A marker that stays behind keeps the re-clone
+				// spent, which is the side that never deletes data.
+				a.log.Warn("clear the unstartable re-clone marker", "path", a.unstartableRecloneMarker(), "err", err)
+			}
+			a.unstartableMarkerCleared = true
 		}
+	case paused:
+		a.standbyStartPending, a.standbyStartFailures = false, 0
 	case a.standbyStartPending && !o.LocalProcessAlive:
 		// Counted here, when the exit is observed, not when the next start is chosen (#404
 		// review): otherwise the limit is only reached by the start after it, one start too many.
 		// A postmaster that is still alive (replaying, not yet SQL-ready) stays pending.
 		a.standbyStartPending = false
-		a.standbyStartFailures++
+		if evidence := dataUnrecoverableEvidence(a.sup.OutputTail()); evidence != "" {
+			a.standbyStartFailures++
+			a.log.Warn("standby start failed on its data", "evidence", evidence, "failures", a.standbyStartFailures, "limit", standbyStartFailureLimit)
+		} else {
+			a.log.Info("standby start exited before serving with no sign of unrecoverable data; not counted toward a re-clone")
+		}
 	}
 	o.StandbyUnstartable = a.standbyStartFailures >= standbyStartFailureLimit
 	if o.StandbyUnstartable {
@@ -4774,6 +4797,36 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation) {
 		a.log.Warn("read the unstartable re-clone marker; treating the re-clone as spent", "path", a.unstartableRecloneMarker(), "err", err)
 		o.UnstartableRecloneSpent = true
 	}
+}
+
+// dataUnrecoverableEvidence returns the first stderr line of a failed standby start that shows
+// recovery could not use this data directory, or "" if there is none (#404 review). Only those
+// failures count toward a re-clone. Before this, any exit counted, so one bad
+// postgresql.configuration value (a FATAL at startup on every standby) re-cloned every standby at
+// once and left the setting broken. An OOM kill, an out-of-disk exit or a parameter mismatch
+// with the primary would also have cost a full base backup.
+//
+// The evidence:
+//   - a PANIC: in startup recovery this is the #404 shape, "could not locate a valid checkpoint
+//     record", or a WAL record recovery cannot apply;
+//   - the startup process killed by signal 6 (abort), which is how the postmaster reports such a
+//     PANIC;
+//   - a requested timeline that is not in, or does not cover, this data directory's history.
+//
+// It reads the postmaster's stderr. With logging_collector=on (default off in this image), or
+// with lc_messages set to a language that translates these messages, nothing matches and no
+// start is counted. That is the safe side: the node keeps starting as it did before #404.
+func dataUnrecoverableEvidence(stderr string) string {
+	for _, line := range strings.Split(stderr, "\n") {
+		switch {
+		case strings.Contains(line, "PANIC:  "),
+			strings.Contains(line, "startup process") && strings.Contains(line, "terminated by signal 6"),
+			strings.Contains(line, "is not a child of this server's history"),
+			strings.Contains(line, "does not contain minimum recovery point"):
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
 }
 
 // highestWALTimeline returns the highest timeline any file name in dir carries: a "TTTTTTTT.history"
@@ -4834,6 +4887,10 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 	if err := os.WriteFile(a.unstartableRecloneMarker(), []byte(time.Now().UTC().Format(time.RFC3339)+" "+target+"\n"), 0o600); err != nil {
 		return fmt.Errorf("record the unstartable re-clone at %s: %w", a.unstartableRecloneMarker(), err)
 	}
+	a.unstartableMarkerCleared = false
+	// A rewind-failure streak against the old data says nothing about the fresh copy; carried
+	// over, it could escalate the next ordinary rewind straight to a second full re-clone.
+	a.rewindFailures, a.rewindFailureTarget = 0, ""
 	a.log.Warn("standby-state data keeps failing to start; re-cloning from the lease holder", "target", target, "pgdata", a.cfg.PGDATA)
 	a.beginClone()
 	if err := a.beatDuring(func() error { return a.mech.ReclonePreserving(ctx, a.peerMechConn(target)) }); err != nil {

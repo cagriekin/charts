@@ -7,6 +7,7 @@ package process
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +37,10 @@ type Postmaster interface {
 	Stop(ctx context.Context, mode StopMode) error
 	Reload(ctx context.Context) error
 	Running() bool
+	// OutputTail returns the last bytes the most recently started postmaster wrote to
+	// stderr, "" before the first start. The agent reads it after a standby start exits, to
+	// tell a start that died on its data from one that died on anything else (#404).
+	OutputTail() string
 }
 
 // HasData reports whether dataDir holds an initialized cluster (PG_VERSION present).
@@ -54,6 +59,7 @@ type ChildPostmaster struct {
 	cmd    *exec.Cmd
 	exited chan error  // single waiter delivers the child's exit here
 	done   atomic.Bool // true once the child's Wait has returned (race-free liveness)
+	tail   *tailBuffer // stderr tail of the most recent start; replaced on every fresh start
 }
 
 // NewChildPostmaster builds a ChildPostmaster (PostgresBin e.g. /usr/lib/postgresql/18/bin/postgres).
@@ -113,10 +119,28 @@ func (p *ChildPostmaster) Start(_ context.Context) error {
 	// (STANZA, CIPHER_PASS, S3_KEY_SECRET) carry no "PASSWORD" substring and pass through.
 	cmd.Env = childenv.Filtered(os.Environ(), nil)
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	// stderr goes through our own pipe so its tail can be kept (#404). The write end is a real
+	// *os.File, so exec hands it to the child directly and cmd.Wait does not wait on a copy
+	// goroutine. With a plain io.Writer, Wait would also wait for every process that inherited
+	// the pipe (backends a SIGKILLed postmaster leaves behind, an archive_command child), and
+	// Running() would report a dead postmaster alive until they exited.
+	r, w, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("start postgres: stderr pipe: %w", err)
+	}
+	cmd.Stderr = w
 	if err := cmd.Start(); err != nil {
+		_ = r.Close()
+		_ = w.Close()
 		return fmt.Errorf("start postgres: %w", err)
 	}
+	_ = w.Close() // the child holds its own copy; EOF arrives once every holder has exited
+	tail := newTailBuffer(stderrTailBytes)
+	p.tail = tail
+	go func() {
+		_, _ = io.Copy(stderrTee{tail: tail}, r)
+		_ = r.Close()
+	}()
 	// The waiter sends on THIS channel value, captured here, never on p.exited read at
 	// send time (#298 review). Reading the field would be both a data race (the field is
 	// mu-guarded; the goroutine holds nothing) and a misdelivery: the drain above clears
@@ -216,6 +240,57 @@ func (p *ChildPostmaster) Reload(_ context.Context) error {
 		return fmt.Errorf("reload: %w", err)
 	}
 	return nil
+}
+
+// OutputTail implements Postmaster.
+func (p *ChildPostmaster) OutputTail() string {
+	p.mu.Lock()
+	t := p.tail
+	p.mu.Unlock()
+	if t == nil {
+		return ""
+	}
+	return t.String()
+}
+
+// stderrTailBytes bounds the kept stderr: enough for the last few dozen log lines of a
+// failed startup, which is where the evidence is.
+const stderrTailBytes = 16 << 10
+
+// stderrTee copies the postmaster's stderr to the agent's own stderr (the container log, as
+// before) and into the tail. It never returns an error: io.Copy stops at the first one, and a
+// stopped copy would fill the pipe and block postgres on its next log write.
+type stderrTee struct{ tail *tailBuffer }
+
+func (t stderrTee) Write(b []byte) (int, error) {
+	_, _ = os.Stderr.Write(b)
+	_, _ = t.tail.Write(b)
+	return len(b), nil
+}
+
+// tailBuffer keeps the last max bytes written to it.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func newTailBuffer(max int) *tailBuffer { return &tailBuffer{max: max} }
+
+func (t *tailBuffer) Write(b []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, b...)
+	if over := len(t.buf) - t.max; over > 0 {
+		t.buf = append(t.buf[:0:0], t.buf[over:]...)
+	}
+	return len(b), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
 }
 
 // Exited returns a channel that receives the child's exit (for the main loop to

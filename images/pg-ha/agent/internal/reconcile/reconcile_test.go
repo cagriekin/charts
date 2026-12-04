@@ -836,8 +836,8 @@ func TestDecideNoFailover(t *testing.T) {
 func TestDecideReclonesAStandbyThatKeepsFailingToStart(t *testing.T) {
 	o := Observation{
 		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
+		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 0, Lo: 0x5000000}, LSNOK: true},
+		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 0, Lo: 0x9000000}, LSNOK: true}},
 		StandbyUnstartable: true,
 	}
 	d := Decide(o)
@@ -853,8 +853,8 @@ func TestDecideReclonesAStandbyThatKeepsFailingToStart(t *testing.T) {
 func TestDecideReclonesAnUnstartableStandbyAheadOfTheOlderTimelineRejoin(t *testing.T) {
 	o := Observation{
 		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 4, TimelineOK: true}},
+		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 0, Lo: 0x5000000}, LSNOK: true},
+		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 4, TimelineOK: true, LSN: pg.LSN{Hi: 0, Lo: 0x9000000}, LSNOK: true}},
 		StandbyUnstartable: true,
 		LocalWALTimeline:   4,
 	}
@@ -967,5 +967,50 @@ func TestDecideDoesNotRecloneWhenLocalWALIsOnANewerTimeline(t *testing.T) {
 	}
 	if d := Decide(o); d.Action == RecloneLocal {
 		t.Fatalf("re-cloned with TL4 WAL locally and a TL3 leader: %s", d.Reason)
+	}
+}
+
+// #404 review: the re-clone deletes the old copy once the clone succeeds, so it must never
+// discard history the leader does not have. Each case starts from a re-cloneable observation and
+// changes one fact.
+func TestDecideDoesNotRecloneHistoryTheLeaderLacks(t *testing.T) {
+	base := func() Observation {
+		return Observation{
+			LeaderIdentity:     "pg-0",
+			Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x5000000}, LSNOK: true},
+			Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
+			StandbyUnstartable: true,
+		}
+	}
+	if d := Decide(base()); d.Action != RecloneLocal {
+		t.Fatalf("base: got %v (%s), want RecloneLocal", d.Action, d.Reason)
+	}
+	cases := map[string]func(*Observation){
+		// An ex-primary with WAL the leader never received, on the same timeline.
+		"local checkpoint ahead of the leader": func(o *Observation) { o.Local.LSN = pg.LSN{Lo: 0xA000000} },
+		"local LSN unknown":                    func(o *Observation) { o.Local.LSNOK = false },
+		"leader LSN unknown":                   func(o *Observation) { o.Peers[0].LSNOK = false },
+		// A fresh PITR restore is the history the operator asked for (#288).
+		"local restored after the leader": func(o *Observation) {
+			o.Local.RestoredAt = "2026-12-04T10:00:00Z"
+			o.Peers[0].RestoredAt = "2026-12-01T10:00:00Z"
+		},
+		"local restored, leader never": func(o *Observation) { o.Local.RestoredAt = "2026-12-04T10:00:00Z" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			o := base()
+			mutate(&o)
+			if d := Decide(o); d.Action == RecloneLocal {
+				t.Fatalf("re-cloned: %s", d.Reason)
+			}
+		})
+	}
+	// Equal positions, and a leader restored at the same time as this volume, still re-clone.
+	o := base()
+	o.Local.LSN = o.Peers[0].LSN
+	o.Local.RestoredAt, o.Peers[0].RestoredAt = "2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z"
+	if d := Decide(o); d.Action != RecloneLocal {
+		t.Fatalf("equal LSN and restore: got %v (%s), want RecloneLocal", d.Action, d.Reason)
 	}
 }
