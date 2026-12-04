@@ -1620,13 +1620,13 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// the bound keeps a primary whose slots are all held by sessions stuck on hung storage
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
-	a.health.peerAvailable(promotablePeerPresent(o.Peers))
+	a.health.peerAvailable(promotablePeerPresent(o.Peers), now)
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
 	if d, ok := a.health.recoveryOverdue(now); ok {
 		if a.sup.Running() {
 			a.log.Warn("single-node primary restarted by self-health has not accepted connections yet; not killing it again (that would discard its crash-recovery progress) -- check its storage if this persists", "since", d.Round(time.Second))
 		} else {
-			a.log.Warn("single-node primary restarted by self-health exited before accepting connections; starting it again -- check its log for the cause", "since", d.Round(time.Second))
+			a.log.Warn("single-node primary restarted by self-health exited before accepting connections; reconcile decides whether to start it -- check its log for the cause", "since", d.Round(time.Second))
 		}
 	}
 	o.LocalSaturationExpired = a.localSaturationEpisodeExpired(now)
@@ -5624,6 +5624,9 @@ type selfHealthTracker struct {
 	// server answers. lastWarn paces recoveryOverdue.
 	restartedAt time.Time
 	lastWarn    time.Time
+	// peerGoneAt is when the promotable peer that re-armed a restarted() disarm was last seen
+	// missing (zero while one is present); see peerAvailable.
+	peerGoneAt time.Time
 }
 
 // stuck advances the tracker one tick and reports whether the local primary has
@@ -5632,16 +5635,19 @@ type selfHealthTracker struct {
 func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool {
 	switch {
 	case !shouldServe:
-		h.wasRunning, h.unhealthyAt, h.restartedAt = false, time.Time{}, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt, h.peerGoneAt = false, time.Time{}, time.Time{}, time.Time{}
 		return false
 	case running:
-		h.wasRunning, h.unhealthyAt, h.restartedAt = true, time.Time{}, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt, h.peerGoneAt = true, time.Time{}, time.Time{}, time.Time{}
 		return false
 	case !h.wasRunning:
 		return false // never came up this lifecycle: a startup, not a regression
 	}
 	if h.unhealthyAt.IsZero() {
 		h.unhealthyAt = now
+	}
+	if !h.restartedAt.IsZero() && !h.peerGoneAt.IsZero() {
+		return false // re-armed restart with its peer briefly missing: clock runs, verdict waits
 	}
 	return now.Sub(h.unhealthyAt) >= h.grace
 }
@@ -5659,7 +5665,7 @@ func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool
 // every grace while it has not answered, so the outage is never silent.
 func (h *selfHealthTracker) restarted(now time.Time) {
 	h.wasRunning, h.unhealthyAt = false, time.Time{}
-	h.restartedAt, h.lastWarn = now, now
+	h.restartedAt, h.lastWarn, h.peerGoneAt = now, now, time.Time{}
 }
 
 // peerAvailable runs every tick while a restarted() disarm is pending (restartedAt set): with
@@ -5673,15 +5679,31 @@ func (h *selfHealthTracker) restarted(now time.Time) {
 // moment the peer appeared and, one grace later, reports it stuck so Decide releases the
 // lease for failover. Without the re-arm the node held the lease serving nothing.
 // restartedAt stays set throughout; the server answering (stuck with running) clears it.
-func (h *selfHealthTracker) peerAvailable(present bool) {
+//
+// A peer missing for a tick or two (a slow probe, an LSN read timeout) must not restart the
+// grace, or a flickering standby would keep a wedged primary on the lease forever (#402
+// review). So a missing peer only suspends the verdict (stuck reports false while peerGoneAt
+// is set, but its clock keeps running), and the disarm is restored only once the peer has been
+// missing for a whole grace.
+func (h *selfHealthTracker) peerAvailable(present bool, now time.Time) {
 	if h.restartedAt.IsZero() {
 		return
 	}
-	switch {
-	case present && !h.wasRunning:
-		h.wasRunning, h.unhealthyAt = true, time.Time{}
-	case !present:
-		h.wasRunning, h.unhealthyAt = false, time.Time{}
+	if present {
+		h.peerGoneAt = time.Time{}
+		if !h.wasRunning {
+			h.wasRunning, h.unhealthyAt = true, time.Time{}
+		}
+		return
+	}
+	if !h.wasRunning {
+		return
+	}
+	if h.peerGoneAt.IsZero() {
+		h.peerGoneAt = now
+	}
+	if now.Sub(h.peerGoneAt) >= h.grace {
+		h.wasRunning, h.unhealthyAt, h.peerGoneAt = false, time.Time{}, time.Time{}
 	}
 }
 
