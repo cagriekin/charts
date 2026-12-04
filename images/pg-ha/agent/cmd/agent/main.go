@@ -1994,6 +1994,14 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			return err
 		}
 		a.metr.IncPromotion()
+		// A restore promoted out of standby mode keeps recovery.signal (PostgreSQL unlinks only
+		// standby.signal), and pg_ctl's fast promote leaves pg_control on the old timeline until
+		// the next checkpoint, so nothing on disk would yet tell a restart that the restore is
+		// over: it would re-enter targeted recovery on promoted data and cut off what was written
+		// since (#406 review). Drop the signal and the staged-restore marker now, not on the next
+		// serving tick. pg_ctl -w promote returned, so recovery has ended and PostgreSQL's own
+		// unlink of an archive-mode recovery.signal is behind us.
+		a.dropServingRecoverySignal()
 		// Holdership re-check before publishing this node as the primary, exactly as
 		// finishInitdbNative does after its own unbounded exec (#298 review). `pg_ctl -w
 		// promote` is bounded only by PGCTLTIMEOUT (60s; nothing in this image lowers it) and
@@ -3848,12 +3856,12 @@ func (a *agent) startPostgres(ctx context.Context) error {
 // restoreInFlight decides whenever either is present; a leftover recovery.signal goes with the
 // target, or the next primary start would re-enter targeted recovery.
 //
-// A restore in flight keeps its target with recovery_target_action rewritten to 'pause' (#406
-// review), on every node: whether this node holds the lease is not known at boot, and a lease
-// held at start can be lost during a replay of hours, so PostgreSQL promoting itself at the
-// target could always be a second writer. Paused there it stays read-only, and the agent's own
-// Promote ends the recovery under the lease and its fencing. With hot_standby = off PostgreSQL
-// treats 'pause' as 'shutdown'; the chart leaves hot_standby on.
+// A restore in flight keeps its recovery_target_action as written. On a node that does not hold
+// the lease, 'promote' still brings it up read-write at the target; that is the #288 handoff, which
+// the holder's DemoteFence bounds and its election then hands the lease to. Rewriting it to 'pause'
+// was tried and reverted (#406 review): a paused restore must win the election as a standby, which
+// a restore on a timeline below the highwater marker (#125) or one without a restore.sh record
+// (no RestoredAt claim) never does, so it would sit paused for good.
 //
 // Never while a postmaster is alive (#406 review): Start is a no-op on a running or still
 // starting postmaster, and PostgreSQL rewrites auto.conf wholesale on ALTER SYSTEM, so an edit
@@ -3901,14 +3909,6 @@ func (a *agent) resolveRecoveryFiles(ctx context.Context) error {
 	}
 	if inFlight {
 		a.log.Info("keeping the recovery target: a restore is in flight", "reason", why, "recoverySignal", hasSig)
-		paused, err := pgconf.PauseRecoveryTargetAction(autoConf)
-		if err != nil {
-			return fmt.Errorf("pause the restore's recovery_target_action: %w", err)
-		}
-		if paused {
-			a.log.Warn("set recovery_target_action = 'pause' for a restore in flight: PostgreSQL must not promote itself at the target, the agent promotes it there while it holds the leader lease",
-				"path", autoConf)
-		}
 		return nil
 	}
 	if hasSig {
@@ -3963,7 +3963,7 @@ func (a *agent) restoreInFlight(ctx context.Context, hasSig, hasStopTarget bool)
 		return false, "", fmt.Errorf("read backup_label: %w", err)
 	}
 	if err == nil {
-		return a.labelledRestoreInFlight(ctx, string(label), hasSig)
+		return a.labelledRestoreInFlight(ctx, string(label), hasSig, hasStopTarget)
 	}
 	rec, err := a.pgbr.LastRestore()
 	if err != nil {
@@ -4014,9 +4014,14 @@ func (a *agent) restoreInFlight(ctx context.Context, hasSig, hasStopTarget bool)
 }
 
 // labelledRestoreInFlight classifies a data directory PostgreSQL has not started on yet.
-func (a *agent) labelledRestoreInFlight(ctx context.Context, label string, hasSig bool) (bool, string, error) {
+func (a *agent) labelledRestoreInFlight(ctx context.Context, label string, hasSig, hasStopTarget bool) (bool, string, error) {
 	if src := agentCopyLabel(label); src != "" {
 		return false, "backup_label was written by " + src + ", which copied the recovery files from its source", nil
+	}
+	if hasDefaultBasebackupLabel(label) && !hasSig && !hasStopTarget {
+		// Only recovery_target_action/_timeline/_inclusive, which stop nothing: a re-seed from a
+		// primary carrying a timeline pin is not a restore, and the pin is what goes.
+		return false, "pg_basebackup's default label with no recovery.signal and no stop target", nil
 	}
 	if hasDefaultBasebackupLabel(label) {
 		staged, err := a.readStagedRestore()
@@ -4050,14 +4055,17 @@ type stagedRestore struct {
 // markStagedRestore records that this node kept a staged restore's target (#406 review), with the
 // timeline pg_control reports before the restore's first start: the restore's promotion moves past
 // it, which is how a later start tells a finished restore's leftover recovery.signal from a restore
-// that has not started. An unreadable pg_control records no timeline, which only ever keeps the
-// target. Failing to write the marker refuses the start: without it, a restart mid-replay would
-// strip the target.
+// that has not started. An unreadable pg_control or a missing timeline refuses the start, as does
+// failing to write the marker: without it, a restart mid-replay would strip the target.
 func (a *agent) markStagedRestore(ctx context.Context) error {
-	body := "stagedAt=" + time.Now().UTC().Format(time.RFC3339) + "\n"
-	if ci, err := a.readControlData(ctx); err == nil && ci.TimelineOK {
-		body += fmt.Sprintf("timeline=%d\n", ci.Timeline)
+	ci, err := a.readControlData(ctx)
+	if err != nil {
+		return fmt.Errorf("read pg_control to record the staged restore's timeline: %w", err)
 	}
+	if !ci.TimelineOK {
+		return fmt.Errorf("read pg_control to record the staged restore's timeline: no checkpoint timeline in pg_controldata output")
+	}
+	body := fmt.Sprintf("stagedAt=%s\ntimeline=%d\n", time.Now().UTC().Format(time.RFC3339), ci.Timeline)
 	if err := atomicfile.WriteString(a.cfg.StagedRestorePath(), body, 0o600); err != nil {
 		return fmt.Errorf("record the staged restore so a restart keeps its target: %w", err)
 	}

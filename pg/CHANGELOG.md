@@ -21,13 +21,11 @@
   `recovery.signal` and a target on data `pg_control` says was a primary, with no label and no
   restore record: a restore staged from a cold copy or storage snapshot looks exactly like the
   leftover of a restore that promoted. A restore staged in standby mode (`standby.signal` and a
-  target, no `recovery.signal`) is classified the same way. A restore in flight keeps its target
-  with `recovery_target_action` set to `pause`, so PostgreSQL never promotes itself at the
-  target on a pod that holds no lease or lost it mid-replay; the agent promotes it there while
-  it holds the leader lease (`pause` needs `hot_standby`, which the chart leaves on). A
-  clone or rewind drops the claim, and a `recovery.signal` left behind by a restore that
-  promoted in standby mode is removed once the node serves as primary, so clones taken from it
-  no longer copy it; a rewind killed mid-way puts back the `recovery.signal` it moved aside.
+  target, no `recovery.signal`) is classified the same way. A clone or rewind drops the claim,
+  and a `recovery.signal` left behind by a restore that promoted in standby mode is removed as
+  soon as the agent promotes the node (and on every serving tick after), so a restart cannot
+  re-enter the old target and clones no longer copy it; a rewind killed mid-way puts back the
+  `recovery.signal` it moved aside.
   Nothing is edited while PostgreSQL is running, so a standby already running with an inherited
   target keeps it until its next start. A start refused over these files is retried by the
   agent's reconcile loop with the same message instead of crash-looping the container. Each

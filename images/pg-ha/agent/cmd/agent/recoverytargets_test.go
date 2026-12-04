@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cagriekin/pg-ha-agent/internal/config"
 	"github.com/cagriekin/pg-ha-agent/internal/mechanism"
 	"github.com/cagriekin/pg-ha-agent/internal/pgbackrest"
 	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
@@ -138,6 +139,7 @@ func TestTargetedRestoreStartKeepsRecoveryTargets(t *testing.T) {
 	a := newTestAgent(t, pm, &fakeDCS{leader: true})
 	writePGDATAFiles(t, a, "recovery.signal")
 	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pgBackRest backup started at 2026-12-04 09:00:00.000+00\n")
+	fakeControlDataTL(t, a, "shut down", 1)
 	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
 		t.Fatalf("act: %v", err)
@@ -277,10 +279,10 @@ func TestStandbyModeRestoreKeepsTargetOnlyWithClaim(t *testing.T) {
 	}
 }
 
-// #406 review: a restore in flight keeps its target, but PostgreSQL must not promote itself on
-// reaching it -- the lease can be lost mid-replay, and is unknown at boot -- so the action
-// becomes 'pause' on every node and the agent promotes it under the lease.
-func TestRestoreInFlightPausesAtTarget(t *testing.T) {
+// A restore in flight keeps recovery_target_action as the restore wrote it on every node: a paused
+// restore would have to win the election as a standby, which one below the highwater marker never
+// does (#406 review), so the #288 handoff stays as designed.
+func TestRestoreInFlightKeepsItsTargetAction(t *testing.T) {
 	for name, holder := range map[string]bool{"non-holder": false, "holder": true} {
 		t.Run(name, func(t *testing.T) {
 			pm := &fakePostmaster{}
@@ -292,15 +294,12 @@ func TestRestoreInFlightPausesAtTarget(t *testing.T) {
 			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
 				t.Fatalf("act: %v", err)
 			}
-			if !autoConfHasTargets(t, a) {
-				t.Fatal("a restore in flight keeps its target")
-			}
 			b, err := os.ReadFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(b), "recovery_target_action = 'pause'") {
-				t.Fatalf("holder = %v: the target action must be 'pause', got %q", holder, b)
+			if string(b) != restoreAutoConf {
+				t.Fatalf("holder = %v: auto.conf must be left as the restore wrote it, got %q", holder, b)
 			}
 		})
 	}
@@ -353,6 +352,56 @@ func TestStagedRestoreRecordsTimelineAndKeepsTargetOnSameTimeline(t *testing.T) 
 	}
 	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
 		t.Fatal("a staged restore on its staging timeline must keep its target")
+	}
+}
+
+// #406 review: a fast promote leaves pg_control on the old timeline, so a restart before the next
+// serving tick could not tell the restore is over. The Promote itself drops recovery.signal and
+// the staged-restore marker.
+func TestPromoteDropsRestoreLeftovers(t *testing.T) {
+	a := newSlotTestAgent(t, &slotExec{}, config.MechanismNative)
+	a.dcs = &fakeDCS{leader: true}
+	a.mech = &rewindStubMech{}
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "recovery.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("timeline=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The routing write after the promote has no Service in this fixture and fails; the drop
+	// happens right after pg_ctl promote, before any of that bookkeeping.
+	_ = a.act(context.Background(), reconcile.Decision{Action: reconcile.Promote},
+		reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}})
+	if exists(t, a, "recovery.signal") {
+		t.Fatal("the promote must drop recovery.signal")
+	}
+	if _, err := os.Stat(a.cfg.StagedRestorePath()); !os.IsNotExist(err) {
+		t.Fatalf("the promote must drop the staged-restore marker, stat: %v", err)
+	}
+}
+
+// #406 review: a pg_basebackup -R re-seed (default label, standby.signal) from a primary carrying
+// only a timeline pin is not a restore: nothing stops recovery, so the pin goes without a refusal.
+func TestDefaultLabelWithOnlyTimelinePinIsNotRefused(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte("recovery_target_timeline = 'latest'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "standby.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n")
+	obs := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pm.started || strings.Contains(string(b), "recovery_target") {
+		t.Fatalf("started=%v auto.conf=%q", pm.started, b)
 	}
 }
 
@@ -493,6 +542,7 @@ func TestForeignRestoreLabelKeepsRecoveryTargets(t *testing.T) {
 	a := newTestAgent(t, pm, &fakeDCS{leader: true})
 	writePGDATAFiles(t, a, "recovery.signal")
 	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: Barman backup main 20261204T090000\n")
+	fakeControlDataTL(t, a, "shut down", 1)
 	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
 		t.Fatalf("act: %v", err)
@@ -556,6 +606,7 @@ func TestUnrecordedRestoreRestartedMidReplayKeepsRecoveryTargets(t *testing.T) {
 			a := newTestAgent(t, pm, &fakeDCS{leader: true})
 			writePGDATAFiles(t, a, "recovery.signal")
 			writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: Barman backup main 20261204T090000\n")
+			fakeControlDataTL(t, a, "shut down", 1)
 			obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
 			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
 				t.Fatalf("first start: %v", err)
