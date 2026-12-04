@@ -27,7 +27,12 @@ func HasStopTarget(confPath string) (bool, error) {
 		return false, fmt.Errorf("read %s: %w", confPath, err)
 	}
 	for _, ln := range strings.Split(string(data), "\n") {
-		if m := recoveryTargetRe.FindStringSubmatch(ln); m != nil && slices.Contains(stopTargets, strings.ToLower(m[1])) {
+		m := recoveryTargetRe.FindStringSubmatch(ln)
+		if m == nil || !slices.Contains(stopTargets, strings.ToLower(m[1])) {
+			continue
+		}
+		// An empty value ('') is PostgreSQL's "unset", not a target.
+		if v := strings.TrimSpace(ln[len(m[0]):]); v != "" && v != "''" {
 			return true, nil
 		}
 	}

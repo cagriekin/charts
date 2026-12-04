@@ -287,11 +287,16 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 	// cannot finish here: startPostgres refuses the start while a stop target is set and removes
 	// the leftovers otherwise (#406). A non-holder must not promote itself at the target (a second
 	// writer), so that is the right answer, but it is the most confusing shape on the documented
-	// restore-then-POST-/v1/restart path and must not be silent: the fix is to restart on the pod
-	// that holds the lease, which this function leaves untouched.
+	// restore-then-POST-/v1/restart path and must not be silent. The fix differs by holdership: a
+	// non-holder's restore is finished on the lease holder; on the holder this arm means the restore
+	// already replayed (pg_control in recovery) or the role is unknown, so it must be re-run.
 	if _, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "recovery.signal")); serr == nil {
-		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, so the restore cannot finish here: the start is refused while a recovery stop target is set (#406). Restart on the pod that holds the leader lease to finish the restore",
-			"node", a.cfg.PodName, "pgdata", a.cfg.PGDATA)
+		fix := "restart on the pod that holds the leader lease to finish the restore"
+		if holdsLease {
+			fix = "re-run the restore, or remove recovery.signal to replay past the target as a standby"
+		}
+		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, so the restore cannot finish here: the start is refused while a recovery stop target is set (#406)",
+			"fix", fix, "node", a.cfg.PodName, "pgdata", a.cfg.PGDATA)
 	}
 	if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 		return fmt.Errorf("control restart: assert standby.signal before starting: %w", err)

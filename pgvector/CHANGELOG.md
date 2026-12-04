@@ -28,7 +28,9 @@
   keep a standby off every timeline a later failover creates. A restore that has not promoted
   is refused, not stripped, when the agent would start it in standby mode with its stop target
   set (a pod restart mid-replay, a start without the lease, `/v1/restart`): re-run the restore,
-  or remove `recovery.signal` to replay past the target as a standby. `recovery_target*`
+  or remove `recovery.signal` to replay past the target as a standby. A restore interrupted
+  on the lease holder stays down until then; a `pgbackrest.bootstrap` restore re-runs only on an
+  empty volume. `recovery_target*`
   settings made with `ALTER SYSTEM` are removed too.
   Takes effect with the pg-ha image that carries it (`ha.image.tag`).
 

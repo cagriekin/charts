@@ -2876,7 +2876,9 @@ itself (#406). A restore that has not promoted keeps `recovery.signal`; when the
 start it in standby mode with its stop target still set (a pod restart mid-replay, a start on a
 pod that does not hold the lease, `/v1/restart`), it refuses the start and logs why, since
 stripping the target would replay past it and keeping it would let a standby promote itself.
-Re-run the restore, or remove `recovery.signal` to replay past the target as a standby. Any
+Re-run the restore, or remove `recovery.signal` to replay past the target as a standby. This
+includes a restore interrupted mid-replay on the lease holder, which stays down until then; a
+`pgbackrest.bootstrap` restore re-runs only on an empty volume (delete its PVC). Any
 `recovery_target*` setting made with `ALTER SYSTEM` is removed before every start that is not a
 restore's own.
 

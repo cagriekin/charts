@@ -103,6 +103,7 @@ func TestHasStopTarget(t *testing.T) {
 		{"recovery_target_lsn '0/3000000'\n", true},
 		{"recovery_target_action = 'promote'\nrecovery_target_timeline = 'latest'\nrecovery_target_inclusive = off\n", false},
 		{"# recovery_target_time = 'x'\nrestore_command = 'x'\n", false},
+		{"recovery_target_lsn = ''\nrecovery_target_time=''\n", false},
 	} {
 		p := filepath.Join(dir, "postgresql.auto.conf")
 		if err := os.WriteFile(p, []byte(tc.conf), 0o600); err != nil {
