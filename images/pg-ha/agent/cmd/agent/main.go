@@ -230,10 +230,11 @@ type agent struct {
 	// that is briefly down -- looks identical for a tick or two, so the signal has to persist.
 	standbyNoReceiverTicks int
 
-	// standbyStartPending is set when a StartLocal started standby-state data and cleared once the
-	// node is observed serving SQL. Reaching StartLocal again with it still set means the
-	// postmaster that start launched exited before it ever served: standbyStartFailures counts
-	// those in a row and feeds reconcile.Observation.StandbyUnstartable.
+	// standbyStartPending is set by startStandby (every start of standby-state data: boot,
+	// StartLocal, BootstrapClone, a rejoin, a re-clone). observeStandbyStartFailures clears it when
+	// the node serves SQL, or counts it into standbyStartFailures once the postmaster that start
+	// launched is observed dead without having served. The count feeds
+	// reconcile.Observation.StandbyUnstartable.
 	standbyStartPending  bool
 	standbyStartFailures int
 
@@ -819,7 +820,7 @@ func (a *agent) boot(ctx context.Context) error {
 		if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 			return err
 		}
-		return a.startPostgres(ctx)
+		return a.startStandby(ctx)
 	}
 	a.log.Info("boot: on-disk primary state; deferring start until reconcile confirms holdership + highwater", "state", cd.State)
 	return nil
@@ -2269,7 +2270,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		// Safe for the stickiness logic in cascadeFollowTarget: it only honours a latched
 		// upstream that is not the leader, and this one always is.
 		a.latchFollow(dec.Target)
-		return a.startPostgres(ctx)
+		return a.startStandby(ctx)
 
 	case reconcile.ReleaseLease:
 		// Step down: demote/stop the local writer FIRST, then release the Lease so a
@@ -2473,15 +2474,12 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 				if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 					return err
 				}
-				// Decide routes StartLocal only for a dead postmaster (a live one that is not yet
-				// SQL-ready waits), so arriving here with the previous standby start still pending
-				// means that postmaster exited without ever serving.
-				if a.standbyStartPending {
-					a.standbyStartFailures++
-				}
-				a.standbyStartPending = true
 			}
-			if err := a.startPostgres(ctx); err != nil {
+			start := a.startPostgres
+			if !primaryState {
+				start = a.startStandby
+			}
+			if err := start(ctx); err != nil {
 				return err
 			}
 			if primaryState {
@@ -3828,6 +3826,14 @@ func (a *agent) verifyTLSActive(ctx context.Context) {
 	}
 }
 
+// startStandby starts standby-state data and marks the start pending, so a postmaster that exits
+// before it serves counts toward StandbyUnstartable whichever path launched it (#404 review).
+// Marked before the start: a start that fails outright is a failed start too.
+func (a *agent) startStandby(ctx context.Context) error {
+	a.standbyStartPending = true
+	return a.startPostgres(ctx)
+}
+
 // startPostgres starts the supervised postmaster and re-arms the TLS check (#395). /readyz
 // serves the #335 verdict, and a new postmaster can load a different `ssl` than the one the
 // throttled check last saw: without the re-arm, a restart into plaintext stayed Ready for up to
@@ -4586,7 +4592,10 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// Zeroing here means one rejoin per stall, and a genuine re-stall has to re-earn its ticks.
 	a.standbyNoReceiverTicks = 0
 	a.standbyLastProgressLSN = pg.LSN{}
-	a.standbyStartPending, a.standbyStartFailures = false, 0
+	// The standby start accounting is NOT reset here (#404 review). A rejoin onto data that
+	// diverged on the same timeline number rewinds nothing, succeeds, and the start PANICs again;
+	// zeroing the count on every attempt kept StandbyUnstartable from ever rising, so the node
+	// rejoined forever. A rejoin that re-clones resets it in beginClone.
 	// Invariant 9: never rewind/reclone onto a different cluster. Checked before the
 	// demote so a healthy node is not stopped for a doomed rejoin.
 	if err := a.assertSameCluster(ctx, target); err != nil {
@@ -4709,7 +4718,7 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// dec.Target after its own clone. It also re-arms observeStandbyStall, which requires a
 	// non-empty latch, so a standby that stalls right after a rejoin can escalate again.
 	a.latchFollow(target)
-	return a.startPostgres(ctx)
+	return a.startStandby(ctx)
 }
 
 // standbyStartFailureLimit is how many consecutive standby starts may exit before serving before
@@ -4729,11 +4738,18 @@ func (a *agent) unstartableRecloneMarker() string {
 // A node observed serving SQL proves its data directory starts: the pending start, the failure
 // count and the spent marker all clear, so a later, unrelated incident can re-clone once again.
 func (a *agent) observeStandbyStartFailures(o *reconcile.Observation) {
-	if o.Local.Running {
+	switch {
+	case o.Local.Running:
 		a.standbyStartPending, a.standbyStartFailures = false, 0
 		if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
 			a.log.Warn("clear the unstartable re-clone marker", "path", a.unstartableRecloneMarker(), "err", err)
 		}
+	case a.standbyStartPending && !o.LocalProcessAlive:
+		// Counted here, when the exit is observed, not when the next start is chosen (#404
+		// review): otherwise the limit is only reached by the start after it, one start too many.
+		// A postmaster that is still alive (replaying, not yet SQL-ready) stays pending.
+		a.standbyStartPending = false
+		a.standbyStartFailures++
 	}
 	o.StandbyUnstartable = a.standbyStartFailures >= standbyStartFailureLimit
 	if o.StandbyUnstartable {
@@ -4792,7 +4808,7 @@ func isHex(s string) bool {
 	return true
 }
 
-// recloneUnstartable re-clones standby-state data that keeps failing to start (VIBEC-991 shape:
+// recloneUnstartable re-clones standby-state data that keeps failing to start (#404 shape:
 // diverged on the same timeline number, so pg_rewind sees nothing to rewind). It skips pg_rewind and
 // goes straight to ReclonePreserving, which keeps the old directory if the clone fails.
 func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
@@ -4830,7 +4846,7 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 		a.log.Warn("ensure dbname in primary_conninfo", "err", err)
 	}
 	a.latchFollow(target)
-	return a.startPostgres(ctx)
+	return a.startStandby(ctx)
 }
 
 // newMechanism builds the replication mechanics (#287, #294).

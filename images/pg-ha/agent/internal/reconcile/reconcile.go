@@ -561,6 +561,24 @@ func Decide(o Observation) Decision {
 		return d(Wait, "", "empty data, no reachable primary to clone from yet; wait (never initdb as a non-holder)")
 
 	default: // has data, not running
+		// Ahead of the older-timeline rejoin (#404 review). Data that diverged on the same timeline
+		// number can still read an OLDER checkpoint timeline than the leader (the control file
+		// lags its own promotion), so it lands in RejoinForward; pg_rewind finds nothing to rewind,
+		// succeeds, and the start PANICs again -- every tick, forever, since a successful rewind
+		// also clears the rewind-failure escalation. Repeated failed starts are the evidence that
+		// rejoining does not converge. Once the re-clone is spent, the older-timeline rejoin runs
+		// as before.
+		//
+		// The lease holder only, for BootstrapClone's reason: a read-write node that is not the
+		// leader is an old primary about to be fenced. And only when the leader's timeline is
+		// known and not behind ours: an ex-primary that StartRecovery started read-only on a
+		// NEWER timeline also reads InRecovery once archive recovery has begun, and a successful
+		// re-clone deletes the old copy -- that would discard its history.
+		if o.StandbyUnstartable && o.Local.InRecovery && !o.UnstartableRecloneSpent {
+			if p := primaryNamed(o, o.LeaderIdentity); p != nil && o.Local.TimelineOK && p.TimelineOK && o.Local.Timeline <= p.Timeline && o.LocalWALTimeline <= p.Timeline {
+				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline, or unreadable); re-clone from the lease holder (the old copy is kept only if the clone fails)")
+			}
+		}
 		if newer != nil {
 			return d(RejoinForward, newer.Name, "has data on an older timeline; rejoin forward, then follow")
 		}
@@ -588,18 +606,8 @@ func Decide(o Observation) Decision {
 			}
 			return d(Wait, "", "stopped primary-state data, no leader yet; wait to acquire the lease (with no holder there is no election to be observable for, and starting read-only would only delay resuming read-write)")
 		}
-		if o.StandbyUnstartable {
-			if o.UnstartableRecloneSpent {
-				return d(StartLocal, "", "standby-state data keeps failing to start and was already re-cloned once for it; starting again -- the cause is not the data directory, operator action needed")
-			}
-			// The lease holder only, for BootstrapClone's reason: a read-write node that is not
-			// the leader is an old primary about to be fenced. And only when the leader's timeline
-			// is known and not behind ours: an ex-primary that StartRecovery started read-only on
-			// a NEWER timeline also reads InRecovery once archive recovery has begun, and a
-			// successful re-clone deletes the old copy -- that would discard its history.
-			if p := primaryNamed(o, o.LeaderIdentity); p != nil && o.Local.TimelineOK && p.TimelineOK && o.Local.Timeline <= p.Timeline && o.LocalWALTimeline <= p.Timeline {
-				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline, or unreadable); re-clone from the lease holder (the old copy is kept only if the clone fails)")
-			}
+		if o.StandbyUnstartable && o.UnstartableRecloneSpent {
+			return d(StartLocal, "", "standby-state data keeps failing to start and was already re-cloned once for it; starting again -- the cause is not the data directory, operator action needed")
 		}
 		return d(StartLocal, "", "standby-state data, stopped: start as a standby")
 	}

@@ -846,6 +846,31 @@ func TestDecideReclonesAStandbyThatKeepsFailingToStart(t *testing.T) {
 	}
 }
 
+// #404 review: after a dual promotion the losing standby's control file can still read the OLD
+// timeline while the leader is on the new one, so it has a newer peer. Rejoining it rewinds
+// nothing and the start PANICs again; once its starts keep failing, the re-clone must win over
+// the older-timeline rejoin. With the re-clone spent, the rejoin runs as before.
+func TestDecideReclonesAnUnstartableStandbyAheadOfTheOlderTimelineRejoin(t *testing.T) {
+	o := Observation{
+		LeaderIdentity:     "pg-0",
+		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
+		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 4, TimelineOK: true}},
+		StandbyUnstartable: true,
+		LocalWALTimeline:   4,
+	}
+	if d := Decide(o); d.Action != RecloneLocal || d.Target != "pg-0" {
+		t.Fatalf("got %v %q (%s), want RecloneLocal pg-0", d.Action, d.Target, d.Reason)
+	}
+	o.UnstartableRecloneSpent = true
+	if d := Decide(o); d.Action != RejoinForward {
+		t.Fatalf("got %v (%s), want RejoinForward once the re-clone is spent", d.Action, d.Reason)
+	}
+	o.UnstartableRecloneSpent, o.StandbyUnstartable = false, false
+	if d := Decide(o); d.Action != RejoinForward {
+		t.Fatalf("got %v (%s), want RejoinForward without repeated failed starts", d.Action, d.Reason)
+	}
+}
+
 // Without the repeated failure the ordinary start stands: one failed start is a crash, a restart,
 // a full disk -- not evidence that the data directory is beyond use.
 func TestDecideStartsAStoppedStandbyThatIsNotKnownUnstartable(t *testing.T) {
