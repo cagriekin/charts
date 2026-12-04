@@ -5691,6 +5691,61 @@ func TestServingNeverProvesTheStandby(t *testing.T) {
 	}
 }
 
+// #404 review: every clone drops the proof as it starts, so a copy that completes but is kept
+// after a failed Follow step, or one from a node that does not hold the lease, never inherits the
+// replaced data's proof.
+func TestEveryCloneDropsTheProof(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
+	a.proveClonedData("pg-0")
+	if !a.hasStandbyProof() {
+		t.Fatal("setup: a holder clone must prove the data")
+	}
+	a.beginClone()
+	if a.hasStandbyProof() {
+		t.Fatal("a clone that is starting must drop the proof")
+	}
+}
+
+// #404 review: once the one automatic re-clone is spent and failed (PGDATA renamed aside and
+// wiped), the BootstrapClone retries into the empty directory keep the count, so the gauge pages
+// instead of reading 0 through an unbounded run of failing base backups. The re-clone itself
+// still zeroes it.
+func TestAFailedRecloneKeepsTheEpisodeOpenAcrossBootstrapClones(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
+	a.setStandbyStartFailures(standbyStartFailureLimit)
+	if err := os.WriteFile(a.unstartableRecloneMarker(), []byte("spent\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.beginClone()
+	if a.standbyStartFailures != standbyStartFailureLimit {
+		t.Fatalf("a clone after the spent re-clone must keep the count, got %d", a.standbyStartFailures)
+	}
+	a.recloningUnstartable = true
+	a.beginClone()
+	a.recloningUnstartable = false
+	if a.standbyStartFailures != 0 {
+		t.Fatalf("the re-clone itself must zero the count, got %d", a.standbyStartFailures)
+	}
+}
+
+// #404 review: a successful pg_rewind onto a node that does not hold the lease copies that node's
+// history, so the proof is dropped, as for a clone from a non-holder; onto the holder it is kept.
+func TestARewindOntoANonHolderDropsTheProof(t *testing.T) {
+	for _, c := range []struct {
+		target string
+		want   bool
+	}{{"pg-1", true}, {"pg-2", false}} {
+		a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
+		a.dcs = &fakeDCS{holder: "pg-1"}
+		a.mech = &rewindStubMech{rejoinErrs: []error{nil}}
+		a.proveClonedData("pg-1")
+		_ = a.rejoinOnto(context.Background(), c.target)
+		if got := a.hasStandbyProof(); got != c.want {
+			t.Fatalf("rewind onto %s: proof = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
+
 // #404 review: a failed revocation after a clone from a non-holder is retried, and the data reads
 // as unproven until it lands; it was only logged, so the replaced data's proof covered the copy.
 func TestANonHolderCloneRevokeFailureRetries(t *testing.T) {

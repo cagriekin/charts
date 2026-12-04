@@ -242,6 +242,7 @@ func (a *agent) runIntent(parent context.Context, req intentRequest) error {
 			return err
 		}
 		a.dropRestoreRecord("the data directory was discarded for a rebuild")
+		a.dropStandbyProof("the data directory was discarded for a rebuild")
 		a.log.Warn("control: discarded the data directory; the reconcile loop will re-clone from the lease holder",
 			"pgdata", a.cfg.PGDATA)
 		return nil

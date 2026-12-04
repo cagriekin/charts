@@ -182,7 +182,8 @@ type Observation struct {
 	// The agent requires it to persist so a routine reconnect blip does not trip it.
 	StandbyStalled bool
 	// StandbyUnstartable is set by the agent (stateful, like StandbyStalled) when standby-state
-	// data has been started repeatedly and the postmaster exited each time before it ever served.
+	// data has been started repeatedly and each start failed with a recovery-specific error before
+	// it had served for the agent's proof window.
 	//
 	// It catches a standby whose history diverged on the SAME timeline number: two nodes promoted
 	// from one timeline at one LSN, so both wrote the same next timeline. Archive recovery then
@@ -200,12 +201,13 @@ type Observation struct {
 	// timeline peer no longer defers the re-clone (#404 review).
 	UnstartableRejoinTried bool
 	// LocalStandbyUnproven: this volume has no proof that its data is a standby of the cluster's
-	// history -- no completed clone from a primary, and no start that streamed from its upstream
-	// since primary-state data was last started read-only or rejoined (#404 review). An old
-	// primary's control file can read "in archive recovery" once such a start found its
+	// history: the agent records that proof only for a completed clone from the lease holder, and
+	// drops it whenever the data is replaced, started read-only as primary-state data, rejoined or
+	// rewound onto a non-holder, or promoted (#404 review). Serving and streaming never prove it.
+	// An old primary's control file can read "in archive recovery" once such a start found its
 	// checkpoint, so InRecovery alone does not tell it from a standby; RecloneLocal refuses it.
-	// Unproven is the default, so a volume an earlier agent version demoted is never re-cloned
-	// before it proves itself.
+	// Unproven is the default, so a volume cloned or demoted by an earlier agent version is never
+	// re-cloned automatically.
 	LocalStandbyUnproven bool
 	// LocalWALTimeline is the highest timeline named by a file in the local pg_wal (a .history
 	// file or a segment), read only for a stopped standby the agent flags StandbyUnstartable. The

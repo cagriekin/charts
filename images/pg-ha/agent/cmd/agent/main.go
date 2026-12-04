@@ -194,6 +194,10 @@ type agent struct {
 	// times, then pay for the expensive one that always works.
 	rewindFailures      int
 	rewindFailureTarget string
+	// rewindNotRunLogged latches the Error log for a rejoin that keeps failing before pg_rewind
+	// runs (ErrRewindNotRun), which the streak above deliberately does not count (#404 review).
+	// Cleared by any rewind that ran.
+	rewindNotRunLogged bool
 	// followUpstream is the upstream this standby is currently configured to follow, so
 	// the Follow action (write primary_conninfo + standby.signal, then SIGHUP) runs only
 	// when the upstream actually changes, not every tick. Reset on any non-Follow action
@@ -277,6 +281,9 @@ type agent struct {
 	// spent for this incarnation, so the node goes back to starting postgres instead of retrying
 	// a refused re-clone every tick (#404 review). Cleared with the count.
 	recloneRefusals int
+	// recloningUnstartable: the clone now starting is the automatic re-clone itself, so beginClone
+	// zeroes the count although the one-shot marker was just written (#404 review).
+	recloningUnstartable bool
 
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
@@ -2624,9 +2631,11 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			// Belt and braces: never initdb over anything. The shell function refuses too.
 			return nil
 		}
-		// A fresh cluster on this volume: failure accounting and the re-clone marker left beside
-		// PGDATA described data that no longer exists (#404 review).
+		// A fresh cluster on this volume: failure accounting, the re-clone marker and the standby
+		// proof left beside PGDATA described data that no longer exists (#404 review). The new
+		// cluster is a primary, never a proven standby.
 		a.setStandbyStartFailures(0)
+		a.dropStandbyProof("initdb is creating a new cluster")
 		if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
 			a.log.Warn("clear the unstartable re-clone marker before initdb", "path", a.unstartableRecloneMarker(), "err", err)
 		}
@@ -2963,12 +2972,23 @@ func (a *agent) beginClone() {
 	// RecloneLocal) passes here: failed starts of the data being replaced say nothing about the
 	// fresh copy, so they must not carry over and re-clone it after a single failure.
 	a.standbyStartPending, a.standbyServingSince = false, time.Time{}
-	a.setStandbyStartFailures(0)
+	// Except after the one automatic re-clone failed (#404 review): ReclonePreserving renamed the
+	// data aside and discardTornClone wiped the partial copy, so every later tick is a
+	// BootstrapClone into the empty directory. Zeroing the count there would hold the gauge at 0
+	// through an unbounded run of failing base backups. The re-clone marker is cleared only once a
+	// start serves, so while it is present the episode is still open and the count stays.
+	if a.recloningUnstartable || !a.unstartableRecloneSpentOnDisk() {
+		a.setStandbyStartFailures(0)
+	}
 	// Published now, not after act: a re-clone blocks act for the whole base backup, and the
 	// gauge left at 1 would page "no re-clone running" while one is (#404 review).
 	a.publishStandbyUnstartable()
-	// The standby proof is left as it is: a clone that fails before PGDATA moves keeps the old
-	// data, whose proof (or lack of it) still describes it. A completed clone records it.
+	// The proof is dropped at the start of every clone (#404 review): whatever happens next --
+	// PGDATA renamed aside, a copy that completes but whose Follow step fails and is kept, a copy
+	// from a node that does not hold the lease -- the old proof no longer describes the data. A
+	// clone that fails before PGDATA moves leaves the old data unproven, the side that never
+	// deletes it. Only proveClonedData, after a completed holder clone, records it again.
+	a.dropStandbyProof("a clone is starting")
 	if err := os.WriteFile(a.cloneMarkerPath(), []byte(a.cfg.PodName+"\n"), 0o600); err != nil {
 		a.log.Warn("write the clone-in-progress marker; an interrupted clone will need a manual PVC delete", "err", err)
 	}
@@ -4707,6 +4727,9 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// positive-evidence rule as every other proven-stop site.
 	a.clearServingRWForPlannedStepDown()
 	rewindErr := a.beatDuring(func() error { return a.mech.RejoinForceRewind(ctx, a.peerMechConn(target)) })
+	if !errors.Is(rewindErr, mechanism.ErrRewindNotRun) {
+		a.rewindNotRunLogged = false
+	}
 	// The rejoin that defers a #404 re-clone counts only once pg_rewind actually ran against
 	// the target (#404 review): a failure before it was invoked (ErrRewindNotRun) or an
 	// unreachable target is no evidence that rewinding does not converge.
@@ -4748,7 +4771,12 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 		if errors.Is(err, mechanism.ErrRewindNotRun) {
 			// pg_rewind never ran (#404 review): the failure is local preparation (moving
 			// standby.signal aside, the config check), which ReclonePreserving's rename of PGDATA
-			// would hit the same way, so it is retried without advancing the streak.
+			// would hit the same way, so it is retried without advancing the streak. Logged at
+			// Error once per streak so a node stuck here is not visible only as a counter.
+			if !a.rewindNotRunLogged {
+				a.log.Error("rejoin cannot prepare pg_rewind; retrying every tick, operator action may be needed", "target", target, "err", err)
+				a.rewindNotRunLogged = true
+			}
 			return err
 		}
 		if !errors.Is(err, mechanism.ErrRewindDiverged) {
@@ -4805,6 +4833,14 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 		// skip a peer holding more WAL and promote anyway -- data loss with no restore in
 		// flight. Only the node that still carries the restored history keeps the claim.
 		a.dropRestoreRecord("the data directory was rewound onto " + target)
+		// Rewound onto a node that does not hold the lease: the data now carries that node's
+		// history, which may itself be rewound away, so the proof no longer holds -- the same rule
+		// proveClonedData applies to a clone from a non-holder (#404 review). A rewind onto the
+		// holder keeps whatever proof the data had: it only replaced divergent blocks with the
+		// holder's.
+		if holder := a.dcs.Leader(); target != holder {
+			a.dropStandbyProof("the data directory was rewound onto " + target + ", not the lease holder " + holder)
+		}
 	}
 	// #308: same dbname patch as BootstrapClone/Follow. Native writes primary_conninfo into
 	// its OWN fragment (with dbname, via Conn.conninfo()), so this only ever matters for a
@@ -4964,8 +5000,13 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 //
 // A node serving again is not stuck: the gauge drops at once rather than after standbyServeProof,
 // which only governs when the count itself is cleared (#404 review).
+//
+// A start still in progress (pending, postmaster alive) is not stuck either: after a rejoin that
+// keeps the count, replaying a large backlog can outlast the rule's for: window, and paging
+// "operator action needed" for a node that is recovering is a false alarm (#404 review).
 func (a *agent) publishStandbyUnstartable() {
-	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit && a.standbyServingSince.IsZero())
+	starting := a.standbyStartPending && a.sup.Running()
+	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit && a.standbyServingSince.IsZero() && !starting)
 }
 
 // standbyServeProof is how long a start must keep serving before it counts as good.
@@ -5048,6 +5089,23 @@ func (a *agent) revokeStandbyProof() error {
 	return nil
 }
 
+// dropStandbyProof revokes the proof where the caller cannot stop on a failure (the data was
+// already replaced or rewound): a failed removal is retried by hasStandbyProof, which reads the
+// data as unproven until it lands (#404 review).
+func (a *agent) dropStandbyProof(why string) {
+	if err := a.revokeStandbyProof(); err != nil {
+		a.standbyProofRevokePending = true
+		a.log.Warn("revoke the standby proof; retrying, the data reads as unproven meanwhile", "why", why, "err", err)
+	}
+}
+
+// unstartableRecloneSpentOnDisk reports whether the one-shot re-clone marker is present.
+// Unreadable counts as present, matching the fail-closed read in observeUnstartableReclone.
+func (a *agent) unstartableRecloneSpentOnDisk() bool {
+	_, err := os.Stat(a.unstartableRecloneMarker())
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 // hasStandbyProof reads the proof. Unreadable counts as absent: the side that never deletes. A
 // revocation that failed at promotion reads as unproven until a retry lands (#404 review).
 func (a *agent) hasStandbyProof() bool {
@@ -5057,8 +5115,8 @@ func (a *agent) hasStandbyProof() bool {
 		}
 		a.standbyProofRevokePending = false
 	}
-	_, err := os.Stat(a.standbyProofPath())
-	return err == nil
+	fi, err := os.Stat(a.standbyProofPath())
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // proveClonedData records the proof for a clone that completed from the lease holder: a fresh copy
@@ -5068,12 +5126,7 @@ func (a *agent) hasStandbyProof() bool {
 // re-clone until a clone from the holder replaces it.
 func (a *agent) proveClonedData(source string) {
 	if holder := a.dcs.Leader(); source != holder {
-		if err := a.revokeStandbyProof(); err != nil {
-			// The proof left on disk describes the replaced data, not this copy: hasStandbyProof
-			// reads the data as unproven and retries until the revocation lands (#404 review).
-			a.standbyProofRevokePending = true
-			a.log.Warn("revoke the standby proof after a clone from a node that does not hold the lease; retrying", "source", source, "holder", holder, "err", err)
-		}
+		a.dropStandbyProof("the clone came from " + source + ", not the lease holder " + holder)
 		return
 	}
 	a.standbyProofRevokePending = false
@@ -5284,15 +5337,14 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 		a.recloneRefusals++
 		return fmt.Errorf("record the unstartable re-clone at %s: %w", a.unstartableRecloneMarker(), err)
 	}
-	// Only once the clone is certain to run: a refused re-clone leaves the follow latch, and the
-	// slot cleanup it drives, as they were (#404 review).
-	a.followUpstream = ""
 	a.unstartableMarkerCleared = false
 	// A rewind-failure streak against the old data says nothing about the fresh copy; carried
 	// over, it could escalate the next ordinary rewind straight to a second full re-clone.
 	a.rewindFailures, a.rewindFailureTarget = 0, ""
 	a.log.Warn("standby-state data keeps failing to start; re-cloning from the lease holder", "target", target, "pgdata", a.cfg.PGDATA)
+	a.recloningUnstartable = true
 	a.beginClone()
+	a.recloningUnstartable = false
 	if err := a.beatDuring(func() error { return a.mech.ReclonePreserving(ctx, a.peerMechConn(target)) }); err != nil {
 		a.discardTornClone(ctx)
 		return err
