@@ -1,52 +1,5 @@
 # pg chart changelog
 
-## Unreleased
-
-### Fixed
-
-- **A PITR restore's recovery target no longer makes standbys promote themselves (#406).**
-  pgBackRest writes `recovery_target_*` into `postgresql.auto.conf`, and nothing removed it
-  after the restore promoted. `pg_basebackup` copies that file to every clone, and PostgreSQL
-  honours the target in standby mode too, so a standby cloned from the restored primary stopped
-  at its first newer commit and promoted itself, leaving a second writer and a standby that
-  could not rewind or stream afterwards. The agent now removes every `recovery_target*` setting
-  before each PostgreSQL start unless a restore is still in flight: `recovery.signal` with a
-  `backup_label` that is not the agent's own clone (which now carries its own label) or rewind,
-  or `pg_control` in recovery on a volume that still carries a restore claim (an unadopted
-  pgBackRest restore record, or a marker the agent leaves beside PGDATA when it keeps the target
-  of a restore staged with another tool). A restore staged from a plain `pg_basebackup` backup
-  carries the same label as a clone made by an earlier agent, so when it has a stop target the
-  start is refused with a message naming both fixes: create `pg-ha-staged-restore` beside PGDATA
-  to keep the target, or remove the `recovery_target` settings to clear it; without a stop target
-  (a restore to the end of the archive) it starts as is. The same refusal applies to
-  `recovery.signal` and a target on data `pg_control` says was a primary, with no label and no
-  restore record: a restore staged from a cold copy or storage snapshot looks exactly like the
-  leftover of a restore that promoted (create the marker to keep the target, or remove
-  `recovery.signal` to clear it). Known limitation: a restore staged with no label and no
-  restore record either in standby mode (`standby.signal` and a target, no `recovery.signal`) or
-  from a standby's cold copy or snapshot looks exactly like a standby that inherited a target, so
-  its target is removed; create `pg-ha-staged-restore` before its first start to keep it. A clone
-  or rewind drops the claim. PostgreSQL ignores `recovery.signal` beside `standby.signal` and
-  leaves it behind when it promotes, so every standby-mode start removes it first; any node seen
-  running out of recovery drops it and the marker and resets the target with `ALTER SYSTEM RESET`
-  (also while the agent is paused: none of it changes the running server), so a restart cannot
-  re-enter the old target and copies taken from the primary, under any label, no longer inherit
-  either. A rewind that failed or was killed before `pg_rewind` ran, or that could not reach its
-  source, puts back the `recovery.signal` it moved aside; once `pg_rewind` may have touched the
-  directory, it stays out.
-  A `recovery.signal` with no stop target on primary data with no label and no restore record is
-  treated as such a leftover too, once `postgres -C` shows no stop target in the effective
-  configuration; a target set in `postgresql.conf` or an included file refuses the start instead.
-  No file is edited while PostgreSQL is running, so a standby already running with an inherited
-  target keeps it until its next start.
-  **Upgrade note:** a primary that already carries the leftover of a restore promoted in standby
-  mode (`recovery.signal` and a stop target, no restore record) is refused on its first start with
-  the new image, with the fix in the log; remove `recovery.signal` from it before the rollout. A start refused over these files is retried by the
-  agent's reconcile loop with the same message instead of crash-looping the container. Each
-  removal is logged. `restore_command` stays; `recovery_target_timeline` is removed with the
-  rest. Targets set in `postgresql.conf` or `conf.d` are never edited. Takes effect with the pg-ha
-  image that carries the fix; `ha.image.tag` moves to it in the image release.
-
 ## 2.9.0 - 2026-11-29
 
 ### Added

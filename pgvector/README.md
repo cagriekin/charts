@@ -1165,6 +1165,15 @@ A target always implies `--target-action=promote`: PostgreSQL's default
 `recovery_target_action` is `pause`, which would leave the cluster in recovery, never
 accepting connections.
 
+pgBackRest writes the target to `postgresql.auto.conf`, where pg_basebackup would copy it to
+every clone. The failover agent applies the target only to the
+restore's own start: `recovery.signal` without `standby.signal`, which is how the restored
+primary on the lease holder comes up. Before every other start, standby (`standby.signal`) or
+primary (no signal), the agent removes the `recovery_target*` settings, so a clone or a demoted
+restored primary follows the cluster instead of stopping at the past target and promoting
+itself (#406). A restored data directory started on a pod that does not hold the lease
+therefore replays as a standby and loses its target: restart the restore on the lease holder.
+
 `mode: job` renders a bare Job instead, for passing an arbitrary target inline without
 touching the release (useful when the values live in Git and you cannot wait for a commit):
 
@@ -1189,29 +1198,6 @@ primary: 2), re-cloning...`) and re-clones from the restored primary with
 operator action. This is verified end to end by `make -C pg test-pgbackrest-restore-ha`,
 which restores a primary out from under a live standby and asserts the pair comes back
 streaming.
-
-In agent mode a restore's `recovery_target_*` settings stay in the restored primary's
-`postgresql.auto.conf`, and a clone copies that file. The agent removes them, and a leftover
-`recovery.signal`, before every start that is not the restore itself, so a standby cloned
-from the restored primary streams instead of stopping and promoting at the old target (#406).
-A running server out of recovery also resets them with `ALTER SYSTEM RESET`, paused or not (none
-of it changes the running server), so later copies under any label start clean.
-
-The agent keeps a target only for a restore it can prove is still in flight: a `backup_label`
-that is not its own clone's or pg_rewind's, an unadopted restore record from the chart's restore
-Job, or the staged-restore marker. For a restore staged by hand from a cold copy or storage
-snapshot, with no label, create the marker beside PGDATA before the first start:
-
-```bash
-kubectl exec my-postgres-pg-0 -c postgresql -- touch /var/lib/postgresql/data/pg-ha-staged-restore
-```
-
-Where the files cannot tell a staged restore from a leftover -- `recovery.signal` and a stop
-target on primary data with no label and no record, or pg_basebackup's default label beside a
-stop target -- the start is refused, and the log names both fixes: create the marker to keep the
-target, or remove `recovery.signal` (or the `recovery_target` settings) to clear it. A restore
-staged in standby mode, or from a standby's copy, with no label and no record, loses its target
-unless the marker is there.
 
 Only if a standby *does* get stuck on the old timeline, force a fresh clone by hand. Scale it
 away **before** deleting its PVC: deleting the PVC while its pod still exists leaves it

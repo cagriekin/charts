@@ -26,7 +26,8 @@ var recoveryTargetRe = regexp.MustCompile(`(?i)^[ \t]*(recovery_target(?:_[a-z]+
 // creates, and the default ('latest') is what a streaming standby in this cluster needs.
 //
 // The caller runs with the postmaster stopped, the same rule as RemoveRecoveryConfig: PostgreSQL
-// rewrites this file wholesale on ALTER SYSTEM. A missing file has nothing to remove.
+// rewrites this file wholesale on ALTER SYSTEM. A missing file has nothing to remove. Which starts
+// keep the settings is the caller's rule (#406): only the targeted restore's own start.
 func RemoveRecoveryTargets(confPath string) ([]string, error) {
 	fi, err := os.Stat(confPath)
 	if os.IsNotExist(err) {
@@ -61,38 +62,4 @@ func RemoveRecoveryTargets(confPath string) ([]string, error) {
 		return nil, fmt.Errorf("write %s: %w", confPath, err)
 	}
 	return removed, nil
-}
-
-// RecoveryTargets returns the recovery_target* settings postgresql.auto.conf carries, lowercased,
-// once each, without changing the file (#406 review). A missing file carries none.
-func RecoveryTargets(confPath string) ([]string, error) {
-	data, err := os.ReadFile(confPath)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", confPath, err)
-	}
-	var names []string
-	for _, ln := range strings.Split(string(data), "\n") {
-		if m := recoveryTargetRe.FindStringSubmatch(ln); m != nil {
-			name := strings.ToLower(m[1])
-			if !slices.Contains(names, name) {
-				names = append(names, name)
-			}
-		}
-	}
-	return names, nil
-}
-
-// HasStopTarget reports whether names (from RecoveryTargets) include a setting that stops
-// recovery at a point. recovery_target_action, _inclusive and _timeline only qualify one.
-func HasStopTarget(names []string) bool {
-	for _, n := range names {
-		switch n {
-		case "recovery_target", "recovery_target_lsn", "recovery_target_name", "recovery_target_time", "recovery_target_xid":
-			return true
-		}
-	}
-	return false
 }

@@ -915,7 +915,6 @@ func TestEveryProberQueryDisablesTheStartupFile(t *testing.T) {
 		"CreatePhysicalSlot":          func(p *Prober) { p.CreatePhysicalSlot(ctx, ci, "pg_ha_pg_1") },
 		"DropPhysicalSlotIfInactive":  func(p *Prober) { p.DropPhysicalSlotIfInactive(ctx, ci, "pg_ha_pg_1") },
 		"SetSynchronizedStandbySlots": func(p *Prober) { p.SetSynchronizedStandbySlots(ctx, ci, []string{"pg_ha_pg_1"}) },
-		"ResetRecoveryTargets":        func(p *Prober) { p.ResetRecoveryTargets(ctx, ci, []string{"recovery_target_time"}) },
 		"SSLActive":                   func(p *Prober) { p.SSLActive(ctx, ci) },
 		"Probe":                       func(p *Prober) { p.Probe(ctx, ci) },
 	} {
@@ -1114,23 +1113,5 @@ func TestProbeClassifiesAHeldSessionAsPlainUnreachable(t *testing.T) {
 	ns := p.Probe(context.Background(), ConnInfo{Host: "pg-1"})
 	if ns.Reachable || ns.Saturated || ns.ConnRefused {
 		t.Errorf("held session must read as plain unreachable: %+v", ns)
-	}
-}
-
-// #406 review: names are interpolated into ALTER SYSTEM RESET, so anything not shaped like a
-// recovery_target* setting is refused before a statement is sent; each reset is its own statement.
-func TestResetRecoveryTargets(t *testing.T) {
-	ex := &spySlotExec{}
-	p := execProber(ex)
-	if err := p.ResetRecoveryTargets(context.Background(), ConnInfo{Host: "x"}, []string{"recovery_target_time", "recovery_target_action"}); err != nil {
-		t.Fatalf("err = %v", err)
-	}
-	if len(ex.calls) != 2 || ex.calls[0] != "ALTER SYSTEM RESET recovery_target_time;" || ex.calls[1] != "ALTER SYSTEM RESET recovery_target_action;" {
-		t.Fatalf("calls = %v", ex.calls)
-	}
-	ex = &spySlotExec{}
-	p = execProber(ex)
-	if err := p.ResetRecoveryTargets(context.Background(), ConnInfo{Host: "x"}, []string{"recovery_target_time", "work_mem; DROP TABLE x"}); err == nil || len(ex.calls) != 0 {
-		t.Fatalf("err = %v, calls = %v: a bad name must refuse before any statement", err, ex.calls)
 	}
 }

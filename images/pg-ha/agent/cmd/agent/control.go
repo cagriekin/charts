@@ -12,10 +12,8 @@ import (
 
 	"github.com/cagriekin/pg-ha-agent/internal/control"
 	"github.com/cagriekin/pg-ha-agent/internal/k8s"
-	"github.com/cagriekin/pg-ha-agent/internal/mechanism"
 	"github.com/cagriekin/pg-ha-agent/internal/pg"
 	"github.com/cagriekin/pg-ha-agent/internal/pgbackrest"
-	"github.com/cagriekin/pg-ha-agent/internal/pgconf"
 	"github.com/cagriekin/pg-ha-agent/internal/process"
 	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
 )
@@ -285,17 +283,16 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 			"node", a.cfg.PodName)
 	}
 	// SAY SO when a pgBackRest restore's recovery.signal is also present (#298 review). When
-	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins. Standby mode still
-	// honours recovery_target_*, and startPostgres keeps them only while restoreInFlight says the
-	// restore has not finished (#406), so a non-holder restarted on a restore that is still in
-	// flight can stop at the target and promote; the holder fences that, which is why the
-	// restart belongs on the pod that holds the lease. That is still the right answer here (a
+	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins -- so the restore's
+	// recovery_target/--target-action=promote is not honoured -- startPostgres removes the
+	// target before any standby-mode start (#406) -- and the node replays as a standby instead
+	// of coming up as a primary at the target. That is still the right answer here (a
 	// non-holder that promoted itself at the target would be a second writer, which is the whole
 	// point of this function), but it is the single most confusing shape an operator can hit on
 	// the documented restore-then-POST-/v1/restart path, so it must not be silent: the fix is to
 	// restart on the pod that holds the lease, which this function leaves untouched.
 	if _, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "recovery.signal")); serr == nil {
-		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, and a restore still in flight can stop at its recovery target and promote on a node that does not hold the lease. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
+		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, so the restore's recovery target settings are removed before the start (#406) and the data replays as a standby instead of promoting at the target. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
 			"node", a.cfg.PodName, "pgdata", a.cfg.PGDATA)
 	}
 	if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
@@ -318,12 +315,6 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 // misleading record is not worth failing a completed clone over. The warning names the
 // path so an operator can remove it by hand.
 func (a *agent) dropRestoreRecord(why string) {
-	a.dropStagedRestore(why)
-	// A rewind's moved-aside marker describes the directory that was just replaced too (#406
-	// review); left behind, the next start would write recovery.signal into the new copy.
-	if err := os.Remove(mechanism.MovedRecoverySignalPath(a.cfg.PGDATA)); err != nil && !os.IsNotExist(err) {
-		a.log.Warn("could not remove the rewind's moved-recovery.signal marker", "reason", why, "err", err)
-	}
 	p := a.cfg.RestoreStatusPath()
 	if err := os.Remove(p); err != nil {
 		if os.IsNotExist(err) {
@@ -353,86 +344,6 @@ func (a *agent) adoptRestoreIfServing(obs reconcile.Observation) {
 		return
 	}
 	a.markRestoreAdopted()
-}
-
-// dropRestoreLeftoversIfOutOfRecovery runs every tick, on every node (#406 review). A running
-// postmaster out of recovery has finished whatever restore this directory carried -- the holder
-// that promoted it, or a non-holder that stopped at its target with recovery_target_action =
-// 'promote' before DemoteFence demoted it -- so the restore's recovery.signal and staged-restore
-// marker are leftovers. Left on a non-holder, the marker would keep the old target through the
-// demote and every restart after it. Only out of recovery: PostgreSQL unlinks an archive-mode
-// recovery.signal itself when targeted recovery ends and fails FATAL if it is already gone.
-//
-// The recovery target goes too, through ALTER SYSTEM RESET (#406 review): left in auto.conf it is
-// copied by every pg_basebackup taken from this server, and a re-seed under a label the agent
-// does not recognise as its own keeps a copied target as a staged restore's.
-//
-// Paused or not (#406 review). None of it changes the running server -- recovery.signal and
-// recovery_target_* are read only at startup -- and each step records a fact the running server
-// proves: it is out of recovery, so its restore is over. Gated on pause, a restore that promoted
-// during maintenance kept its staged-restore marker through DemoteFence's demote and replayed to
-// the old target again on the next start, and a re-seed taken from it during maintenance copied
-// the target under a label read as a staged restore's. The start path classifies the recovery
-// files the same way paused or not, so the two agree.
-//
-// Under opMu, and re-probed there (#406 review): a control-API restart or the OnLost fence stops
-// and restarts the postmaster under opMu, and the start path rewrites these same files, so the
-// tick's observation may already be stale when the lock is taken.
-func (a *agent) dropRestoreLeftoversIfOutOfRecovery(ctx context.Context, obs reconcile.Observation) {
-	if !obs.Local.Running || obs.Local.InRecovery || !a.sup.Running() {
-		return
-	}
-	if inRec, reachable, err := a.prober.InRecovery(ctx, a.selfConn()); err != nil || !reachable || inRec {
-		return
-	}
-	a.dropServingRecoverySignal()
-	if time.Now().Before(a.resetTargetsRetryAt) {
-		return
-	}
-	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
-	names, err := pgconf.RecoveryTargets(autoConf)
-	if err != nil {
-		a.log.Warn("could not read postgresql.auto.conf for a leftover recovery target", "path", autoConf, "err", err)
-		return
-	}
-	if len(names) == 0 {
-		return
-	}
-	if err := a.prober.ResetRecoveryTargets(ctx, a.selfConn(), names); err != nil {
-		// Retried at most once a minute, and logged at Warn once per distinct failure:
-		// allow_alter_system=off (PG17+) fails every attempt the same way. The next stopped
-		// start of this directory strips the target from the file either way.
-		a.resetTargetsRetryAt = time.Now().Add(time.Minute)
-		msg := "could not reset a finished restore's recovery target on the running server; copies taken from it inherit the target until its next start. Retrying every minute"
-		if err.Error() != a.resetTargetsLastErr {
-			a.resetTargetsLastErr = err.Error()
-			a.log.Warn(msg, "settings", names, "err", err)
-		} else {
-			a.log.Debug(msg, "settings", names, "err", err)
-		}
-		return
-	}
-	a.resetTargetsLastErr = ""
-	a.log.Warn("reset a finished restore's recovery target with ALTER SYSTEM: the server is out of recovery, and copies taken from it would inherit the target", "settings", names)
-}
-
-// dropServingRecoverySignal removes a recovery.signal from a node serving as primary (#406
-// review). A restore that promoted in standby mode keeps it (PostgreSQL unlinks only
-// standby.signal), and every pg_basebackup or pg_rewind taken from this node copies it -- an
-// operator's re-seed with plain pg_basebackup included, whose label cannot be told from a staged
-// restore. PostgreSQL reads recovery.signal only at startup, so removing it under a running
-// primary changes nothing for this node. The restore is over here, so the staged-restore marker
-// goes too. Best effort: the next start's clearStaleRecoveryTargets removes both anyway.
-func (a *agent) dropServingRecoverySignal() {
-	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
-	if err := os.Remove(p); err != nil {
-		if !os.IsNotExist(err) {
-			a.log.Warn("could not remove a leftover recovery.signal from a node running out of recovery; copies taken from it copy the file", "path", p, "err", err)
-		}
-	} else {
-		a.log.Warn("removed a leftover recovery.signal from a node running out of recovery: the restore that left it is over", "path", p)
-	}
-	a.dropStagedRestore("this node runs out of recovery")
 }
 
 // markRestoreAdopted expires the restore record's ELECTION claim while keeping the record

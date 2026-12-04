@@ -91,27 +91,3 @@ func TestRemoveRecoveryTargetsKeepsFileMode(t *testing.T) {
 		t.Fatalf("mode = %o, want 640", fi.Mode().Perm())
 	}
 }
-
-func TestRecoveryTargetsReadOnly(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "postgresql.auto.conf")
-	body := "restore_command = 'x'\nrecovery_target_action = 'promote'\nRECOVERY_TARGET_TIME = '2026-12-04'\n"
-	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	names, err := RecoveryTargets(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(names) != 2 || !HasStopTarget(names) {
-		t.Fatalf("names = %v", names)
-	}
-	if got, _ := os.ReadFile(p); string(got) != body {
-		t.Fatal("RecoveryTargets must not change the file")
-	}
-	if HasStopTarget([]string{"recovery_target_action", "recovery_target_timeline", "recovery_target_inclusive"}) {
-		t.Fatal("action, timeline and inclusive do not stop recovery")
-	}
-	if names, err := RecoveryTargets(filepath.Join(t.TempDir(), "missing")); err != nil || names != nil {
-		t.Fatalf("missing file: %v %v", names, err)
-	}
-}
