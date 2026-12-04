@@ -137,22 +137,23 @@ func TestAnUnreadableMarkerTickNeitherCountsNorResets(t *testing.T) {
 	}
 }
 
-// A volume without room for a fresh clone beside the kept copy refuses the re-clone, and the
-// refusal spends it until the episode ends, so the free-space walk is not repeated every tick.
-func TestARecloneRefusedForSpaceSpendsTheBudgetUntilTheCountResets(t *testing.T) {
+// If the directory beside PGDATA cannot be read, whether a kept copy exists is unknown, and the
+// re-clone counts as spent: a second copy could fill the volume.
+func TestAnUnreadableParentSpendsTheReclone(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
-	a.standbyStartFailures, a.recloneNoSpace = standbyStartFailureLimit, true
+	parent := filepath.Dir(filepath.Clean(a.cfg.PGDATA))
+	if err := os.Chmod(parent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+	if _, err := os.ReadDir(parent); err == nil {
+		t.Skip("running with privileges that read a mode-000 directory")
+	}
+	a.standbyStartFailures = standbyStartFailureLimit
 	o := stoppedStandby
 	a.observeStandbyStartFailures(&o, false)
 	if !o.StandbyUnstartable || !o.UnstartableRecloneSpent {
 		t.Fatalf("want unstartable and spent, got %+v", o)
-	}
-	a.resetStandbyStartFailures()
-	if a.recloneNoSpace {
-		t.Fatal("a reset must end the refusal with the episode")
-	}
-	if err := cloneFitsBeside(a.cfg.PGDATA); err != nil {
-		t.Fatalf("an empty directory must fit: %v", err)
 	}
 }
 
@@ -164,7 +165,28 @@ func newRecloneTestAgent(t *testing.T) (*agent, *fakePostmaster, *rewindStubMech
 	a.mech = m
 	a.dcs = &fakeDCS{holder: "pg-1"}
 	a.standbyStartFailures = standbyStartFailureLimit
+	orig := cloneFits
+	cloneFits = func(string) error { return nil }
+	t.Cleanup(func() { cloneFits = orig })
 	return a, pm, m
+}
+
+// No room for a second copy: the re-clone is refused before PGDATA moves, and it proceeds on its
+// own once space is freed (the check is a statfs, re-run every tick).
+func TestRecloneLocalRefusesWithoutRoomForTheKeptCopy(t *testing.T) {
+	a, _, m := newRecloneTestAgent(t)
+	cloneFits = func(string) error { return errors.New("no room") }
+	err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, stoppedStandby)
+	if err == nil || m.clones != 0 {
+		t.Fatalf("want a refusal and no clone, got err=%v clones=%d", err, m.clones)
+	}
+	if kept, _ := a.keptUnstartableCopies(); len(kept) != 0 {
+		t.Fatalf("must not move PGDATA aside, got %v", kept)
+	}
+	cloneFits = func(string) error { return nil }
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, stoppedStandby); err != nil || m.clones != 1 {
+		t.Fatalf("once space is freed the re-clone must run: err=%v clones=%d", err, m.clones)
+	}
 }
 
 // #404: the re-clone moves PGDATA aside and KEEPS it (it may hold WAL the leader never had), clones

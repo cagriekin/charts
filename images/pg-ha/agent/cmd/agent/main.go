@@ -241,9 +241,6 @@ type agent struct {
 	standbyServingSince  time.Time
 	// unstartablePaused is the previous tick's pause state, so a resume can drop the count.
 	unstartablePaused bool
-	// recloneNoSpace: the volume had no room for a fresh clone beside the kept copy, so the
-	// re-clone counts as spent until the count resets (its free-space walk is not re-run per tick).
-	recloneNoSpace bool
 
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
@@ -4798,13 +4795,13 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 			// fill the volume with a second one.
 			a.log.Warn("check for a copy kept by an earlier re-clone; not re-cloning", "err", err)
 		}
-		o.UnstartableRecloneSpent = err != nil || len(kept) > 0 || a.recloneNoSpace
+		o.UnstartableRecloneSpent = err != nil || len(kept) > 0
 	}
 }
 
-// resetStandbyStartFailures ends a #404 episode: the count, the pending start and a no-space refusal.
+// resetStandbyStartFailures ends a #404 episode: the count and the pending start.
 func (a *agent) resetStandbyStartFailures() {
-	a.standbyStartPending, a.standbyStartFailures, a.recloneNoSpace = false, 0, false
+	a.standbyStartPending, a.standbyStartFailures = false, 0
 }
 
 // publishStandbyUnstartable sets pg_ha_agent_standby_unstartable after act: starts keep failing on
@@ -4821,9 +4818,22 @@ func (a *agent) unstartableCopyPrefix() string {
 	return filepath.Clean(a.cfg.PGDATA) + ".unstartable-"
 }
 
-// keptUnstartableCopies lists the copies earlier automatic re-clones left beside PGDATA.
+// keptUnstartableCopies lists the copies earlier automatic re-clones left beside PGDATA. It reads
+// the parent directory itself rather than globbing, because filepath.Glob drops read errors and an
+// unreadable parent would look like no kept copy.
 func (a *agent) keptUnstartableCopies() ([]string, error) {
-	return filepath.Glob(a.unstartableCopyPrefix() + "*")
+	prefix := a.unstartableCopyPrefix()
+	entries, err := os.ReadDir(filepath.Dir(prefix))
+	if err != nil {
+		return nil, err
+	}
+	var kept []string
+	for _, e := range entries {
+		if p := filepath.Join(filepath.Dir(prefix), e.Name()); strings.HasPrefix(p, prefix) {
+			kept = append(kept, p)
+		}
+	}
+	return kept, nil
 }
 
 // dataUnrecoverableEvidence returns the stderr line of a failed start that shows recovery could not
@@ -4853,17 +4863,22 @@ func dataUnrecoverableEvidence(stderr string) string {
 	}
 	lines := strings.Split(stderr, "\n")
 	for i, line := range lines {
-		if !strings.Contains(line, "PANIC:") {
-			continue
+		// The message must follow the severity directly, as postgres writes it, so a phrase quoted
+		// inside some other message (a client's identifier, a logged statement) is not evidence.
+		matched := false
+		for _, msg := range []string{
+			"could not locate a valid checkpoint record",
+			"invalid checkpoint record",
+			"could not find redo location",
+			"unexpected timeline ID",
+			"WAL contains references to invalid pages",
+		} {
+			if strings.Contains(line, "PANIC:  "+msg) {
+				matched = true
+				break
+			}
 		}
-		if !strings.Contains(line, "could not locate a valid checkpoint record") &&
-			!strings.Contains(line, "invalid checkpoint record") &&
-			!strings.Contains(line, "could not find redo location") &&
-			!strings.Contains(line, "unexpected timeline ID") &&
-			!strings.Contains(line, "WAL contains references to invalid pages") {
-			continue
-		}
-		if storage(line) || i > 0 && storage(lines[i-1]) {
+		if !matched || storage(line) || i > 0 && storage(lines[i-1]) {
 			continue
 		}
 		return strings.TrimSpace(line)
@@ -4871,29 +4886,21 @@ func dataUnrecoverableEvidence(stderr string) string {
 	return ""
 }
 
-// cloneFitsBeside reports an error unless the filesystem holding dir has free space for another
-// copy of it, plus a tenth for the leader's growth since this copy last replayed.
+// cloneFits is the space check recloneUnstartable runs; a variable so tests do not depend on the
+// host's free space.
+var cloneFits = cloneFitsBeside
+
+// cloneFitsBeside reports an error unless the filesystem holding dir has as much space free as it
+// has in use, plus a tenth for the leader's growth: room for a second copy beside the kept one. It
+// reads one statfs rather than walking dir, so it is cheap enough for every tick (a large data
+// directory takes minutes to walk, past the agent's liveness budget). Using the whole volume's
+// usage over-counts anything else on it, which only errs toward refusing.
 func cloneFitsBeside(dir string) error {
-	var used int64
-	if err := filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.Type().IsRegular() {
-			fi, err := d.Info()
-			if err != nil {
-				return err
-			}
-			used += fi.Size()
-		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("measure %s: %w", dir, err)
-	}
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(filepath.Dir(filepath.Clean(dir)), &st); err != nil {
 		return fmt.Errorf("statfs %s: %w", filepath.Dir(filepath.Clean(dir)), err)
 	}
+	used := int64(st.Blocks-st.Bfree) * int64(st.Bsize)
 	need, free := used+used/10, int64(st.Bavail)*int64(st.Bsize)
 	if free < need {
 		return fmt.Errorf("the volume has %d bytes free and a fresh clone beside the kept copy needs about %d; free space or re-clone by hand", free, need)
@@ -4928,9 +4935,9 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 	}
 	// The old copy stays on the volume, so the fresh clone needs room beside it. Without it the
 	// clone fails part-way and every later tick's BootstrapClone streams the same doomed backup
-	// from the leader; refusing here keeps the node crash-looping locally and paging instead.
-	if err := cloneFitsBeside(a.cfg.PGDATA); err != nil {
-		a.recloneNoSpace = true
+	// from the leader; refusing here keeps the node crash-looping locally and paging instead, and
+	// the re-clone proceeds on its own once space is freed.
+	if err := cloneFits(a.cfg.PGDATA); err != nil {
 		return fmt.Errorf("refusing to re-clone %s: %w", a.cfg.PGDATA, err)
 	}
 	kept := a.unstartableCopyPrefix() + time.Now().UTC().Format("20060102T150405Z")
