@@ -14,13 +14,16 @@
   `backup_label` that is not the agent's own clone (which now carries its own label) or rewind,
   or `pg_control` in recovery on a volume that still carries a restore claim (an unadopted
   pgBackRest restore record, or a marker the agent leaves beside PGDATA when it keeps the target
-  of a restore staged with another tool). A clone or rewind drops the claim and any
-  `recovery.signal` it copied from its source; a `recovery.signal` left behind by a restore that
-  promoted in standby mode is removed too. Nothing is edited while PostgreSQL is running, so a
-  standby already running with an inherited target keeps it until its next start. Each removal
-  is logged. `restore_command` stays; `recovery_target_timeline` is removed with the rest. Takes
-  effect with the pg-ha image that carries the fix; `ha.image.tag` moves to it in the image
-  release.
+  of a restore staged with another tool). A restore staged from a plain `pg_basebackup` backup
+  carries the same label as a clone made by an earlier agent, so that start is refused with a
+  message naming both fixes: create `pg-ha-staged-restore` beside PGDATA to keep the target, or
+  remove `recovery.signal` to clear it. A clone or rewind drops the claim, and a
+  `recovery.signal` left behind by a restore that promoted in standby mode is removed once the
+  node serves as primary, so clones taken from it no longer copy it. Nothing is edited while
+  PostgreSQL is running, so a standby already running with an inherited target keeps it until
+  its next start. Each removal is logged. `restore_command` stays; `recovery_target_timeline`
+  is removed with the rest. Takes effect with the pg-ha image that carries the fix;
+  `ha.image.tag` moves to it in the image release.
 
 ## 2.9.0 - 2026-11-29
 

@@ -342,7 +342,11 @@ func (a *agent) dropRestoreRecord(why string) {
 // following another primary is still WAITING for the handoff the claim wins, and expiring it
 // there loses the restore (see the Promote path).
 func (a *agent) adoptRestoreIfServing(obs reconcile.Observation) {
-	a.dropServingRecoverySignal()
+	// Only out of recovery: PostgreSQL unlinks recovery.signal itself when targeted recovery
+	// ends and fails FATAL if it is already gone.
+	if obs.Local.Running && !obs.Local.InRecovery {
+		a.dropServingRecoverySignal()
+	}
 	if obs.Local.RestoredAt == "" {
 		return
 	}

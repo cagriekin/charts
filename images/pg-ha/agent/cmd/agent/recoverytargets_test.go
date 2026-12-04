@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -310,10 +311,11 @@ func TestForeignRestoreLabelKeepsRecoveryTargets(t *testing.T) {
 	}
 }
 
-// #406 review: an operator's PITR restore from a plain pg_basebackup tarball carries
-// pg_basebackup's default label; it is a restore, not the agent's clone -- also when the backup
-// came from a standby, so pg_control says recovery and StartLocal asserts standby.signal.
-func TestOperatorBasebackupRestoreKeepsRecoveryTargets(t *testing.T) {
+// #406 review: pg_basebackup's default label beside recovery.signal is either an operator's PITR
+// restore from a plain pg_basebackup tarball or a clone by an agent from before CloneLabel.
+// Neither guess is safe, so the start is refused until the operator marks the restore as staged
+// (then the target is kept) or removes recovery.signal (then it is cleared).
+func TestDefaultBasebackupLabelRefusesUntilResolved(t *testing.T) {
 	for name, inRecovery := range map[string]bool{"from a primary": false, "from a standby": true} {
 		t.Run(name, func(t *testing.T) {
 			pm := &fakePostmaster{}
@@ -321,13 +323,34 @@ func TestOperatorBasebackupRestoreKeepsRecoveryTargets(t *testing.T) {
 			writePGDATAFiles(t, a, "recovery.signal")
 			writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n")
 			obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: inRecovery}}
-			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
-				t.Fatalf("act: %v", err)
+			err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs)
+			if err == nil || !strings.Contains(err.Error(), a.cfg.StagedRestorePath()) {
+				t.Fatalf("the ambiguous label must refuse the start and name the marker, got %v", err)
 			}
-			if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
-				t.Fatal("an operator's pg_basebackup restore must keep its target and recovery.signal")
+			if pm.started || !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+				t.Fatal("nothing may start or change")
+			}
+			if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("operator\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("act after marking: %v", err)
+			}
+			if !pm.started || !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+				t.Fatal("a restore the operator marked as staged must start with its target")
 			}
 		})
+	}
+}
+
+// The boot path defers an unclassifiable start to reconcile rather than exiting.
+func TestBootDefersUnresolvedRecoveryFiles(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	writePGDATAFiles(t, a, "recovery.signal")
+	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000010000000000000002)\nLABEL: pg_basebackup base backup\n")
+	if err := a.clearStaleRecoveryTargets(context.Background()); !errors.Is(err, errRecoveryFilesUnresolved) {
+		t.Fatalf("want errRecoveryFilesUnresolved, got %v", err)
 	}
 }
 

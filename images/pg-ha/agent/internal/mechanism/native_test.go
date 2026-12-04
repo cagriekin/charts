@@ -137,38 +137,20 @@ func TestNativeFollowKeepsRecoverySignal(t *testing.T) {
 	}
 }
 
-// #406: a clone or rewind copies recovery.signal from a source that promoted out of a
-// standby-mode restore; the copy is never a restore of this node, so it goes right after.
-func TestNativeCloneAndRewindDropCopiedRecoverySignal(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		tool string
-		run  func(n *Native) error
-	}{
-		{"clone", "pg_basebackup", func(n *Native) error {
-			return n.Clone(context.Background(), Conn{Host: "pg-0.h", Port: 5432, User: "repmgr"})
-		}},
-		{"rewind", "pg_rewind", func(n *Native) error {
-			return n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"})
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fr := &fakeRunner{}
-			n, dataDir := newTestNative(t, fr)
-			sig := filepath.Join(dataDir, "recovery.signal")
-			fr.onCall = func(name string, _ []string) {
-				if strings.HasSuffix(name, tc.tool) {
-					_ = os.MkdirAll(dataDir, 0o700)
-					_ = os.WriteFile(sig, nil, 0o600)
-				}
-			}
-			if err := tc.run(n); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := os.Stat(sig); !os.IsNotExist(err) {
-				t.Fatalf("copied recovery.signal must be removed after %s, stat: %v", tc.tool, err)
-			}
-		})
+// #406 review: a transient rewind failure must not decide a restore's fate, so a
+// recovery.signal moved aside for pg_rewind goes back when the rewind fails.
+func TestNativeRejoinForceRewindRestoresRecoverySignalOnFailure(t *testing.T) {
+	fr := &fakeRunner{failOn: "--target-pgdata"}
+	n, dataDir := newTestNative(t, fr)
+	sig := filepath.Join(dataDir, "recovery.signal")
+	if err := os.WriteFile(sig, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"}); err == nil {
+		t.Fatal("expected the rewind failure to surface")
+	}
+	if _, err := os.Stat(sig); err != nil {
+		t.Errorf("recovery.signal not restored after a failed rewind: %v", err)
 	}
 }
 

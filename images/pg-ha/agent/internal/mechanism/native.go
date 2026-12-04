@@ -522,33 +522,16 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 	if out, err := n.runConn(ctx, source, n.bin("pg_basebackup"), args...); err != nil {
 		return fmt.Errorf("native: pg_basebackup from %s: %w: %s", source.Host, err, strings.TrimSpace(out))
 	}
-	// Follow first: it writes standby.signal, the step whose absence is dangerous. A failed
-	// removal after it leaves a standby-shaped clone whose label still marks it as a copy.
-	if err := n.Follow(ctx, source); err != nil {
-		return err
-	}
-	return n.dropCopiedRecoverySignal()
+	return n.Follow(ctx, source)
 }
 
-// CloneLabel is the backup label the agent's own clones carry (#406 review). The agent reads a
-// backup_label to tell its own copy (recovery.signal copied from the source, never a restore)
-// from a restore an operator staged that has not started yet. pg_basebackup's default label
-// cannot tell them apart: an operator's PITR restore from a plain pg_basebackup tarball carries
-// it too, and misreading that as a clone would drop its recovery target.
+// CloneLabel is the backup label the agent's own clones carry (#406 review). A source that
+// promoted out of a standby-mode restore keeps its recovery.signal (PostgreSQL unlinks only
+// standby.signal), and pg_basebackup copies it. The agent's start path removes a copied one by
+// this label, so a clone is never mistaken for a restore in flight, and a failed removal never
+// discards a finished multi-hour copy. pg_basebackup's default label cannot serve: an operator's
+// PITR restore from a plain pg_basebackup tarball carries it too.
 const CloneLabel = "pg-ha-agent clone"
-
-// dropCopiedRecoverySignal removes a recovery.signal pg_basebackup or pg_rewind just copied from
-// its source (#406). A source that promoted out of a standby-mode restore keeps its
-// recovery.signal (PostgreSQL unlinks only standby.signal), and a copy of it is never a restore
-// of this node. Only around a copy (and before a rewind, see RejoinForceRewind) -- not in Follow,
-// which also repoints a running node that may be a restore still replaying toward its target,
-// where the signal must stay.
-func (n *Native) dropCopiedRecoverySignal() error {
-	if err := os.Remove(filepath.Join(n.DataDir, "recovery.signal")); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("native: remove copied recovery.signal: %w", err)
-	}
-	return nil
-}
 
 // slotEnsureTimeout is the total budget for the slot-create query, generous enough that a
 // merely slow upstream is not failed (the connect bound is the tighter one at 10s) but far
@@ -716,14 +699,29 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	if err := process.ClearStalePostmasterPid(n.DataDir); err != nil {
 		return fmt.Errorf("native: rewind: %w", err)
 	}
-	// A leftover recovery.signal goes before pg_rewind too (#406 review): its single-user crash
-	// recovery refuses standby.signal but honours recovery.signal, so a node that promoted out of
-	// a standby-mode restore would run targeted archive recovery to the stale target and end it
-	// on a new timeline, and the rewind would then diverge. A node being rewound onto the leader
-	// is never a restore in flight.
-	if err := n.dropCopiedRecoverySignal(); err != nil {
-		return fmt.Errorf("native: rewind: %w", err)
+	// recovery.signal comes out for pg_rewind too, and goes back if the rewind fails (#406
+	// review): pg_rewind's single-user crash recovery refuses standby.signal but honours
+	// recovery.signal, so a node that promoted out of a standby-mode restore would run targeted
+	// archive recovery to the stale target, end it on a new timeline, and the rewind would
+	// diverge. Put back on failure so a transient rewind failure never decides a restore's fate;
+	// after a successful rewind the directory is the leader's history, and the start path removes
+	// any recovery.signal under pg_rewind's backup_label.
+	recSig := filepath.Join(n.DataDir, "recovery.signal")
+	hadRecSig := false
+	if _, serr := os.Stat(recSig); serr == nil {
+		if err := os.Remove(recSig); err != nil {
+			return fmt.Errorf("native: rewind: could not move recovery.signal aside for pg_rewind's crash-recovery step: %w", err)
+		}
+		hadRecSig = true
 	}
+	defer func() {
+		if rerr == nil || !hadRecSig {
+			return
+		}
+		if werr := atomicfile.WriteString(recSig, "", 0o600); werr != nil {
+			rerr = fmt.Errorf("%w (and could not restore recovery.signal: %v)", rerr, werr)
+		}
+	}()
 	// standby.signal has to come OUT before pg_rewind runs, or the cheap rewind path is dead
 	// for every standby-originated rejoin (#298 review).
 	//
@@ -802,9 +800,6 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		// started a postmaster with neither standby.signal nor primary_conninfo.
 		if ferr := n.Follow(ctx, target); ferr != nil {
 			return fmt.Errorf("native: rewind ok but could not configure recovery: %w", ferr)
-		}
-		if derr := n.dropCopiedRecoverySignal(); derr != nil {
-			return fmt.Errorf("native: rewind ok but %w", derr)
 		}
 		return nil
 	}

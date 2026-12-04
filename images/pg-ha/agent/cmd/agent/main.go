@@ -813,7 +813,17 @@ func (a *agent) boot(ctx context.Context) error {
 		if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 			return err
 		}
-		return a.startPostgres(ctx)
+		if err := a.startPostgres(ctx); err != nil {
+			// Defer, like an unreadable pg_controldata above: the reconcile loop refuses the
+			// same start every tick with the same message, rather than the container
+			// crash-looping on it (#406 review).
+			if errors.Is(err, errRecoveryFilesUnresolved) {
+				a.log.Warn("boot: recovery files need attention; deferring start to reconcile", "err", err)
+				return nil
+			}
+			return err
+		}
+		return nil
 	}
 	a.log.Info("boot: on-disk primary state; deferring start until reconcile confirms holdership + highwater", "state", cd.State)
 	return nil
@@ -3835,7 +3845,8 @@ func (a *agent) startPostgres(ctx context.Context) error {
 // promotion, unlinks only standby.signal (xlog.c CleanupAfterArchiveRecovery), so a promoted
 // node can keep it indefinitely, and a clone or rewind copies it. restoreInFlight decides; a
 // leftover recovery.signal goes too, or the next primary start would re-enter targeted
-// recovery. Clone and rewind drop a recovery.signal they copied from their source.
+// recovery; that includes one a clone or rewind copied from its source, which their
+// backup_label identifies.
 //
 // Never while a postmaster is alive (#406 review): Start is a no-op on a running or still
 // starting postmaster, and PostgreSQL rewrites auto.conf wholesale on ALTER SYSTEM, so an edit
@@ -3854,7 +3865,7 @@ func (a *agent) clearStaleRecoveryTargets(ctx context.Context) error {
 	if rerr == nil {
 		inFlight, why, err := a.restoreInFlight(ctx)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errRecoveryFilesUnresolved, err)
 		}
 		if inFlight {
 			a.log.Info("keeping recovery.signal and the recovery target: a restore is in flight", "reason", why)
@@ -3906,6 +3917,17 @@ func (a *agent) restoreInFlight(ctx context.Context) (bool, string, error) {
 	if err == nil {
 		if src := agentCopyLabel(string(label)); src != "" {
 			return false, "backup_label was written by " + src + ", which copied recovery.signal from its source", nil
+		}
+		if hasDefaultBasebackupLabel(string(label)) {
+			staged, err := a.hasStagedRestore()
+			if err != nil {
+				return false, "", err
+			}
+			if !staged {
+				return false, "", fmt.Errorf("backup_label carries pg_basebackup's default label beside recovery.signal, which is either a restore staged from a plain pg_basebackup backup or a clone by an agent from before %q labels; the agent cannot tell which. For a restore, create %s and the target is kept; for a clone, remove %s and the target is cleared",
+					mechanism.CloneLabel, a.cfg.StagedRestorePath(), filepath.Join(a.cfg.PGDATA, "recovery.signal"))
+			}
+			return true, "backup_label of a pg_basebackup restore the operator marked as staged", nil
 		}
 		if err := a.markStagedRestore(); err != nil {
 			return false, "", err
@@ -3974,14 +3996,26 @@ func (a *agent) dropStagedRestore(why string) {
 	a.log.Info("removed the staged-restore marker", "path", p, "reason", why)
 }
 
+// errRecoveryFilesUnresolved marks a start refused because the recovery files could not be
+// classified (#406 review); boot defers such a start to the reconcile loop instead of exiting.
+var errRecoveryFilesUnresolved = errors.New("recovery.signal could not be classified as a restore in flight or a leftover; refusing to start")
+
+// hasDefaultBasebackupLabel reports pg_basebackup's default label. It is ambiguous (#406 review):
+// an operator's restore from a plain pg_basebackup tarball carries it, and so does a clone by an
+// agent from before mechanism.CloneLabel. standby.signal cannot tell them apart, because the
+// agent asserts it itself before starting any recovery-state data, so the agent refuses to guess
+// and names the fix for each.
+func hasDefaultBasebackupLabel(label string) bool {
+	for _, line := range strings.Split(label, "\n") {
+		if strings.TrimSpace(line) == "LABEL: pg_basebackup base backup" {
+			return true
+		}
+	}
+	return false
+}
+
 // agentCopyLabel names the agent's own tool that wrote a backup_label, or "". The agent clones
 // with mechanism.CloneLabel; pg_rewind writes BACKUP METHOD: pg_rewind and no LABEL.
-// pg_basebackup's default label is never the agent's: an operator's restore from a plain
-// pg_basebackup tarball carries it, and standby.signal cannot tell the two apart because the
-// agent asserts it itself before starting any recovery-state data. A clone by an agent from
-// before CloneLabel that was killed before its first start therefore reads as a staged restore;
-// its source's recovery.signal is only there if that source promoted out of a standby-mode
-// restore.
 func agentCopyLabel(label string) string {
 	for _, line := range strings.Split(label, "\n") {
 		switch strings.TrimSpace(line) {
