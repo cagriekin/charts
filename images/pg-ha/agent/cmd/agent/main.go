@@ -194,10 +194,6 @@ type agent struct {
 	// times, then pay for the expensive one that always works.
 	rewindFailures      int
 	rewindFailureTarget string
-	// rewindNotRunLogged latches the Error log for a rejoin that keeps failing before pg_rewind
-	// runs (ErrRewindNotRun), which the streak above deliberately does not count (#404 review).
-	// Cleared by any rewind that ran.
-	rewindNotRunLogged bool
 	// followUpstream is the upstream this standby is currently configured to follow, so
 	// the Follow action (write primary_conninfo + standby.signal, then SIGHUP) runs only
 	// when the upstream actually changes, not every tick. Reset on any non-Follow action
@@ -281,6 +277,9 @@ type agent struct {
 	// spent for this incarnation, so the node goes back to starting postgres instead of retrying
 	// a refused re-clone every tick (#404 review). Cleared with the count.
 	recloneRefusals int
+	// standbyStartIssuedAt is when the pending standby start was issued; the stuck gauge exempts a
+	// start only once it has stayed alive past a full reconcile interval (#404 review).
+	standbyStartIssuedAt time.Time
 	// recloningUnstartable: the clone now starting is the automatic re-clone itself, so beginClone
 	// zeroes the count although the one-shot marker was just written (#404 review).
 	recloningUnstartable bool
@@ -3939,6 +3938,7 @@ func (a *agent) startStandby(ctx context.Context) error {
 	}
 	if !alreadyRunning {
 		a.standbyStartPending, a.standbyServingSince = true, time.Time{}
+		a.standbyStartIssuedAt = time.Now()
 	}
 	return nil
 }
@@ -4727,9 +4727,6 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// positive-evidence rule as every other proven-stop site.
 	a.clearServingRWForPlannedStepDown()
 	rewindErr := a.beatDuring(func() error { return a.mech.RejoinForceRewind(ctx, a.peerMechConn(target)) })
-	if !errors.Is(rewindErr, mechanism.ErrRewindNotRun) {
-		a.rewindNotRunLogged = false
-	}
 	// The rejoin that defers a #404 re-clone counts only once pg_rewind actually ran against
 	// the target (#404 review): a failure before it was invoked (ErrRewindNotRun) or an
 	// unreachable target is no evidence that rewinding does not converge.
@@ -4768,17 +4765,12 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 			// about a genuine local refusal that was already accumulating against this target.
 			return err
 		}
-		if errors.Is(err, mechanism.ErrRewindNotRun) {
-			// pg_rewind never ran (#404 review): the failure is local preparation (moving
-			// standby.signal aside, the config check), which ReclonePreserving's rename of PGDATA
-			// would hit the same way, so it is retried without advancing the streak. Logged at
-			// Error once per streak so a node stuck here is not visible only as a counter.
-			if !a.rewindNotRunLogged {
-				a.log.Error("rejoin cannot prepare pg_rewind; retrying every tick, operator action may be needed", "target", target, "err", err)
-				a.rewindNotRunLogged = true
-			}
-			return err
-		}
+		// A failure before pg_rewind ran (ErrRewindNotRun: a stale postmaster.pid, standby.signal
+		// that cannot be moved aside) still counts toward the streak below (#404 review): it is a
+		// persistent LOCAL refusal like any other, and ReclonePreserving renames PGDATA itself
+		// (write access to its parent, not its contents), so the backstop can converge where the
+		// rewind preparation cannot. ErrRewindNotRun only keeps such a failure from spending the
+		// unstartable rejoin above.
 		if !errors.Is(err, mechanism.ErrRewindDiverged) {
 			// Not divergence, so the data directory is not touched -- but count it. A refusal
 			// that is permanent and non-divergent (pg_rewind wanting a config the target does
@@ -5001,16 +4993,25 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 // A node serving again is not stuck: the gauge drops at once rather than after standbyServeProof,
 // which only governs when the count itself is cleared (#404 review).
 //
-// A start still in progress (pending, postmaster alive) is not stuck either: after a rejoin that
-// keeps the count, replaying a large backlog can outlast the rule's for: window, and paging
-// "operator action needed" for a node that is recovering is a false alarm (#404 review).
+// A start still in progress is not stuck either: after a rejoin that keeps the count, replaying a
+// large backlog can outlast the rule's for: window, and paging "operator action needed" for a
+// node that is recovering is a false alarm (#404 review). Only a start that has stayed alive past
+// standbyStartInProgress counts as in progress: the gauge is published right after act, which in
+// a crash loop has just issued the next start, and exempting that one (or one that lives a few
+// ticks before its PANIC) would hold the gauge at 0, or flap it, for exactly the node it exists
+// to page on.
 func (a *agent) publishStandbyUnstartable() {
-	starting := a.standbyStartPending && a.sup.Running()
+	starting := a.standbyStartPending && a.sup.Running() && time.Since(a.standbyStartIssuedAt) > standbyStartInProgress
 	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit && a.standbyServingSince.IsZero() && !starting)
 }
 
 // standbyServeProof is how long a start must keep serving before it counts as good.
 const standbyServeProof = 5 * time.Minute
+
+// standbyStartInProgress is how long a start must stay alive before the stuck gauge treats it as
+// a recovery in progress rather than the next attempt of a crash loop. Well under the
+// PGHAStandbyUnstartable for: window, well over a startup PANIC's usual few seconds.
+const standbyStartInProgress = 2 * time.Minute
 
 // recloneRefusalLimit is how many RecloneLocal attempts may fail before any clone starts before
 // the re-clone counts as spent for this incarnation.
@@ -5100,7 +5101,7 @@ func (a *agent) dropStandbyProof(why string) {
 }
 
 // unstartableRecloneSpentOnDisk reports whether the one-shot re-clone marker is present.
-// Unreadable counts as present, matching the fail-closed read in observeUnstartableReclone.
+// Unreadable counts as present, matching the fail-closed read in observeStandbyStartFailures.
 func (a *agent) unstartableRecloneSpentOnDisk() bool {
 	_, err := os.Stat(a.unstartableRecloneMarker())
 	return !errors.Is(err, os.ErrNotExist)
@@ -5347,6 +5348,12 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 	a.recloningUnstartable = false
 	if err := a.beatDuring(func() error { return a.mech.ReclonePreserving(ctx, a.peerMechConn(target)) }); err != nil {
 		a.discardTornClone(ctx)
+		// The one re-clone failed: the episode is still open (#404 review). beginClone zeroed the
+		// count so the gauge read 0 while the clone ran; put it back, so it pages now and stays
+		// set through the BootstrapClone retries that follow if PGDATA was renamed aside, which
+		// keep the count while the spent marker is present.
+		a.setStandbyStartFailures(standbyStartFailureLimit)
+		a.publishStandbyUnstartable()
 		return err
 	}
 	a.endClone()

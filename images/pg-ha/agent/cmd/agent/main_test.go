@@ -3805,25 +3805,23 @@ func TestRejoinCountsTowardUnstartableOnlyWhenRewindRan(t *testing.T) {
 	}
 }
 
-// #404 review: a rewind that failed before pg_rewind ran (ErrRewindNotRun: moving standby.signal
-// aside) is local preparation a re-clone would hit the same way, so it never advances the
-// rewind-failure streak toward ReclonePreserving.
-func TestRejoinRewindBackstopExemptsARewindThatNeverRan(t *testing.T) {
+// #404 review: a rewind that keeps failing before pg_rewind runs (ErrRewindNotRun: standby.signal
+// that cannot be moved aside) is a persistent local refusal, so it still escalates to
+// ReclonePreserving after rewindFailureLimit, which renames PGDATA itself and can converge.
+func TestRejoinRewindBackstopEscalatesARewindThatNeverRan(t *testing.T) {
 	notRun := fmt.Errorf("%w: could not move standby.signal aside", mechanism.ErrRewindNotRun)
-	errs := make([]error, rewindFailureLimit+2)
+	errs := make([]error, rewindFailureLimit)
 	for i := range errs {
 		errs[i] = notRun
 	}
 	m := &rewindStubMech{rejoinErrs: errs}
 	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
 	a.mech = m
-	for i := range errs {
-		if err := a.rejoinOnto(context.Background(), "pg-1"); err == nil {
-			t.Fatalf("tick %d: a rewind that never ran must still surface an error", i)
-		}
+	for range errs {
+		_ = a.rejoinOnto(context.Background(), "pg-1")
 	}
-	if m.reclones != 0 || a.rewindFailures != 0 {
-		t.Fatalf("a rewind that never ran must not escalate or count: reclones=%d streak=%d", m.reclones, a.rewindFailures)
+	if m.reclones != 1 {
+		t.Fatalf("a rewind that never ran must escalate after %d attempts, reclones=%d", rewindFailureLimit, m.reclones)
 	}
 }
 
@@ -5613,6 +5611,52 @@ func TestTheUnstartableGaugeFollowsTheDecision(t *testing.T) {
 	a.publishStandbyUnstartable()
 	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 0" {
 		t.Fatalf("a serving node must not page, got %q", got)
+	}
+}
+
+// #404 review: a crash loop pages although the gauge is published right after act issued the
+// next start (pending, postmaster still alive until its PANIC); only a start alive past
+// standbyStartInProgress is treated as a recovery in progress. And a failed automatic re-clone
+// pages, both at once and through the BootstrapClone retries that follow.
+func TestTheUnstartableGaugeInACrashLoopAndAfterAFailedReclone(t *testing.T) {
+	gauge := func(a *agent) string {
+		for _, line := range strings.Split(metricsText(a.metr), "\n") {
+			if strings.HasPrefix(line, "pg_ha_agent_standby_unstartable ") {
+				return line
+			}
+		}
+		return ""
+	}
+	pm := &fakePostmaster{}
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, pm)
+	a.standbyStartFailures = standbyStartFailureLimit
+	if err := a.startStandby(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	pm.running = true
+	a.publishStandbyUnstartable()
+	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 1" {
+		t.Fatalf("a start just issued in a crash loop must still page, got %q", got)
+	}
+	a.standbyStartIssuedAt = time.Now().Add(-standbyStartInProgress - time.Second)
+	a.publishStandbyUnstartable()
+	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 0" {
+		t.Fatalf("a start alive past standbyStartInProgress is recovering, got %q", got)
+	}
+
+	b := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
+	b.mech = &rewindStubMech{recloneErr: errors.New("pg_basebackup failed")}
+	b.dcs = &fakeDCS{holder: "pg-1"}
+	b.standbyStartFailures = standbyStartFailureLimit
+	_ = b.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{})
+	b.publishStandbyUnstartable()
+	if got := gauge(b); got != "pg_ha_agent_standby_unstartable 1" {
+		t.Fatalf("a failed re-clone must page, got %q", got)
+	}
+	b.beginClone() // the BootstrapClone into the emptied directory
+	b.publishStandbyUnstartable()
+	if got := gauge(b); got != "pg_ha_agent_standby_unstartable 1" {
+		t.Fatalf("BootstrapClone retries after a failed re-clone must keep paging, got %q", got)
 	}
 }
 
