@@ -156,7 +156,7 @@ SELECT * FROM items ORDER BY embedding <-> '[1,2,3,...]' LIMIT 5;
 | `postgresql.readinessProbe.failureThreshold` | Failure threshold (60s with the 5s period) | `12` |
 | `postgresql.startupProbe.enabled` | Enable startup probe (suspends liveness/readiness until PostgreSQL first accepts connections **over loopback TCP** — the bootstrap's socket-only transient postmaster no longer counts, #350 — so first-boot recovery and WAL replay cannot be killed by the liveness probe) | `true` |
 | `postgresql.startupProbe.periodSeconds` | Check interval (10 in 2.9.0 and earlier: a `failureThreshold` sized for that period must be multiplied by 5) | `2` |
-| `postgresql.startupProbe.timeoutSeconds` | Timeout | `5` |
+| `postgresql.startupProbe.timeoutSeconds` | Timeout (kept at or below `periodSeconds`, or a hung check stretches each attempt and the real budget past `periodSeconds` x `failureThreshold`) | `2` |
 | `postgresql.startupProbe.failureThreshold` | Failure threshold (`periodSeconds` x this = total startup budget, 2 x 900 = 1800s; it also bounds a standby's first clone, #288, and in standalone mode the postStart hook's wait for the real server, floor 300s, #370) | `900` |
 
 The startup probe, and the readiness probe in standalone mode, ask `pg_isready` over

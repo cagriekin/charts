@@ -15,11 +15,15 @@ func TestNextTickDelay(t *testing.T) {
 			t.Fatalf("follow-up %d: got %v, want %v", i, d, followUpDelay)
 		}
 	}
-	if d := nextTickDelay(true, &n, 100*time.Millisecond, iv); d != iv-100*time.Millisecond {
-		t.Fatalf("past maxFollowUps a change must wait the interval, got %v", d)
+	// An action that keeps "changing" state (a postmaster that dies after every Start) must
+	// settle at the interval, not earn a fresh run of follow-ups every fourth tick (#402 review).
+	for i := 0; i < 3; i++ {
+		if d := nextTickDelay(true, &n, 100*time.Millisecond, iv); d != iv-100*time.Millisecond {
+			t.Fatalf("past maxFollowUps change %d must wait the interval, got %v", i, d)
+		}
 	}
-	if n != 0 {
-		t.Fatalf("the follow-up run must reset after a normal tick, got %d", n)
+	if d := nextTickDelay(false, &n, 0, iv); d != iv || n != 0 {
+		t.Fatalf("a tick that changed nothing resets the run, got %v (followUps %d)", d, n)
 	}
 	if d := nextTickDelay(true, &n, 0, iv); d != followUpDelay {
 		t.Fatalf("a new change after the reset earns a follow-up again, got %v", d)
@@ -35,7 +39,8 @@ func TestNextTickDelay(t *testing.T) {
 // Steady-state decisions must never earn a follow-up, or a healthy node would tick at
 // followUpDelay forever.
 func TestFollowUpActionsExcludeSteadyState(t *testing.T) {
-	for _, act := range []reconcile.Action{reconcile.NoOp, reconcile.Wait, reconcile.Follow, reconcile.StayPrimary} {
+	// RestartLocal: a 1s follow-up would SIGKILL the restarted primary's crash recovery.
+	for _, act := range []reconcile.Action{reconcile.NoOp, reconcile.Wait, reconcile.Follow, reconcile.StayPrimary, reconcile.RestartLocal} {
 		if followUpActions[act] {
 			t.Errorf("%s is a steady-state decision and must not be a follow-up action", act)
 		}
@@ -44,6 +49,25 @@ func TestFollowUpActionsExcludeSteadyState(t *testing.T) {
 		if !followUpActions[act] {
 			t.Errorf("%s changes the local postmaster and should be followed up", act)
 		}
+	}
+}
+
+// A forced restart re-arms the grace, so the restarted primary is not judged stuck on the
+// wedge's old clock (#402 review); a restart that never comes up is still caught.
+func TestSelfHealthRestartRearmsGrace(t *testing.T) {
+	h := &selfHealthTracker{grace: 15 * time.Second}
+	t0 := time.Unix(0, 0)
+	h.stuck(true, true, t0)
+	h.stuck(true, false, t0.Add(time.Second))
+	if !h.stuck(true, false, t0.Add(20*time.Second)) {
+		t.Fatal("wedged past the grace must be stuck")
+	}
+	h.restarted(t0.Add(20 * time.Second))
+	if h.stuck(true, false, t0.Add(21*time.Second)) {
+		t.Fatal("restarted primary recovering 1s later must not be stuck")
+	}
+	if !h.stuck(true, false, t0.Add(36*time.Second)) {
+		t.Fatal("restarted primary still down one grace later must be stuck again")
 	}
 }
 

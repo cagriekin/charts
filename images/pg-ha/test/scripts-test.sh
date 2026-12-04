@@ -31,7 +31,7 @@ else
 fi
 # initdb flushes with one syncfs, not an fsync per file (10.1s -> 0.8s on the bootstrap path).
 if grep -qE 'initdb -D .*\$sync_flag' "${ROOT}/entrypoint.sh" \
-   && grep -qE 'sync_flag=\$\(sync_method_flag "\$PGDATA" "\$\(uname -r\)"\)' "${ROOT}/entrypoint.sh"; then
+   && grep -qE 'sync_flag=\$\(sync_method_flag "\$PGDATA" "\$\(uname -r\)" "\$PG_MAJOR"\)' "${ROOT}/entrypoint.sh"; then
   ok "initdb takes its --sync-method from sync_method_flag"
 else
   bad "initdb does not use sync_method_flag" "$(grep -n 'initdb -D' "${ROOT}/entrypoint.sh")"
@@ -44,11 +44,21 @@ for case_ in "6.1.0-18-amd64:--sync-method=syncfs" "5.8.0:--sync-method=syncfs" 
              "7.1.8-arch1-3:--sync-method=syncfs" "5.7.19:" "4.18.0-553.el8_10.x86_64:" "3.10.0:" \
              ":" "5:" "x.y.z:" "5.x:"; do
   rel="${case_%%:*}"; want="${case_#*:}"
-  got=$(bash -c 'source "$1"; sync_method_flag "$2" "$3"' _ "${ROOT}/pg-common.sh" "$smf_dir" "$rel")
+  got=$(bash -c 'source "$1"; sync_method_flag "$2" "$3" 18' _ "${ROOT}/pg-common.sh" "$smf_dir" "$rel")
   if [ "$got" = "$want" ]; then
     ok "sync_method_flag kernel '${rel}' -> '${want}'"
   else
     bad "sync_method_flag kernel '${rel}'" "want '${want}', got '${got}'"
+  fi
+done
+# --sync-method exists from PostgreSQL 17; a 16 initdb rejects it (#402 review).
+for case_ in "18:--sync-method=syncfs" "17:--sync-method=syncfs" "16:" ":" "x:"; do
+  pgm="${case_%%:*}"; want="${case_#*:}"
+  got=$(bash -c 'source "$1"; sync_method_flag "$2" 6.1.0 "$3"' _ "${ROOT}/pg-common.sh" "$smf_dir" "$pgm")
+  if [ "$got" = "$want" ]; then
+    ok "sync_method_flag PG major '${pgm}' -> '${want}'"
+  else
+    bad "sync_method_flag PG major '${pgm}'" "want '${want}', got '${got}'"
   fi
 done
 rm -rf "${smf_dir}"

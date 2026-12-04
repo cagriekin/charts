@@ -122,7 +122,7 @@ bootstrap_initdb() {
     # other busy writers also waits on theirs. sync_method_flag (pg-common.sh) keeps the fsync
     # default where syncfs is not as durable: a kernel before 5.8, or pg_wal on its own mount.
     local sync_flag
-    sync_flag=$(sync_method_flag "$PGDATA" "$(uname -r)")
+    sync_flag=$(sync_method_flag "$PGDATA" "$(uname -r)" "$PG_MAJOR")
     # shellcheck disable=SC2086 # empty means "no flag"; the value never contains spaces
     initdb -D "$PGDATA" --auth-local=trust --auth-host=scram-sha-256 $sync_flag
 

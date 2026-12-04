@@ -137,7 +137,7 @@ postgresql:
   startupProbe:
     enabled: true
     periodSeconds: 2
-    timeoutSeconds: 5
+    timeoutSeconds: 2
     failureThreshold: 900
 
   affinity: {}

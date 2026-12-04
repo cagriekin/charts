@@ -511,7 +511,7 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 		"--checkpoint=fast",
 		"--no-password",
 	}
-	args = append(args, syncMethodArgs(n.DataDir)...)
+	args = append(args, syncMethodArgs(n.DataDir, n.PGBindir)...)
 	if n.SlotName != "" {
 		args = append(args, "--slot", n.SlotName)
 	}
@@ -731,7 +731,7 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		"--source-server=" + target.conninfo(),
 		"--progress",
 	}
-	base = append(base, syncMethodArgs(n.DataDir)...)
+	base = append(base, syncMethodArgs(n.DataDir, n.PGBindir)...)
 	// --source-server carries connect_timeout already; PGCONNECT_TIMEOUT (via runConn) is
 	// belt-and-braces so every peer-addressed command in this file is bounded the same way.
 	out, err := n.runConn(ctx, target, n.bin("pg_rewind"), append([]string{"--restore-target-wal"}, base...)...)

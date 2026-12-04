@@ -45,15 +45,15 @@ func TestKernelSyncfsReportsErrors(t *testing.T) {
 func TestSyncMethodArgsKernelGate(t *testing.T) {
 	dir := t.TempDir()
 	pinKernelRelease(t, "6.1.0", nil)
-	if got := syncMethodArgs(dir); len(got) != 1 || got[0] != syncMethodSyncfs {
+	if got := syncMethodArgs(dir, pg18Bindir); len(got) != 1 || got[0] != syncMethodSyncfs {
 		t.Fatalf("6.1 kernel: got %v, want [%s]", got, syncMethodSyncfs)
 	}
 	pinKernelRelease(t, "4.18.0-553.el8_10.x86_64", nil)
-	if got := syncMethodArgs(dir); len(got) != 0 {
+	if got := syncMethodArgs(dir, pg18Bindir); len(got) != 0 {
 		t.Fatalf("4.18 kernel: got %v, want fsync default (no flag)", got)
 	}
 	pinKernelRelease(t, "", errors.New("no /proc"))
-	if got := syncMethodArgs(dir); len(got) != 0 {
+	if got := syncMethodArgs(dir, pg18Bindir); len(got) != 0 {
 		t.Fatalf("unreadable kernel release: got %v, want fsync default (no flag)", got)
 	}
 }
@@ -78,5 +78,26 @@ func TestWalOnSeparateMount(t *testing.T) {
 	}
 	if walOnSeparateMount(link) {
 		t.Fatal("pg_wal symlink reported as a separate mount")
+	}
+}
+
+const pg18Bindir = "/usr/lib/postgresql/18/bin"
+
+// --sync-method exists from PostgreSQL 17; a 16 binary rejects it (#402 review).
+func TestSyncMethodArgsMajorGate(t *testing.T) {
+	dir := t.TempDir()
+	pinKernelRelease(t, "6.1.0", nil)
+	for bindir, want := range map[string]bool{
+		"/usr/lib/postgresql/18/bin":  true,
+		"/usr/lib/postgresql/17/bin/": true,
+		"/usr/lib/postgresql/16/bin":  false,
+		"/usr/lib/postgresql/x/bin":   false,
+		"/usr/bin":                    false,
+		"":                            false,
+	} {
+		got := syncMethodArgs(dir, bindir)
+		if (len(got) == 1 && got[0] == syncMethodSyncfs) != want {
+			t.Errorf("syncMethodArgs(%q) = %v, want syncfs=%v", bindir, got, want)
+		}
 	}
 }

@@ -12,11 +12,12 @@ import (
 // syncfs(2) of its filesystem instead of an fsync per file (PostgreSQL 17+, #401; this image
 // publishes 17 and 18). A fraction of the time on a fresh or large data directory --
 // measured on initdb, which shares the mechanism: 10.1s per-file vs 0.8s. syncfs flushes the
-// WHOLE filesystem, so on a volume shared with other busy writers it also waits for their
-// dirty pages; a PVC is normally its own filesystem.
+// WHOLE filesystem, so where the data directory shares one with other writers (local-path,
+// hostPath, KinD/k3s: the node's root filesystem) it also waits for their dirty pages and can
+// be slower than per-file fsync on a busy node; a dedicated block-device PVC avoids that.
 //
-// It is only as durable as fsync under two conditions, checked per call by syncMethodArgs
-// (#402 review). Any doubt selects PostgreSQL's default per-file fsync: slower, never less
+// It is only accepted, and only as durable as fsync, under three conditions, checked per call
+// by syncMethodArgs (#402 review). Any doubt selects PostgreSQL's default per-file fsync: slower, never less
 // durable, so failing towards it hides no error.
 const syncMethodSyncfs = "--sync-method=syncfs"
 
@@ -26,15 +27,22 @@ var kernelRelease = func() (string, error) {
 	return strings.TrimSpace(string(b)), err
 }
 
-// syncMethodArgs is the --sync-method flag for a pg_basebackup/pg_rewind of dataDir:
-// syncfs when it is as durable as fsync there, otherwise none (PostgreSQL's fsync default).
+// syncMethodArgs is the --sync-method flag for a pg_basebackup/pg_rewind of dataDir run from
+// pgBindir: syncfs when it is accepted and as durable as fsync there, otherwise none
+// (PostgreSQL's fsync default).
+//   - --sync-method exists from PostgreSQL 17; a 16 binary rejects it and every clone and
+//     rewind would fail. The major comes from pgBindir (/usr/lib/postgresql/<major>/bin, the
+//     only layout config.PGBindir produces); any other shape counts as too old.
 //   - Linux before 5.8 does not report writeback errors through syncfs(2), so a failed write
 //     during the flush would let the tool exit 0 over a torn data directory (PostgreSQL
 //     documents the same caveat for recovery_init_sync_method).
 //   - syncfs flushes the data directory's filesystem, the tablespaces', and pg_wal's only
 //     when pg_wal is a symlink. A separate filesystem mounted directly AT dataDir/pg_wal
 //     (postgresql.extraVolumeMounts allows it) would be skipped; fsync walks into it.
-func syncMethodArgs(dataDir string) []string {
+func syncMethodArgs(dataDir, pgBindir string) []string {
+	if bindirMajor(pgBindir) < 17 {
+		return nil
+	}
 	rel, err := kernelRelease()
 	if err != nil || !kernelSyncfsReportsErrors(rel) {
 		return nil
@@ -43,6 +51,20 @@ func syncMethodArgs(dataDir string) []string {
 		return nil
 	}
 	return []string{syncMethodSyncfs}
+}
+
+// bindirMajor is the PostgreSQL major in a /usr/lib/postgresql/<major>/bin path, 0 for any
+// other shape.
+func bindirMajor(pgBindir string) int {
+	clean := filepath.Clean(pgBindir)
+	if filepath.Base(clean) != "bin" {
+		return 0
+	}
+	major, err := strconv.Atoi(filepath.Base(filepath.Dir(clean)))
+	if err != nil {
+		return 0
+	}
+	return major
 }
 
 // kernelSyncfsReportsErrors reports whether a kernel release string ("6.1.0-18-amd64",

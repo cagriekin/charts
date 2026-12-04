@@ -32,16 +32,20 @@ require_pg_bindir() {
 }
 
 # Prints the --sync-method flag for a flush of the data directory <pgdata> on a kernel whose
-# release is <kernel-release> (`uname -r`): `--sync-method=syncfs` when one syncfs(2) is as
-# durable as an fsync per file there (#401), nothing (PostgreSQL's fsync default) otherwise.
-# Mirrors the agent's syncMethodArgs (#402 review):
+# release is <kernel-release> (`uname -r`) by PostgreSQL <pg-major>: `--sync-method=syncfs`
+# when it is accepted and one syncfs(2) is as durable as an fsync per file there (#401),
+# nothing (PostgreSQL's fsync default) otherwise. Mirrors the agent's syncMethodArgs
+# (#402 review):
+#   - --sync-method exists from PostgreSQL 17; a 16 initdb rejects it.
 #   - Linux before 5.8 does not report writeback errors through syncfs(2), so a failed write
 #     would let the tool exit 0 over a torn directory.
 #   - syncfs reaches pg_wal only through a symlink; a separate filesystem mounted directly at
 #     <pgdata>/pg_wal would be skipped.
 # Anything unparseable selects fsync: slower, never less durable.
 sync_method_flag() {
-    local pgdata="$1" release="$2" major minor rest
+    local pgdata="$1" release="$2" pgmajor="$3" major minor rest
+    case "$pgmajor" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$pgmajor" -ge 17 ] || return 0
     major="${release%%.*}"
     rest="${release#*.}"
     [ "$rest" != "$release" ] || return 0

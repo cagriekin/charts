@@ -859,26 +859,34 @@ const (
 // followUpActions are the decisions after which the next tick has something new to see.
 // One-shot transitions only: Follow and StayPrimary are what a healthy standby and primary
 // decide on EVERY tick, so listing them would run the loop at followUpDelay forever.
+// RestartLocal is left out (#402 review): it kills a wedged single-node primary, and the
+// restarted postmaster's crash recovery has nothing to show a 1s-later tick but "not serving
+// yet". StartLocal/StartRecovery stay: their follow-up can only re-issue a Start, which is a
+// no-op while the postmaster is up, and the stuck-primary check is timed by the grace, not by
+// ticks.
 var followUpActions = map[reconcile.Action]bool{
 	reconcile.BootstrapInitdb: true,
 	reconcile.BootstrapClone:  true,
 	reconcile.Promote:         true,
 	reconcile.RejoinForward:   true,
 	reconcile.StartLocal:      true,
-	reconcile.RestartLocal:    true,
 	reconcile.StartRecovery:   true,
 }
 
 // nextTickDelay is how long the loop waits before the next tick, measured from the end of
 // the one that just ran (which took elapsed). A state change earns a follow-up after
 // followUpDelay, at most maxFollowUps in a row; otherwise the next tick is due interval
-// after the last one started, or at once if that tick ran longer than interval.
+// after the last one started, or at once if that tick ran longer than interval. The run
+// resets only on a tick that changed nothing (#402 review): resetting when the cap is hit
+// would let an action that keeps "succeeding" (a postmaster that dies after every Start)
+// earn a fresh three follow-ups every fourth tick and run the loop at ~2.7x its interval.
 func nextTickDelay(changed bool, followUps *int, elapsed, interval time.Duration) time.Duration {
-	if changed && *followUps < maxFollowUps {
+	if !changed {
+		*followUps = 0
+	} else if *followUps < maxFollowUps {
 		*followUps++
 		return followUpDelay
 	}
-	*followUps = 0
 	if d := interval - elapsed; d > 0 {
 		return d
 	}
@@ -2603,6 +2611,11 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			}
 			a.log.Warn("restart local: the postmaster did not exit before the stop deadline and was killed; starting it back up", "err", serr)
 		}
+		// The fresh postmaster gets a full grace to finish crash recovery (#402 review). The
+		// tracker's unhealthyAt still dates from the wedge, so without this the very next tick
+		// would see "not serving, past grace" and SIGKILL the recovery it just started, and a
+		// single node whose recovery outlasts one tick would never come back.
+		a.health.restarted(time.Now())
 		return a.startPostgres(ctx)
 
 	case reconcile.BootstrapInitdb:
@@ -5572,6 +5585,15 @@ func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool
 		h.unhealthyAt = now
 	}
 	return now.Sub(h.unhealthyAt) >= h.grace
+}
+
+// restarted re-arms the grace from now after a forced in-place restart, so the restarted
+// postmaster's crash recovery is judged on its own clock. A restart that never comes up is
+// still caught one grace later.
+func (h *selfHealthTracker) restarted(now time.Time) {
+	if h.wasRunning {
+		h.unhealthyAt = now
+	}
 }
 
 // nodeIDBase is the repmgr node_id of ordinal 0 (node_id = nodeIDBase + ordinal), as
