@@ -1818,6 +1818,163 @@ This catches the mistake an upgrade actually makes -- carrying the old values fi
 {{- end -}}
 
 {{- /*
+pg.agentScrapeMs -- validates the agent ServiceMonitor's interval and scrapeTimeout and renders
+"<intervalMs>,<timeoutMs>". Called from agent-servicemonitor.yaml (so the guard follows the object
+it protects, whether or not the PrometheusRule renders) and from pg.leaderSampleMaxAge.
+
+intervalMs 0 = unknown: the ServiceMonitor is off, or its interval is a zero duration (empty, 0,
+"0", "0s", ...) or null, which leaves the scrape interval to Prometheus's global default, a value
+this chart cannot see; the ServiceMonitor omits such a field the same way.
+timeoutMs is the bound on a scrape's duration: a zero or null scrapeTimeout means Prometheus's
+global scrape_timeout capped at the interval. The global value (10s by default) can be raised in
+the Prometheus config, which this chart cannot see, so the only bound it can prove is the cap:
+the interval. Assuming 10s would derive a window too small for a raised global timeout, and the
+alert could then never fire during a real split-brain.
+A scrapeTimeout longer than the interval fails: Prometheus rejects that scrape config, and the
+agent would never be scraped. With the interval unknown the ServiceMonitor omits scrapeTimeout
+too (agent-servicemonitor.yaml): a timeout cannot be checked against a global interval the chart
+cannot see, and Prometheus rejects the whole config when the timeout exceeds it, while an
+omitted timeout is the global one, which Prometheus caps at the interval.
+*/ -}}
+{{- define "pg.agentScrapeMs" -}}
+{{- $sm := (.Values.ha.agent.monitoring | default dict).serviceMonitor | default dict -}}
+{{- $ivMs := 0 -}}
+{{- $toMs := 0 -}}
+{{- if $sm.enabled -}}
+{{- $iv := $sm.interval | default "" | toString | trim -}}
+{{- $ivMs = include "pg.promDurationMs" (dict "key" "ha.agent.monitoring.serviceMonitor.interval" "value" $iv) | atoi -}}
+{{- $to := $sm.scrapeTimeout | default "" | toString | trim -}}
+{{- $toMs = include "pg.promDurationMs" (dict "key" "ha.agent.monitoring.serviceMonitor.scrapeTimeout" "value" $to) | atoi -}}
+{{- if and (gt $ivMs 0) (gt $toMs $ivMs) -}}
+{{- fail (printf "ha.agent.monitoring.serviceMonitor.scrapeTimeout %q is longer than serviceMonitor.interval %q. Prometheus rejects a scrape config whose timeout exceeds its interval, so the agent would never be scraped. Set scrapeTimeout to at most the interval (lowering the interval below the 10s default timeout needs scrapeTimeout lowered with it, e.g. scrapeTimeout %q), or raise the interval." $to $iv $iv) -}}
+{{- end -}}
+{{- if eq $toMs 0 -}}{{- $toMs = $ivMs -}}{{- end -}}
+{{- end -}}
+{{- printf "%d,%d" $ivMs $toMs -}}
+{{- end -}}
+
+{{- /*
+pg.leaderSampleMaxAge -- the freshness cutoff, in whole seconds, of PGHAAgentMultipleLeaders, or
+"" when the rule must stay unfiltered (#408). Called from agent-prometheusrule.yaml, so it only
+runs where the rule renders. The rule's `for:` hold equals the cutoff.
+
+Why a cutoff at all: a Prometheus that was itself down across a failover writes no staleness
+marker for the old leader, so its last is_leader=1 is returned for the 5m lookback beside the new
+leader's 1 and the rule reads two leaders.
+
+Why the hold equals the cutoff: right after a failover the old leader's last sample still counts
+for up to the cutoff, so the sum can read 2 for up to that long; a shorter hold pages on that
+overlap. A real split-brain, where both agents keep reporting fresh 1s, holds indefinitely and
+still fires. The hold is the alert's detection delay, so the cutoff is kept as small as is safe.
+
+The rule reads last_over_time(is_leader[cutoff]): each agent's newest real sample inside the
+window. A range selector skips staleness markers, so one failed or timed-out scrape of a live
+agent does not drop it from the sum (an instant selector would, for one evaluation, and that
+resets a long hold), while an agent with no sample for the whole window drops out.
+
+The bounds, in seconds:
+  floor: more than 2 x interval + scrapeTimeout (when the interval is known). The newest sample
+    can be up to interval + scrapeTimeout old at query time (stamped when the scrape STARTS,
+    landing when it ends); after one failed or late scrape the newest real sample is up to one
+    more interval older. A window that does not cover that lets the sum drop below 2 during a
+    REAL split-brain, every drop resets the hold, and the alert may never fire -- a dead alert
+    that reads as coverage. Strictly more, because the window is open at its old end.
+  floor 60: the hold was 1m before the cutoff existed; a smaller cutoff buys nothing and is far
+    more likely a typo (9 for 90) than a scrape interval of a few seconds.
+  ceiling below 300: Prometheus's default lookback is 5m, and a cutoff at or past it filters
+    nothing while still stretching the hold.
+
+leaderSampleMaxAgeSeconds 0 (the default) = derive max(60, 2 x interval + scrapeTimeout + 1s) from
+  the agent ServiceMonitor. With the interval unknown, or a derived value at or past the ceiling,
+  there is nothing safe to derive, and the rule renders UNFILTERED with a 1m hold, exactly as in
+  2.9.0 -- never a guessed cutoff for an operator-owned PodMonitor or scrape config.
+leaderSampleMaxAgeSeconds > 0 = an explicit cutoff, held to the bounds above. It needs a known
+  interval: with the interval unknown (ServiceMonitor off, or a zero interval) the floor cannot be
+  checked, and a window under the real scrape's floor is a dead alert, so the render fails rather
+  than trust it.
+
+An absent or nulled key fails only where the value is used (an explicit cutoff cannot be absent,
+so: the interval is known), per the #367 rule against a hidden copy of the default; with the
+interval unknown the rule is the 2.9.0 one either way, so `--reuse-values` from 2.9.0 renders.
+*/ -}}
+{{- define "pg.leaderSampleMaxAge" -}}
+{{- $rule := (.Values.ha.agent.monitoring | default dict).prometheusRule | default dict -}}
+{{- $scrape := splitList "," (include "pg.agentScrapeMs" .) -}}
+{{- $ivMs := index $scrape 0 | atoi -}}
+{{- $toMs := index $scrape 1 | atoi -}}
+{{- $minMs := add (mul $ivMs 2) $toMs -}}
+{{- $missing := or (not (hasKey $rule "leaderSampleMaxAgeSeconds")) (kindIs "invalid" $rule.leaderSampleMaxAgeSeconds) -}}
+{{- if and $missing (gt $ivMs 0) -}}
+{{- fail "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is missing. The chart's values.yaml sets it (0, derive from the agent ServiceMonitor interval), so either it was nulled, or this is `helm upgrade --reuse-values` from a chart version that predates the key (Helm then renders on the OLD chart's values.yaml; use --reset-then-reuse-values). Set it to 0, or drop the override." -}}
+{{- end -}}
+{{- if not $missing -}}
+{{- $age := $rule.leaderSampleMaxAgeSeconds -}}
+{{- if or (not (or (kindIs "int" $age) (kindIs "int64" $age) (kindIs "float64" $age))) (ne (float64 $age) (floor (float64 $age))) (lt (float64 $age) 0.0) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds must be a whole number of seconds, 0 or more, got %v. Use 0 to derive it from the agent ServiceMonitor interval." $age) -}}
+{{- end -}}
+{{- $age = int64 $age -}}
+{{- if eq $age 0 -}}
+{{- if gt $ivMs 0 -}}
+{{- $derived := max 60 (add (div $minMs 1000) 1) -}}
+{{- if lt $derived 300 -}}{{- $derived -}}{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- if or (lt $age 60) (ge $age 300) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is %d; an explicit cutoff must be from 60 to 299 seconds. It is also the alert's hold: below 60 it is most likely a typo and buys nothing over the 1m hold, and at or past Prometheus's default 5m lookback it filters nothing while delaying the page. Use 0 to derive it from the agent ServiceMonitor interval, or e.g. 90 for a 30s scrape interval." $age) -}}
+{{- end -}}
+{{- if eq $ivMs 0 -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is %d, but the chart cannot see the agent's scrape interval: the agent ServiceMonitor (ha.agent.monitoring.serviceMonitor) is off, or its interval is unset or zero, which leaves it to Prometheus's global config. An explicit window is only safe above 2 x interval + scrapeTimeout of the real scrape; below that the count drops during a real split-brain, which resets the hold, and the alert never fires while reading as coverage. Enable the agent ServiceMonitor with an explicit interval, or set leaderSampleMaxAgeSeconds to 0 to keep the unfiltered rule." $age) -}}
+{{- end -}}
+{{- if le (mul $age 1000) $minMs -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%d) must be greater than 2x the agent scrape interval plus its scrape timeout: 2 x %vs + %vs = %vs, from serviceMonitor.interval and scrapeTimeout (an unset scrapeTimeout counts as the interval: Prometheus caps its global default there, and the chart cannot see the global value). The newest is_leader sample can be up to interval + scrapeTimeout old when queried, and one failed or late scrape adds another interval; a smaller window lets the count drop below 2, which resets the alert's hold, so it may never fire during a real split-brain. Set it to 0 to derive it, raise it, or shorten the interval." $age (divf $ivMs 1000.0) (divf $toMs 1000.0) (divf $minMs 1000.0)) -}}
+{{- end -}}
+{{- $age -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+pg.promDurationMs -- parses a Prometheus duration (the Prometheus Operator's ServiceMonitor
+pattern: whole numbers, units y w d h m s ms in that order) into milliseconds, rendered as a
+string for `atoi`. "" and "0" are 0; the caller decides whether 0 is acceptable. Anything else,
+or anything over 24h (a scrape duration past that is a typo, and an unbounded one would wrap
+int64), fails naming `key`.
+*/ -}}
+{{- define "pg.promDurationMs" -}}
+{{- $v := .value -}}
+{{- if not (regexMatch "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$" $v) -}}
+{{- fail (printf "%s %q is not a Prometheus duration. Use whole numbers with units in the order y w d h m s ms, e.g. \"30s\" or \"1m30s\"." .key $v) -}}
+{{- end -}}
+{{- $ms := 0 -}}
+{{- $mult := dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000 "d" 86400000 "w" 604800000 "y" 31536000000 -}}
+{{- range $tok := regexFindAll "[0-9]+(ms|y|w|d|h|m|s)" $v -1 -}}
+{{- /* Once over 24h, later terms are skipped rather than `break`ing: break/continue in a
+       range need Go 1.18 text/template, and _helpers.tpl is parsed on every render. */ -}}
+{{- if le $ms 86400000 -}}
+{{- $digits := regexReplaceAll "^0+" (regexFind "^[0-9]+" $tok) "" -}}
+{{- $u := regexReplaceAll "^[0-9]+" $tok "" -}}
+{{- /* Bound each term before converting and multiplying, so a huge count can neither
+       overflow atoi (which would read as 0) nor wrap int64. Ten or more significant digits
+       is over 24h in every unit, the smallest being 1000000000ms. */ -}}
+{{- if gt (len $digits) 9 -}}
+{{- $ms = 86400001 -}}
+{{- else -}}
+{{- $n := $digits | default "0" | atoi -}}
+{{- if gt $n (div 86400000 (index $mult $u)) -}}
+{{- $ms = 86400001 -}}
+{{- else -}}
+{{- $ms = add $ms (mul $n (index $mult $u)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if gt $ms 86400000 -}}
+{{- fail (printf "%s %q is longer than 24h, which is not a usable scrape duration. Use e.g. \"30s\" or \"1m\"." .key $v) -}}
+{{- end -}}
+{{- $ms -}}
+{{- end -}}
+
+{{- /*
 pg.validateEtcdBootstrapImage -- the bundled etcd's RBAC-bootstrap Job runs `pg-ha-agent
 rbac-bootstrap`, so it must run the SAME image as the database pods. pg/values.yaml pins
 etcd.rbac.bootstrapImage to match ha.image and its comment says to keep them in lockstep --

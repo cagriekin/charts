@@ -1,0 +1,253 @@
+suite: pg agent PrometheusRule
+templates:
+  - templates/agent-prometheusrule.yaml
+release:
+  name: test-pg
+tests:
+  # #408: a Prometheus that was itself down across the failover writes no staleness marker for
+  # the old leader, so its last is_leader=1 sample is returned for the 5m lookback while the new
+  # leader also reports 1. With a known scrape interval only samples younger than the cutoff
+  # count, and the alert holds for the cutoff.
+  - it: derives max(60, 2 x interval + scrapeTimeout + 1) from the agent ServiceMonitor
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[1].alert
+          value: PGHAAgentMultipleLeaders
+      # This suite is shared with pgvector (symlinked), whose fullname adds -pgvector.
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: '^sum\(last_over_time\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[71s\]\) and on\(instance, job, pod\) up\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 1$'
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 71s
+      - matchRegex:
+          path: spec.groups[0].rules[1].annotations.description
+          pattern: 'is_leader=1 for 71s'
+
+  - it: the derived cutoff follows the interval
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 1m
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: '\[131s\]\) and on\(instance, job, pod\) up\{ [^}]* \}\) > 1$'
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 131s
+
+  - it: the derived cutoff is at least 60s
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 15s
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 60s
+
+  # At or past Prometheus's default 5m lookback a cutoff filters nothing and only delays the page.
+  - it: a derived cutoff reaching 300s leaves the rule unfiltered
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 2m30s
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: '^sum\(pg_ha_agent_is_leader\{ [^}]* \}\) > 1$'
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 1m
+
+  # Without the chart's ServiceMonitor the scrape interval belongs to an operator-owned
+  # PodMonitor or scrape config the chart cannot see, so the rule stays the 2.9.0 one rather
+  # than guess: a guessed cutoff below the real interval is an alert that can never fire.
+  - it: without the agent ServiceMonitor the default rule is the unfiltered 2.9.0 one
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: '^sum\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 1$'
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 1m
+
+  - it: an empty ServiceMonitor interval (Prometheus's global default) leaves the rule unfiltered
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: ""
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 1m
+
+  - it: a nulled ServiceMonitor interval is treated like an empty one
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: null
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 1m
+
+  # An explicit window must clear 2 x interval + scrapeTimeout of the real scrape; with the
+  # interval unknown the chart cannot check that, and a window below it is a dead alert.
+  - it: an explicit cutoff without the agent ServiceMonitor fails the render
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 200
+    asserts:
+      - failedTemplate:
+          errorPattern: 'leaderSampleMaxAgeSeconds is 200, but the chart cannot see the agent.s scrape interval'
+
+  - it: an explicit cutoff with an empty ServiceMonitor interval fails the render
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: ""
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 200
+    asserts:
+      - failedTemplate:
+          errorPattern: 'cannot see the agent.s scrape interval'
+
+  - it: an explicit cutoff with the agent ServiceMonitor is used as given
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 200
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: '\[200s\]\) and on\(instance, job, pod\) up\{ [^}]* \}\) > 1$'
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 200s
+
+  # An explicit cutoff is also the hold: below 60 it is most likely a typo (9 for 90) and can
+  # leave a dead alert, at or past 300 it filters nothing under the default lookback.
+  - it: an explicit cutoff below 60 fails even without the agent ServiceMonitor
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 9
+    asserts:
+      - failedTemplate:
+          errorPattern: 'leaderSampleMaxAgeSeconds is 9; an explicit cutoff must be from 60 to 299 seconds'
+
+  # The schema (0..299) rejects these first; tests/test-template.sh checks the template guard
+  # with --skip-schema-validation.
+  - it: an explicit cutoff of 300 or more fails (schema)
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 300
+    asserts:
+      - failedTemplate: {}
+
+  # The newest sample can be up to interval + scrapeTimeout old (stamped at scrape start) and one
+  # failed or late scrape adds another interval, so a window not longer than 2 x interval +
+  # scrapeTimeout can let the count drop and reset the hold. The window is open at its old end,
+  # so the boundary itself is refused.
+  - it: an explicit window of exactly 2 x interval + scrapeTimeout fails the render
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 70
+    asserts:
+      - failedTemplate:
+          errorPattern: 'leaderSampleMaxAgeSeconds \(70\) must be greater than 2x the agent scrape interval plus its scrape timeout: 2 x 30s \+ 10s = 70s'
+
+  - it: an explicit window 1s above 2 x interval + scrapeTimeout renders
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 71
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: '\[71s\]\) and on\(instance, job, pod\) up\{ [^}]* \}\) > 1$'
+
+  # An empty, "0" or nulled scrapeTimeout is Prometheus's global scrape_timeout capped at the
+  # interval; the global value is invisible to the chart, so the interval is the bound.
+  - it: an unset scrapeTimeout counts as the interval
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: ""
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 90
+    asserts:
+      - failedTemplate:
+          errorPattern: '2 x 30s \+ 30s = 90s'
+
+  - it: a nulled scrapeTimeout is treated like an empty one
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: null
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 90
+    asserts:
+      - failedTemplate:
+          errorPattern: '2 x 30s \+ 30s = 90s'
+
+  - it: an unset scrapeTimeout with a 1m interval derives 2 x 60 + 60 + 1
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 1m
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: ""
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: '\[181s\]\) and on\(instance, job, pod\) up'
+
+  - it: a "0s" interval is unknown, so the rule stays unfiltered
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 0s
+    asserts:
+      - notMatchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: last_over_time
+
+  - it: a scrapeTimeout longer than the interval fails the render
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: 40s
+    asserts:
+      - failedTemplate:
+          errorPattern: 'scrapeTimeout "40s" is longer than serviceMonitor\.interval "30s"'
+
+  - it: a negative leaderSampleMaxAgeSeconds fails the render (schema)
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: -1
+    asserts:
+      - failedTemplate: {}
+
+  # The #367 rule (no hidden copy of the default) applies where the value is used; with the
+  # interval unknown the rule is the 2.9.0 one either way, so --reuse-values from 2.9.0 renders.
+  - it: a missing leaderSampleMaxAgeSeconds fails when the agent ServiceMonitor is enabled
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: null
+    asserts:
+      - failedTemplate:
+          errorPattern: 'leaderSampleMaxAgeSeconds is missing'
+
+  - it: a missing leaderSampleMaxAgeSeconds renders the 2.9.0 rule without the agent ServiceMonitor
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: null
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 1m
