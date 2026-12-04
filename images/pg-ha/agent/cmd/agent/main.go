@@ -3811,8 +3811,94 @@ func (a *agent) verifyTLSActive(ctx context.Context) {
 // throttled check last saw: without the re-arm, a restart into plaintext stayed Ready for up to
 // tlsVerifyInterval, where the exec probe it replaced refused readiness on its first run.
 func (a *agent) startPostgres(ctx context.Context) error {
+	if err := a.clearStaleRecoveryTargets(ctx); err != nil {
+		return err
+	}
 	a.tlsCheckedAt = time.Time{}
 	return a.sup.Start(ctx)
+}
+
+// clearStaleRecoveryTargets removes a restore's recovery target from postgresql.auto.conf before
+// every start once the restore is over (#406). Standby mode honours recovery_target_* too, so a
+// standby (or a clone, which copies the file) carrying a past target stops at its first newer
+// commit and, with recovery_target_action = 'promote', promotes itself.
+//
+// recovery.signal alone does not mark a restore in flight. When standby.signal sits beside it
+// (an interrupted restore start, or a restart on a non-holder) PostgreSQL ignores it and, on
+// promotion, unlinks only standby.signal (xlog.c CleanupAfterArchiveRecovery), so a promoted
+// node can keep it indefinitely. The restore is in flight only while backup_label is still
+// there (not yet started) or pg_control says archive recovery (started, interrupted). Anything
+// else is a leftover: recovery.signal goes too, or the next primary start would re-enter
+// targeted recovery. Follow drops a recovery.signal a clone or rewind copied from its source.
+//
+// Every start goes through startPostgres with the postmaster stopped, so the edit cannot race
+// PostgreSQL's own rewrite of auto.conf. Failing to check refuses the start.
+func (a *agent) clearStaleRecoveryTargets(ctx context.Context) error {
+	recSig := filepath.Join(a.cfg.PGDATA, "recovery.signal")
+	_, rerr := os.Stat(recSig)
+	if rerr != nil && !os.IsNotExist(rerr) {
+		return fmt.Errorf("stat recovery.signal: %w", rerr)
+	}
+	if rerr == nil {
+		inFlight, err := a.restoreInFlight(ctx)
+		if err != nil {
+			return err
+		}
+		if inFlight {
+			return nil
+		}
+		if err := os.Remove(recSig); err != nil {
+			return fmt.Errorf("remove leftover recovery.signal: %w", err)
+		}
+		a.log.Warn("removed a leftover recovery.signal: no restore is in flight (no backup_label, pg_control not in archive recovery)", "path", recSig)
+	}
+	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
+	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
+	if err != nil {
+		return fmt.Errorf("clear stale recovery targets before starting: %w", err)
+	}
+	if len(removed) > 0 {
+		a.log.Warn("removed a restore's recovery target from postgresql.auto.conf: no restore is in flight, and a standby carrying it would promote itself at the target",
+			"path", autoConf, "settings", removed)
+	}
+	return nil
+}
+
+// restoreInFlight reports whether a recovery.signal belongs to a restore that has not finished:
+// a pgBackRest backup_label (PostgreSQL has not started on the restored backup yet) or pg_control
+// in archive recovery (the restore's start was interrupted). Only pgBackRest's label counts:
+// pg_rewind and pg_basebackup also leave a backup_label beside a recovery.signal they copied from
+// their source, and a kill before Follow removes that copy must not read as a restore.
+func (a *agent) restoreInFlight(ctx context.Context) (bool, error) {
+	label, err := os.ReadFile(filepath.Join(a.cfg.PGDATA, "backup_label"))
+	if err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("read backup_label: %w", err)
+	}
+	if err == nil {
+		if isPgBackRestLabel(string(label)) {
+			return true, nil
+		}
+		return false, nil
+	}
+	ci, err := a.readControlData(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read pg_control to classify recovery.signal: %w", err)
+	}
+	if ci.State == "" {
+		return false, fmt.Errorf("read pg_control to classify recovery.signal: no cluster state in pg_controldata output")
+	}
+	return ci.InRecovery, nil
+}
+
+// isPgBackRestLabel matches the LABEL line pgBackRest passes to pg_backup_start
+// ("pgBackRest backup started at <timestamp>", pgbackrest src/db/db.c).
+func isPgBackRestLabel(label string) bool {
+	for _, line := range strings.Split(label, "\n") {
+		if strings.HasPrefix(line, "LABEL: pgBackRest backup started at ") {
+			return true
+		}
+	}
+	return false
 }
 
 // reloadPostgres reloads the supervised postmaster and re-arms the TLS check (#395). `ssl` is a

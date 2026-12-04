@@ -462,6 +462,13 @@ func (n *Native) Follow(ctx context.Context, upstream Conn) error {
 	if err := atomicfile.WriteString(sig, "", 0o600); err != nil {
 		return fmt.Errorf("native: create standby.signal: %w", err)
 	}
+	// A node following a live upstream is never a targeted restore. pg_basebackup and pg_rewind
+	// copy recovery.signal from a source that promoted out of a standby-mode restore (PostgreSQL
+	// then unlinks only standby.signal), and the agent reads recovery.signal as a restore in
+	// flight that keeps its recovery target (#406).
+	if err := os.Remove(filepath.Join(n.DataDir, "recovery.signal")); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("native: remove copied recovery.signal: %w", err)
+	}
 	if err := n.ensureSlotOnUpstream(ctx, upstream); err != nil {
 		return err
 	}

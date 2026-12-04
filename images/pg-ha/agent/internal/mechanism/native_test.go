@@ -121,6 +121,21 @@ func TestNativeFollowWritesConninfoAndStandbySignal(t *testing.T) {
 	}
 }
 
+// #406: a clone or rewind copies recovery.signal from a source that promoted out of a
+// standby-mode restore; a follower must not keep it.
+func TestNativeFollowRemovesCopiedRecoverySignal(t *testing.T) {
+	n, dataDir := newTestNative(t, &fakeRunner{})
+	if err := os.WriteFile(filepath.Join(dataDir, "recovery.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Follow(context.Background(), Conn{Host: "pg-0.headless", Port: 5432, User: "repmgr"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "recovery.signal")); !os.IsNotExist(err) {
+		t.Fatalf("recovery.signal must be removed, stat: %v", err)
+	}
+}
+
 func TestNativeCloneRequiresHost(t *testing.T) {
 	n, _ := newTestNative(t, &fakeRunner{})
 	if err := n.Clone(context.Background(), Conn{}); err == nil {

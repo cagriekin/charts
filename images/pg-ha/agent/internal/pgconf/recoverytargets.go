@@ -1,0 +1,54 @@
+package pgconf
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/cagriekin/pg-ha-agent/internal/atomicfile"
+)
+
+var recoveryTargetRe = regexp.MustCompile(`(?i)^[ \t]*(recovery_target(?:_[a-z]+)?)(?:[ \t]*=|[ \t]+)`)
+
+// RemoveRecoveryTargets removes every recovery_target* setting from postgresql.auto.conf and
+// returns the names removed, once each.
+//
+// pgBackRest's restore writes the target there (`recovery_target_time`,
+// `recovery_target_action = 'promote'`, ...) and nothing removes it after the restore promotes.
+// PostgreSQL ignores it on a primary but honours it on every later recovery of that directory,
+// standby mode included, and pg_basebackup copies the file to every clone. A standby carrying a
+// past target stops at its first newer commit and promotes: a second writer (VIBEC-969).
+//
+// The caller runs with the postmaster stopped, the same rule as RemoveRecoveryConfig: PostgreSQL
+// rewrites this file wholesale on ALTER SYSTEM. A missing file has nothing to remove.
+func RemoveRecoveryTargets(confPath string) ([]string, error) {
+	data, err := os.ReadFile(confPath)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", confPath, err)
+	}
+	var removed []string
+	kept := make([]string, 0)
+	for _, ln := range strings.Split(string(data), "\n") {
+		if m := recoveryTargetRe.FindStringSubmatch(ln); m != nil {
+			name := strings.ToLower(m[1])
+			if !slices.Contains(removed, name) {
+				removed = append(removed, name)
+			}
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	content := strings.TrimRight(strings.Join(kept, "\n"), "\n") + "\n"
+	if err := atomicfile.Write(confPath, []byte(content), 0o600); err != nil {
+		return nil, fmt.Errorf("write %s: %w", confPath, err)
+	}
+	return removed, nil
+}

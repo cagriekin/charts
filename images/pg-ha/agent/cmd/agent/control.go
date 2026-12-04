@@ -283,9 +283,10 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 			"node", a.cfg.PodName)
 	}
 	// SAY SO when a pgBackRest restore's recovery.signal is also present (#298 review). When
-	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins -- so the restore's
-	// recovery_target/--target-action=promote is not honoured and the node sits in recovery
-	// instead of coming up as a primary at the target. That is still the right answer here (a
+	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins. Standby mode still
+	// honours recovery_target_* (startPostgres keeps them while recovery.signal exists, #406), so
+	// a non-holder can stop at the target and promote; the holder fences that, which is why the
+	// restart belongs on the pod that holds the lease. That is still the right answer here (a
 	// non-holder that promoted itself at the target would be a second writer, which is the whole
 	// point of this function), but it is the single most confusing shape an operator can hit on
 	// the documented restore-then-POST-/v1/restart path, so it must not be silent: the fix is to

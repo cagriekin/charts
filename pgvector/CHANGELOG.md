@@ -1,5 +1,20 @@
 # pgvector chart changelog
 
+## Unreleased
+
+### Fixed
+
+- **A PITR restore's recovery target no longer makes standbys promote themselves (#406).**
+  pgBackRest writes `recovery_target_*` into `postgresql.auto.conf`, and nothing removed it
+  after the restore promoted. `pg_basebackup` copies that file to every clone, and PostgreSQL
+  honours the target in standby mode too, so a standby cloned from the restored primary stopped
+  at its first newer commit and promoted itself, leaving a second writer and a standby that
+  could not rewind or stream afterwards. The agent now removes every `recovery_target*` setting
+  before each PostgreSQL start unless a restore is still in flight (`recovery.signal` with
+  pgBackRest's `backup_label` present or `pg_control` in archive recovery). A `recovery.signal` left behind
+  by a restore that promoted in standby mode is removed too, and a follower drops one copied
+  from its clone or rewind source. Each removal is logged. `restore_command` stays.
+
 ## 2.9.0 - 2026-11-29
 
 ### Added
