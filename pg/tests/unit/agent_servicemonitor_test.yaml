@@ -1,0 +1,108 @@
+suite: pg agent ServiceMonitor
+templates:
+  - templates/agent-servicemonitor.yaml
+release:
+  name: test-pg
+tests:
+  # #408: the duration guards follow the ServiceMonitor itself, not only the PrometheusRule.
+  - it: renders the default interval and scrapeTimeout
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+    asserts:
+      - equal:
+          path: spec.endpoints[0].interval
+          value: 30s
+      - equal:
+          path: spec.endpoints[0].scrapeTimeout
+          value: 10s
+
+  - it: a scrapeTimeout longer than the interval fails without the PrometheusRule
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: 40s
+    asserts:
+      - failedTemplate:
+          errorPattern: 'scrapeTimeout "40s" is longer than serviceMonitor\.interval "30s"'
+
+  - it: a huge interval fails instead of wrapping int64
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 300000000y
+    asserts:
+      - failedTemplate:
+          errorPattern: 'is longer than 24h'
+
+  - it: a 24h interval renders
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 1d
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: 10s
+    asserts:
+      - equal:
+          path: spec.endpoints[0].interval
+          value: 1d
+
+  - it: one millisecond over 24h fails
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 1d1ms
+    asserts:
+      - failedTemplate:
+          errorPattern: 'interval "1d1ms" is longer than 24h'
+
+  - it: a ten-digit count is over 24h in any unit, not a parse error
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 1000000000ms
+    asserts:
+      - failedTemplate:
+          errorPattern: 'is longer than 24h'
+
+  # Empty, "0" or null is Prometheus's global default: the field is omitted, because an unquoted
+  # 0 renders as a YAML integer the ServiceMonitor CRD rejects.
+  # With the interval left to the global config the timeout cannot be checked against it, and
+  # Prometheus rejects a timeout longer than the interval, so the timeout is omitted too.
+  - it: an empty interval is omitted, and the scrapeTimeout with it
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: ""
+    asserts:
+      - notExists:
+          path: spec.endpoints[0].interval
+      - notExists:
+          path: spec.endpoints[0].scrapeTimeout
+
+  - it: a "0" interval and a null scrapeTimeout are omitted
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: "0"
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: null
+    asserts:
+      - notExists:
+          path: spec.endpoints[0].interval
+      - notExists:
+          path: spec.endpoints[0].scrapeTimeout
+
+  # Any zero duration is the same "unset" pg.agentScrapeMs reads, so the ServiceMonitor and the
+  # rule's window agree (#408).
+  - it: zero durations with units are omitted
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 0s
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: 0ms
+    asserts:
+      - notExists:
+          path: spec.endpoints[0].interval
+      - notExists:
+          path: spec.endpoints[0].scrapeTimeout
+
+  - it: an unquoted 0 passes the schema and is omitted
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 0
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: 0
+    asserts:
+      - notExists:
+          path: spec.endpoints[0].interval
+      - notExists:
+          path: spec.endpoints[0].scrapeTimeout

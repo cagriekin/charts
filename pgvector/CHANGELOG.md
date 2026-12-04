@@ -45,6 +45,49 @@
     trigger a failover either: no standby can be proven to hold the WAL the primary is still
     replaying, so the warning leaves that choice to the operator. Takes effect with the next pg-ha image.
 
+### Added
+
+- **`ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (#408).** The window and
+  hold of `PGHAAgentMultipleLeaders`, default `0`: derived as max(60, 2 x `interval` +
+  `scrapeTimeout` + 1) from the agent ServiceMonitor when it is enabled with an explicit
+  interval (71s for the 30s/10s defaults), otherwise the rule stays as in 2.9.0. An explicit
+  value must be 60-299, needs the agent ServiceMonitor enabled with an explicit `interval`, and
+  must be more than 2 x `interval` + `scrapeTimeout`; an unset `scrapeTimeout` counts as the
+  interval. The bundled agent rules select on the `service` label the Prometheus Operator adds to
+  ServiceMonitor targets, so a PodMonitor or custom scrape config must set
+  `service=<fullname>-headless` (e.g. by relabeling) for any of them to match; the window then
+  stays `0` (unfiltered), because the chart cannot check it against that scrape interval.
+
+### Fixed
+
+- **`PGHAAgentMultipleLeaders` no longer pages on a failover across a Prometheus restart (#408).**
+  Prometheus writes no staleness marker for a target it lost while it was itself down, so the
+  old leader's last `is_leader=1` stayed visible for the 5m lookback beside the new leader's
+  `1`, and the rule read two leaders. With a window (above) the rule counts each agent by its
+  newest sample inside it (`last_over_time`), so the stale sample drops out, and one failed
+  scrape of a live agent no longer drops it for an evaluation; an agent whose scrape target is
+  gone (a deleted pod) still drops out at once (`and on(instance, job, pod) up`), so a rolling update
+  that moves leadership twice does not page. The alert holds for the window
+  instead of 1m, because the old leader's last sample keeps counting for up to that long after
+  a failover; a real split-brain still fires, after the window.
+
+  **Upgrade note.** With the agent ServiceMonitor enabled, these renders that worked on 2.9.0
+  now fail, each with a message naming the fix:
+  - `helm upgrade --reuse-values` from 2.9.0 with `ha.agent.monitoring.prometheusRule.enabled`:
+    the new key is missing from the reused values. Use `--reset-then-reuse-values`, or set
+    `leaderSampleMaxAgeSeconds: 0`. Without the agent ServiceMonitor the rule is unchanged and
+    the missing key is not an error.
+  - A `scrapeTimeout` longer than the `interval` (Prometheus rejects that scrape config, so the
+    agent was never scraped), an `interval` or `scrapeTimeout` that is not a Prometheus duration
+    (the ServiceMonitor CRD rejected it at apply time anyway; the schema now checks the pattern),
+    or one longer than 24h.
+  - An explicit `leaderSampleMaxAgeSeconds` with the agent ServiceMonitor off, or with its
+    `interval` unset or zero: the chart cannot check the window against the scrape interval.
+    Enable the agent ServiceMonitor with an explicit `interval`, or set it to `0`.
+  - Not a failure: with the agent ServiceMonitor `interval` unset or zero, `scrapeTimeout` is now
+    omitted from it too, so Prometheus's global timeout (capped at the interval) applies; a
+    timeout longer than the global interval made Prometheus reject the scrape config.
+
 ## 2.9.0 - 2026-11-29
 
 ### Added
