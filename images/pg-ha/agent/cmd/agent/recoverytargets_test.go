@@ -18,7 +18,7 @@ const restoredAutoConf = "restore_command = 'pgbackrest --stanza=db archive-get 
 	"recovery_target_time = '2026-12-04 09:34:25+00'\n" +
 	"recovery_target_action = 'promote'\n"
 
-func newRecoveryTargetAgent(t *testing.T, pm *fakePostmaster, signals ...string) (*agent, string) {
+func newRecoveryTargetAgent(t *testing.T, pm *fakePostmaster, leader bool, signals ...string) (*agent, string) {
 	t.Helper()
 	pgdata := t.TempDir()
 	if err := os.WriteFile(filepath.Join(pgdata, "postgresql.auto.conf"), []byte(restoredAutoConf), 0o600); err != nil {
@@ -33,6 +33,7 @@ func newRecoveryTargetAgent(t *testing.T, pm *fakePostmaster, signals ...string)
 		cfg: &config.Config{PodName: "pg-0", PGDATA: pgdata},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		sup: process.NewSupervisor(pm),
+		dcs: &fakeDCS{leader: leader},
 	}, pgdata
 }
 
@@ -50,18 +51,21 @@ func readAutoConf(t *testing.T, pgdata string) string {
 // themselves are never touched.
 func TestStartPostgresKeepsTargetsOnlyForTheRestoreStart(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		signals  []string
-		wantKeep bool
+		name        string
+		leader      bool
+		signals     []string
+		wantKeep    bool
+		wantStandby bool
 	}{
-		{"restore's own start: recovery.signal only", []string{"recovery.signal"}, true},
-		{"standby mode: standby.signal", []string{"standby.signal"}, false},
-		{"standby mode wins over recovery.signal", []string{"recovery.signal", "standby.signal"}, false},
-		{"primary: no signal", nil, false},
+		{"restore's own start on the holder: recovery.signal only", true, []string{"recovery.signal"}, true, false},
+		{"lease lost before the start: read-only, no target", false, []string{"recovery.signal"}, false, true},
+		{"standby mode: standby.signal", true, []string{"standby.signal"}, false, true},
+		{"standby mode wins over recovery.signal", true, []string{"recovery.signal", "standby.signal"}, false, true},
+		{"primary: no signal", true, nil, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pm := &fakePostmaster{}
-			a, pgdata := newRecoveryTargetAgent(t, pm, tc.signals...)
+			a, pgdata := newRecoveryTargetAgent(t, pm, tc.leader, tc.signals...)
 			if err := a.startPostgres(context.Background()); err != nil {
 				t.Fatalf("startPostgres: %v", err)
 			}
@@ -78,8 +82,16 @@ func TestStartPostgresKeepsTargetsOnlyForTheRestoreStart(t *testing.T) {
 			}
 			for _, s := range tc.signals {
 				if _, err := os.Stat(filepath.Join(pgdata, s)); err != nil {
-					t.Errorf("%s must not be touched: %v", s, err)
+					t.Errorf("%s must not be removed: %v", s, err)
 				}
+			}
+			_, serr := os.Stat(filepath.Join(pgdata, "standby.signal"))
+			if got := serr == nil; got != tc.wantStandby {
+				t.Errorf("standby.signal present = %v, want %v", got, tc.wantStandby)
+			}
+			// Only the holder's restore start promotes itself, so only it arms the fence.
+			if got := a.servingRW.Load(); got != tc.wantKeep {
+				t.Errorf("servingRW = %v, want %v", got, tc.wantKeep)
 			}
 		})
 	}
@@ -88,7 +100,7 @@ func TestStartPostgresKeepsTargetsOnlyForTheRestoreStart(t *testing.T) {
 // ALTER SYSTEM rewrites postgresql.auto.conf wholesale, so a running postmaster's file is never
 // edited; Start is a no-op there anyway.
 func TestStartPostgresLeavesARunningServersAutoConf(t *testing.T) {
-	a, pgdata := newRecoveryTargetAgent(t, &fakePostmaster{running: true}, "standby.signal")
+	a, pgdata := newRecoveryTargetAgent(t, &fakePostmaster{running: true}, true, "standby.signal")
 	if err := a.startPostgres(context.Background()); err != nil {
 		t.Fatalf("startPostgres: %v", err)
 	}
@@ -101,7 +113,7 @@ func TestStartPostgresLeavesARunningServersAutoConf(t *testing.T) {
 // which kind of start this is.
 func TestStartPostgresRefusesOnAnUnreadableSignal(t *testing.T) {
 	pm := &fakePostmaster{}
-	a, pgdata := newRecoveryTargetAgent(t, pm)
+	a, pgdata := newRecoveryTargetAgent(t, pm, true)
 	a.cfg.PGDATA = filepath.Join(pgdata, "postgresql.auto.conf")
 	if err := a.startPostgres(context.Background()); err == nil {
 		t.Fatal("startPostgres must fail when the signal files cannot be read")

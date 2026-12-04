@@ -267,6 +267,18 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 		return nil // nothing to start in a role; the loop will bootstrap or clone
 	}
 	holdsLease := a.dcs.IsLeader()
+	// The holder's interrupted restore (#406), checked before pg_control so an unreadable control
+	// file cannot cost it its target: recovery.signal without standby.signal is left as it is.
+	// startPostgres re-checks holdership right before the start.
+	if holdsLease {
+		resume, rerr := a.resumingTargetedRestore()
+		if rerr != nil {
+			return fmt.Errorf("control restart: %w", rerr)
+		}
+		if resume {
+			return nil
+		}
+	}
 	cd, err := a.readControlData(ctx)
 	switch {
 	case err != nil:
@@ -274,17 +286,6 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 	case cd.InRecovery:
 		// standby-state data: assert what the control file already says, exactly as StartLocal
 		// does. InRecovery comes from pg_control, never from the file, so the two can disagree.
-		// Except on the holder resuming an interrupted targeted restore (#406), the same
-		// exception StartLocal makes: adding standby.signal there would drop the restore's target.
-		if holdsLease {
-			resume, rerr := a.resumingTargetedRestore()
-			if rerr != nil {
-				return fmt.Errorf("control restart: %w", rerr)
-			}
-			if resume {
-				return nil
-			}
-		}
 	case holdsLease:
 		// primary-state data on the lease holder: act()'s StartLocal would clear the signal and
 		// come up read-write here, but only after unsafeToServe. Leave the directory untouched.
