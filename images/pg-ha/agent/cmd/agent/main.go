@@ -3846,6 +3846,17 @@ func (a *agent) clearRecoveryTargets() error {
 	if recoverySig && !standbySig {
 		return nil
 	}
+	// An unfinished restore keeps its target even in standby mode (#406 review): recovery.signal
+	// is still there (PostgreSQL removes it when the restore promotes) and this volume carries an
+	// unadopted restore record. That is a PITR landing on a pod that is not the lease holder (it
+	// comes up through StartRecovery, then wins the lease on its claim) or a restore interrupted
+	// mid-replay; stripping the target would replay past it. A clone drops the record and an
+	// adopted restore has no claim, so neither shape reaches here.
+	if recoverySig && a.localRestoredAt() != "" {
+		a.log.Info("keeping the recovery target: this volume carries an unfinished restore (#406)",
+			"pgdata", a.cfg.PGDATA, "standby_signal", standbySig)
+		return nil
+	}
 	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
 	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
 	if err != nil {

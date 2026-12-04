@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/cagriekin/pg-ha-agent/internal/config"
+	"github.com/cagriekin/pg-ha-agent/internal/pgbackrest"
 	"github.com/cagriekin/pg-ha-agent/internal/process"
 )
 
@@ -79,6 +80,42 @@ func TestStartPostgresKeepsTargetsOnlyForTheRestoreStart(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(pgdata, s)); err != nil {
 					t.Errorf("%s must not be touched: %v", s, err)
 				}
+			}
+		})
+	}
+}
+
+// #406 review: a restore that has not promoted (recovery.signal still present) on a volume whose
+// restore record is unadopted keeps its target even in standby mode -- a PITR landing on a pod
+// that is not the lease holder, or one interrupted mid-replay. An adopted record, or none (a
+// clone drops it), strips as usual.
+func TestStartPostgresKeepsTargetsForAnUnfinishedRestore(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		record   string
+		signals  []string
+		wantKeep bool
+	}{
+		{"unadopted record, both signals", "exitCode=0\nrestoredAt=2026-12-04T09:00:00Z\n", []string{"recovery.signal", "standby.signal"}, true},
+		{"adopted record, both signals", "exitCode=0\nrestoredAt=2026-12-04T09:00:00Z\nadoptedAt=2026-12-04T10:00:00Z\n", []string{"recovery.signal", "standby.signal"}, false},
+		{"unadopted record, promoted (standby.signal only)", "exitCode=0\nrestoredAt=2026-12-04T09:00:00Z\n", []string{"standby.signal"}, false},
+		{"no record, both signals", "", []string{"recovery.signal", "standby.signal"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a, pgdata := newRecoveryTargetAgent(t, pm, tc.signals...)
+			a.pgbr = pgbackrest.Client{StatusPath: a.cfg.RestoreStatusPath()}
+			if tc.record != "" {
+				if err := os.WriteFile(a.cfg.RestoreStatusPath(), []byte(tc.record), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.startPostgres(context.Background()); err != nil {
+				t.Fatalf("startPostgres: %v", err)
+			}
+			got := readAutoConf(t, pgdata)
+			if kept := strings.Contains(got, "recovery_target_time"); kept != tc.wantKeep {
+				t.Errorf("targets kept = %v, want %v; auto.conf:\n%s", kept, tc.wantKeep, got)
 			}
 		})
 	}

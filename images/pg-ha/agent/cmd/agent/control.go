@@ -292,7 +292,7 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 	// the documented restore-then-POST-/v1/restart path, so it must not be silent: the fix is to
 	// restart on the pod that holds the lease, which this function leaves untouched.
 	if _, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "recovery.signal")); serr == nil {
-		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, so the restore's recovery target settings are removed before the start (#406) and the data replays as a standby instead of promoting at the target. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
+		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, so unless this volume's restore record is still unadopted the restore's recovery target settings are removed before the start (#406) and the data replays as a standby instead of promoting at the target. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
 			"node", a.cfg.PodName, "pgdata", a.cfg.PGDATA)
 	}
 	if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
