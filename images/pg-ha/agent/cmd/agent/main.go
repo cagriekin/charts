@@ -902,6 +902,7 @@ func (a *agent) tick(ctx context.Context) {
 	a.publishStatus(ctx, obs.Local)
 	dec := reconcile.Decide(obs)
 	observe.Audit(a.log, obs.HoldLease, dec.Action.String(), dec.Target, dec.Reason)
+	a.publishStandbyUnstartable(dec)
 	// #273: a lag-refused promotion is the one ReleaseLease an operator has to hear about
 	// -- the cluster stays without a primary until a closer candidate appears, the primary
 	// returns, or they accept the loss. Counted per refusal (the alert's signal), logged at
@@ -3854,7 +3855,7 @@ func (a *agent) startStandby(ctx context.Context) error {
 	if err := a.startPostgres(ctx); err != nil {
 		return err
 	}
-	a.standbyStartPending = true
+	a.standbyStartPending, a.standbyServingSince = true, time.Time{}
 	return nil
 }
 
@@ -4776,10 +4777,13 @@ func (a *agent) unstartableRecloneMarker() string {
 // A saturated postmaster (too_many_connections) counts as serving: it is past recovery and
 // answering, only out of slots. Left pending, a crash hours later would count as a failed start.
 func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused bool) {
+	// The clock restarts only when the postmaster is gone (#404 review), not on a missed probe:
+	// a busy standby whose probe times out now and then would otherwise never complete the
+	// proof, and old failures would sit on the volume waiting for one more.
 	serving := o.Local.Running || a.localSaturated
-	if !serving {
+	if !o.LocalProcessAlive && !serving {
 		a.standbyServingSince = time.Time{}
-	} else if a.standbyServingSince.IsZero() {
+	} else if serving && a.standbyServingSince.IsZero() {
 		a.standbyServingSince = time.Now()
 	}
 	switch {
@@ -4811,8 +4815,7 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 			a.log.Info("standby start exited before serving with no sign of unrecoverable data; not counted toward a re-clone")
 		}
 	}
-	failing := a.standbyStartFailures >= standbyStartFailureLimit
-	o.StandbyUnstartable = failing
+	o.StandbyUnstartable = a.standbyStartFailures >= standbyStartFailureLimit
 	if o.StandbyUnstartable {
 		tl, err := highestWALTimeline(filepath.Join(a.cfg.PGDATA, "pg_wal"))
 		if err != nil {
@@ -4839,11 +4842,14 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 		a.warnOnce(&a.unstartableMarkerWarned, "read the unstartable re-clone marker; treating the re-clone as spent", "path", a.unstartableRecloneMarker(), "err", err)
 		o.UnstartableRecloneSpent = true
 	}
-	// Stuck: starts keep failing on the data and the agent will not re-clone, because the one
-	// re-clone is spent or pg_wal cannot be read. Decide escalates no further, so this gauge is
-	// what pages (#404 review). From the raw count, not o.StandbyUnstartable, which the pg_wal
-	// read failure withholds.
-	a.metr.SetStandbyUnstartable(failing && (o.UnstartableRecloneSpent || !o.StandbyUnstartable))
+}
+
+// publishStandbyUnstartable sets the stuck gauge (#404 review): starts keep failing on the data
+// and this tick did not re-clone, whatever kept Decide from it -- the one re-clone already spent,
+// an unreadable pg_wal, no reachable leader, or local history the leader lacks. Read from the
+// decision rather than re-derived, so a new guard in Decide cannot silently disarm the page.
+func (a *agent) publishStandbyUnstartable(dec reconcile.Decision) {
+	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit && dec.Action != reconcile.RecloneLocal)
 }
 
 // standbyServeProof is how long a start must keep serving before it counts as good.
@@ -4891,7 +4897,11 @@ func (a *agent) loadStandbyStartFailures() {
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || n < 0 {
+		// Removed, not kept: every later reset is a no-op at zero and would leave it behind.
 		a.log.Warn("malformed failed standby start count; starting from zero", "path", a.standbyStartFailuresPath(), "content", strings.TrimSpace(string(b)))
+		if rerr := os.Remove(a.standbyStartFailuresPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			a.log.Warn("remove the malformed failed standby start count", "path", a.standbyStartFailuresPath(), "err", rerr)
+		}
 		return
 	}
 	a.standbyStartFailures = n
@@ -4916,13 +4926,18 @@ func (a *agent) warnOnce(latch *bool, msg string, args ...any) {
 // The evidence is a recovery-specific message, never a PANIC as such (#404 review): a PANIC on
 // ENOSPC or EIO while writing pg_control or a restartpoint is a full or failing volume, and a
 // re-clone onto it can only fail too, wasting the one attempt. Matched:
-//   - the checkpoint record recovery starts from is missing or unreadable (the #404 shape,
-//     "could not locate a valid checkpoint record", and its "invalid ... checkpoint record"
-//     variants), or its redo location cannot be found;
-//   - the checkpoint's timeline does not fit this directory's history;
-//   - WAL replay hit references to pages the data directory does not have;
-//   - a requested timeline that is not in, or does not cover, this data directory's history.
+//   - a PANIC that the checkpoint record recovery starts from is not valid (the #404 shape,
+//     "could not locate a valid checkpoint record", and "invalid checkpoint record"), or that
+//     its redo location cannot be found;
+//   - a PANIC that the checkpoint's timeline does not fit this directory's history;
+//   - a PANIC that WAL replay hit references to pages the data directory does not have;
+//   - a FATAL that a requested timeline is not in, or does not cover, this directory's history.
 //
+// Every start the agent counts runs in standby mode (standby.signal), where WAL that is merely
+// MISSING -- an archive or upstream outage -- makes the startup process wait and retry, not
+// PANIC. So a checkpoint PANIC there means the record that IS there is not the one pg_control
+// expects: diverged data, not an outage (#404 review). "could not locate required checkpoint
+// record" (a backup_label whose WAL cannot be fetched) is that outage shape and is not matched.
 // A line naming an out-of-space or I/O error never counts, even if it also matches.
 //
 // It reads the postmaster's stderr. With logging_collector=on (default off in this image), or
@@ -4933,15 +4948,17 @@ func dataUnrecoverableEvidence(stderr string) string {
 		if strings.Contains(line, "No space left on device") || strings.Contains(line, "Input/output error") {
 			continue
 		}
+		isPanic := strings.Contains(line, "PANIC:")
+		isFatal := strings.Contains(line, "FATAL:")
 		switch {
-		case strings.Contains(line, "checkpoint record"),
-			strings.Contains(line, "could not find redo location"),
-			strings.Contains(line, "WAL contains references to invalid pages"),
-			strings.Contains(line, "is not a child of this server's history"),
-			strings.Contains(line, "does not contain minimum recovery point"):
-			if strings.Contains(line, "PANIC:") || strings.Contains(line, "FATAL:") {
-				return strings.TrimSpace(line)
-			}
+		case isPanic && (strings.Contains(line, "could not locate a valid checkpoint record") ||
+			strings.Contains(line, "invalid checkpoint record") ||
+			strings.Contains(line, "could not find redo location") ||
+			strings.Contains(line, "unexpected timeline ID") ||
+			strings.Contains(line, "WAL contains references to invalid pages")),
+			isFatal && (strings.Contains(line, "is not a child of this server's history") ||
+				strings.Contains(line, "does not contain minimum recovery point")):
+			return strings.TrimSpace(line)
 		}
 	}
 	return ""

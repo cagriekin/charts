@@ -5306,6 +5306,11 @@ func TestDataUnrecoverableEvidence(t *testing.T) {
 		{"[44] PANIC:  could not fsync file \"global/pg_control\": Input/output error", false},
 		{"[44] PANIC:  could not write to file \"global/pg_control\": No space left on device (checkpoint record)", false},
 		{"[44] LOG:  invalid record length at 0/5000060: expected at least 24, got 0", false},
+		{"[44] PANIC:  unexpected timeline ID 4 (after 3) in checkpoint record", true},
+		// A backup_label whose WAL cannot be fetched is an archive outage, not diverged data, and
+		// a checkpoint message at FATAL is not the standby-mode PANIC (#404 review).
+		{"[44] FATAL:  could not locate required checkpoint record at 0/5000060", false},
+		{"[44] FATAL:  invalid checkpoint record", false},
 		{"[44] FATAL:  requested timeline 4 is not a child of this server's history", true},
 		{"[44] FATAL:  requested timeline 4 does not contain minimum recovery point 0/9000000 on timeline 3", true},
 		{"[41] LOG:  startup process (PID 44) was terminated by signal 9: Killed", false},
@@ -5356,6 +5361,31 @@ func TestTheStandbyStartFailureCountSurvivesARestart(t *testing.T) {
 	}
 }
 
+// #404 review: a missed probe on a live postmaster does not restart the serve proof, or a busy
+// standby whose probe times out now and then would never complete it. A malformed persisted
+// count is removed at load, since later zero resets are no-ops.
+func TestAMissedProbeKeepsTheServeProofClock(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a.standbyStartPending = true
+	a.setStandbyStartFailures(2)
+	since := time.Now().Add(-standbyServeProof + time.Minute)
+	a.standbyServingSince = since
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}, LocalProcessAlive: true}
+	a.observeStandbyStartFailures(&o, false)
+	if !a.standbyServingSince.Equal(since) {
+		t.Fatal("a missed probe on a live postmaster must not restart the serve proof")
+	}
+	if err := os.WriteFile(a.standbyStartFailuresPath(), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	b.cfg.PGDATA = a.cfg.PGDATA
+	b.loadStandbyStartFailures()
+	if _, err := os.Stat(b.standbyStartFailuresPath()); b.standbyStartFailures != 0 || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a malformed count must load as zero and be removed: count=%d stat err=%v", b.standbyStartFailures, err)
+	}
+}
+
 // #404 review: a hot standby serves at consistency and can still PANIC later in replay. A start
 // that serves briefly and then dies on its data counts.
 func TestAStartThatServesBrieflyThenDiesOnItsDataCounts(t *testing.T) {
@@ -5371,18 +5401,32 @@ func TestAStartThatServesBrieflyThenDiesOnItsDataCounts(t *testing.T) {
 	}
 }
 
-// #404 review: when pg_wal cannot be read the agent will not re-clone either, so the stuck gauge
-// must fire from the raw count rather than from the withheld StandbyUnstartable.
-func TestTheUnstartableGaugeFiresWhenPgWalIsUnreadable(t *testing.T) {
+// #404 review: the stuck gauge fires whenever starts keep failing on the data and the tick did
+// not re-clone, whatever kept Decide from it (spent, unreadable pg_wal, no reachable leader,
+// local history the leader lacks).
+func TestTheUnstartableGaugeFollowsTheDecision(t *testing.T) {
+	gauge := func(a *agent) string {
+		for _, line := range strings.Split(metricsText(a.metr), "\n") {
+			if strings.HasPrefix(line, "pg_ha_agent_standby_unstartable ") {
+				return line
+			}
+		}
+		return ""
+	}
 	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
 	a.standbyStartFailures = standbyStartFailureLimit
-	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
-	a.observeStandbyStartFailures(&o, false)
-	if o.StandbyUnstartable {
-		t.Fatal("a missing pg_wal must withhold StandbyUnstartable")
+	a.publishStandbyUnstartable(reconcile.Decision{Action: reconcile.StartLocal})
+	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 1" {
+		t.Fatalf("failing and not re-cloning must page, got %q", got)
 	}
-	if !strings.Contains(metricsText(a.metr), "pg_ha_agent_standby_unstartable 1") {
-		t.Fatal("the stuck gauge must be 1 when the re-clone is withheld")
+	a.publishStandbyUnstartable(reconcile.Decision{Action: reconcile.RecloneLocal})
+	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 0" {
+		t.Fatalf("a tick that re-clones is not stuck, got %q", got)
+	}
+	a.standbyStartFailures = standbyStartFailureLimit - 1
+	a.publishStandbyUnstartable(reconcile.Decision{Action: reconcile.StartLocal})
+	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 0" {
+		t.Fatalf("below the limit is not stuck, got %q", got)
 	}
 }
 
