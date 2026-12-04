@@ -47,15 +47,16 @@ require_pg_bindir() {
 # reported on stderr, not swallowed.
 sync_method_flag() {
     local pgdata="$1" release="$2" pgmajor="$3" major minor rest dev_data dev_wal fsdir fstype
-    case "$pgmajor" in ''|*[!0-9]*) return 0 ;; esac
-    [ "$pgmajor" -ge 17 ] || return 0
+    case "$pgmajor" in ''|*[!0-9]*) echo "sync_method_flag: PostgreSQL major '${pgmajor}' unparseable; keeping per-file fsync" >&2; return 0 ;; esac
+    [ "$pgmajor" -ge 17 ] || { echo "sync_method_flag: PostgreSQL ${pgmajor} has no --sync-method; keeping per-file fsync" >&2; return 0; }
     major="${release%%.*}"
     rest="${release#*.}"
-    [ "$rest" != "$release" ] || return 0
+    [ "$rest" != "$release" ] || { echo "sync_method_flag: kernel release '${release}' unparseable; keeping per-file fsync" >&2; return 0; }
     minor="${rest%%[!0-9]*}"
-    case "$major" in ''|*[!0-9]*) return 0 ;; esac
-    [ -n "$minor" ] || return 0
+    case "$major" in ''|*[!0-9]*) echo "sync_method_flag: kernel release '${release}' unparseable; keeping per-file fsync" >&2; return 0 ;; esac
+    [ -n "$minor" ] || { echo "sync_method_flag: kernel release '${release}' unparseable; keeping per-file fsync" >&2; return 0; }
     if [ "$major" -lt 5 ] || { [ "$major" -eq 5 ] && [ "$minor" -lt 8 ]; }; then
+        echo "sync_method_flag: kernel ${release} predates 5.8 (syncfs does not report write errors); keeping per-file fsync" >&2
         return 0
     fi
     fsdir="$pgdata"
@@ -66,7 +67,7 @@ sync_method_flag() {
     fi
     case "$fstype" in
         ef53|58465342|9123683e|794c7630|1021994) ;;
-        *) return 0 ;;
+        *) echo "sync_method_flag: filesystem type 0x${fstype} of ${fsdir} is not on the syncfs allow-list; keeping per-file fsync" >&2; return 0 ;;
     esac
     if [ -d "$pgdata/pg_wal" ] && [ ! -L "$pgdata/pg_wal" ]; then
         # A stat that fails prints nothing; two empty results would compare equal and pass a
@@ -77,7 +78,7 @@ sync_method_flag() {
             echo "sync_method_flag: cannot read the device of ${pgdata} or its pg_wal; keeping per-file fsync" >&2
             return 0
         fi
-        [ "$dev_data" = "$dev_wal" ] || return 0
+        [ "$dev_data" = "$dev_wal" ] || { echo "sync_method_flag: ${pgdata}/pg_wal is a separate mount syncfs would skip; keeping per-file fsync" >&2; return 0; }
     fi
     echo "--sync-method=syncfs"
 }

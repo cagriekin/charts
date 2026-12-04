@@ -531,7 +531,10 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 // recreates each source tablespace at the source's path, and its syncfs pass then reaches
 // those filesystems unchecked. A FUSE-backed tablespace would be flushed by nothing. So a
 // source with any user tablespace, or one whose tablespaces cannot be listed, clones with
-// per-file fsync: slower, never less durable.
+// per-file fsync: slower, never less durable. The check runs once, before the backup: a
+// tablespace CREATEd on the source while a clone is in flight is not seen. That window is
+// accepted -- creating a tablespace on a FUSE mount mid-clone is an operator action that the
+// next clone or rewind (which re-checks the links on disk) catches.
 func (n *Native) cloneSyncMethodArgs(ctx context.Context, source Conn) []string {
 	sm := syncMethodArgs(n.DataDir, n.PGBindir)
 	if len(sm) == 0 {

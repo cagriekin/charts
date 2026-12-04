@@ -88,6 +88,30 @@ func TestSelfHealthRestartTreatsRecoveryAsStartup(t *testing.T) {
 	}
 }
 
+// Peers appearing (replicas raised to recover) end the restart disarm: a restarted primary
+// still unanswered one grace later is stuck, so Decide can release the lease (#402 review).
+func TestSelfHealthPeersRearmAfterRestart(t *testing.T) {
+	h := &selfHealthTracker{grace: 15 * time.Second}
+	t0 := time.Unix(1_000_000, 0)
+	h.stuck(true, true, t0)
+	h.restarted(t0.Add(time.Second))
+	if h.stuck(true, false, t0.Add(time.Hour)) {
+		t.Fatal("single node: a restarted primary is never judged stuck")
+	}
+	h.peersPresent()
+	if h.stuck(true, false, t0.Add(time.Hour+time.Second)) {
+		t.Fatal("re-armed from now: not stuck before one grace")
+	}
+	if !h.stuck(true, false, t0.Add(time.Hour+20*time.Second)) {
+		t.Fatal("peers present and unanswered past the grace: stuck")
+	}
+	var idle selfHealthTracker
+	idle.peersPresent()
+	if idle.wasRunning {
+		t.Fatal("peersPresent must not arm a tracker that was never restarted")
+	}
+}
+
 func TestRequestTickNeverBlocks(t *testing.T) {
 	a := &agent{kick: make(chan struct{}, 1)}
 	a.requestTick()

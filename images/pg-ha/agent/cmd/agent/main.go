@@ -629,11 +629,13 @@ func (a *agent) run() {
 	// A timer, not a ticker: the next tick is due ReconcileInterval after the last one
 	// STARTED (the ticker's cadence), but sooner after a state change (followUpDelay) or a
 	// kick. The first tick runs once the first election attempt has settled (see
-	// waitFirstElection) instead of a fixed interval later.
-	a.waitFirstElection(ctx)
+	// electionSettled) instead of a fixed interval later. The wait is polled inside this
+	// select, not ahead of it, so control-API intents and shutdown are serviced throughout.
 	next := time.NewTimer(0)
 	defer next.Stop()
 	followUps := 0
+	firstTick := true
+	firstTickDeadline := time.Now().Add(a.cfg.ReconcileInterval)
 	// A kick queued while boot ran (OnAcquired fires during it) is already covered by the
 	// immediate first tick; left in the channel it would force a second tick right after.
 	select {
@@ -716,6 +718,16 @@ func (a *agent) run() {
 			}
 			next.Reset(0)
 		case <-next.C:
+			// A timer and ctx.Done ready together are picked at random; never tick on a
+			// cancelled ctx -- the next iteration takes the shutdown path.
+			if ctx.Err() != nil {
+				continue
+			}
+			if firstTick && !electionSettled(a.dcs.IsLeader(), a.dcs.Leader(), a.cfg.PodName) && time.Now().Before(firstTickDeadline) {
+				next.Reset(firstElectionPoll)
+				continue
+			}
+			firstTick = false
 			start := time.Now()
 			changed := a.tick(ctx)
 			next.Reset(nextTickDelay(changed, &followUps, time.Since(start), a.cfg.ReconcileInterval))
@@ -898,10 +910,11 @@ func nextTickDelay(changed bool, followUps *int, elapsed, interval time.Duration
 	return 0
 }
 
-// firstElectionPoll is how often waitFirstElection re-reads the DCS view.
+// firstElectionPoll is how often the run loop re-reads the DCS view while the first tick
+// waits for electionSettled.
 const firstElectionPoll = 100 * time.Millisecond
 
-// waitFirstElection holds the first tick until the DCS has formed a view of the lease, for at
+// The first tick waits until the DCS has formed a view of the lease (electionSettled), for at
 // most one ReconcileInterval -- the delay the first tick had before #401 made it immediate.
 // A pod restarted inside LeaseDuration still finds its previous life's record naming it
 // (#402 review). Ticking before its first election attempt re-acquires that record, Decide
@@ -914,22 +927,7 @@ const firstElectionPoll = 100 * time.Millisecond
 // Decide is deliberately not taught to read a self-naming record as "no leader" -- a node
 // that is not about to re-acquire (etcd, a failed Release, a parked node) would then sit
 // stopped and invisible while a peer promoted past WAL only it has.
-func (a *agent) waitFirstElection(ctx context.Context) {
-	deadline := time.NewTimer(a.cfg.ReconcileInterval)
-	defer deadline.Stop()
-	poll := time.NewTicker(firstElectionPoll)
-	defer poll.Stop()
-	for !electionSettled(a.dcs.IsLeader(), a.dcs.Leader(), a.cfg.PodName) {
-		select {
-		case <-ctx.Done():
-			return
-		case <-deadline.C:
-			return
-		case <-poll.C:
-		}
-	}
-}
-
+//
 // electionSettled reports whether the DCS view is usable for a first decision: this node
 // holds the lease, or the record names another node. An empty record (no observation yet)
 // or one naming this node without holding it is a first election attempt still pending.
@@ -1622,6 +1620,9 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// the bound keeps a primary whose slots are all held by sessions stuck on hung storage
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
+	if len(o.Peers) > 0 {
+		a.health.peersPresent()
+	}
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
 	if d, ok := a.health.recoveryOverdue(now); ok {
 		a.log.Warn("single-node primary restarted by self-health has not accepted connections yet; not killing it again (that would discard its crash-recovery progress) -- check its storage if this persists", "since", d.Round(time.Second), "postmasterAlive", a.sup.Running())
@@ -5657,6 +5658,19 @@ func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool
 func (h *selfHealthTracker) restarted(now time.Time) {
 	h.wasRunning, h.unhealthyAt = false, time.Time{}
 	h.restartedAt, h.lastWarn = now, now
+}
+
+// peersPresent ends a restarted() disarm once the node has peers (#402 review). The disarm
+// exists only because RestartLocal is the single-node path with nobody to fail over to; once
+// peers exist (spec.replicas raised to recover), a restarted primary that still has not
+// answered is wedged like any other, so the tracker re-arms from now and, one grace later,
+// reports it stuck so Decide releases the lease for failover. Without this it never re-armed
+// and the node held the lease serving nothing.
+func (h *selfHealthTracker) peersPresent() {
+	if h.restartedAt.IsZero() {
+		return
+	}
+	h.wasRunning, h.unhealthyAt, h.restartedAt = true, time.Time{}, time.Time{}
 }
 
 // recoveryOverdue reports, at most once per grace, how long a force-restarted primary has
