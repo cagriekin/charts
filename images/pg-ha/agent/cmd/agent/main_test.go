@@ -3713,6 +3713,7 @@ type rewindStubMech struct {
 	rejoinErrs []error
 	rejoins    int
 	reclones   int
+	recloneErr error
 }
 
 func (m *rewindStubMech) GenerateConfig(context.Context, mechanism.NodeIdentity, mechanism.ConfigOpts) error {
@@ -3723,7 +3724,7 @@ func (m *rewindStubMech) Follow(context.Context, mechanism.Conn) error { return 
 func (m *rewindStubMech) Clone(context.Context, mechanism.Conn) error  { return nil }
 func (m *rewindStubMech) ReclonePreserving(context.Context, mechanism.Conn) error {
 	m.reclones++
-	return nil
+	return m.recloneErr
 }
 func (m *rewindStubMech) RejoinForceRewind(context.Context, mechanism.Conn) error {
 	i := m.rejoins
@@ -4923,5 +4924,208 @@ func TestEnsureConfdIncludeRefusesAMissingOrEmptyMount(t *testing.T) {
 	}
 	if !strings.Contains(string(conf), "include_dir = '"+ok.confdDir+"'") {
 		t.Errorf("include_dir not written: %s", conf)
+	}
+}
+
+// VIBEC-991: a standby whose start PANICs in recovery is back at StartLocal on the next tick with
+// its postmaster dead. Each such return after a standby start counts, and the limit raises
+// StandbyUnstartable so Decide can re-clone instead of restarting it forever.
+func TestStandbyStartsThatNeverServeRaiseStandbyUnstartable(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	if err := os.Mkdir(filepath.Join(a.cfg.PGDATA, "pg_wal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stopped := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	for i := 0; i <= standbyStartFailureLimit; i++ {
+		o := stopped
+		a.observeStandbyStartFailures(&o)
+		if o.StandbyUnstartable {
+			t.Fatalf("unstartable after %d failed starts, want it only at %d", a.standbyStartFailures, standbyStartFailureLimit)
+		}
+		if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, o); err != nil {
+			t.Fatalf("act: %v", err)
+		}
+	}
+	o := stopped
+	a.observeStandbyStartFailures(&o)
+	if !o.StandbyUnstartable {
+		t.Fatalf("%d starts that never served must raise StandbyUnstartable", a.standbyStartFailures)
+	}
+	if o.UnstartableRecloneSpent {
+		t.Fatal("no re-clone has run, so none can be spent")
+	}
+}
+
+// Primary-state starts are not standby starts: the counter feeds a re-clone, which must never
+// reach data that may hold the only copy of committed writes.
+func TestPrimaryStateStartsDoNotCountTowardStandbyUnstartable(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{leader: true})
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: false}}
+	for i := 0; i < standbyStartFailureLimit+2; i++ {
+		if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, o); err != nil {
+			t.Fatalf("act: %v", err)
+		}
+	}
+	if a.standbyStartFailures != 0 {
+		t.Fatalf("primary-state starts counted as standby failures: %d", a.standbyStartFailures)
+	}
+}
+
+// Serving SQL proves the data directory starts: the count, the pending start and the spent
+// marker all clear, so a later, unrelated incident may re-clone once again.
+func TestServingClearsTheStandbyStartFailuresAndTheSpentMarker(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a.standbyStartPending, a.standbyStartFailures = true, standbyStartFailureLimit
+	if err := os.WriteFile(a.unstartableRecloneMarker(), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o)
+	if o.StandbyUnstartable || o.UnstartableRecloneSpent || a.standbyStartPending || a.standbyStartFailures != 0 {
+		t.Fatalf("serving must clear everything: unstartable=%v spent=%v pending=%v failures=%d",
+			o.StandbyUnstartable, o.UnstartableRecloneSpent, a.standbyStartPending, a.standbyStartFailures)
+	}
+	if _, err := os.Stat(a.unstartableRecloneMarker()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the spent marker must be removed, stat err = %v", err)
+	}
+}
+
+// RecloneLocal goes straight to ReclonePreserving: pg_rewind on a same-timeline divergence finds
+// nothing to rewind, so trying it first would succeed, start, and PANIC again. A successful
+// re-clone records the spent marker, latches the upstream and starts the node.
+func TestRecloneLocalReclonesWithoutRewindAndRecordsTheMarker(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, pm)
+	m := &rewindStubMech{}
+	a.mech = m
+	a.standbyStartPending, a.standbyStartFailures = true, standbyStartFailureLimit
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if m.rejoins != 0 || m.reclones != 1 {
+		t.Fatalf("want one re-clone and no rewind, got rejoins=%d reclones=%d", m.rejoins, m.reclones)
+	}
+	if !pm.started {
+		t.Fatal("the re-cloned node must be started")
+	}
+	if a.followUpstream != "pg-1" {
+		t.Fatalf("the re-clone target must be latched as the upstream, got %q", a.followUpstream)
+	}
+	if a.standbyStartFailures != 0 || a.standbyStartPending {
+		t.Fatalf("the re-clone must reset the start accounting: failures=%d pending=%v", a.standbyStartFailures, a.standbyStartPending)
+	}
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o)
+	if !o.UnstartableRecloneSpent {
+		t.Fatal("a successful re-clone must be recorded as spent until the node serves")
+	}
+}
+
+// A failed clone still spends the attempt: one that fails after pg_basebackup finished leaves a
+// complete copy, and re-earning the attempt would repeat full base backups.
+func TestRecloneLocalSpendsTheAttemptEvenWhenTheCloneFails(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, pm)
+	a.mech = &rewindStubMech{recloneErr: errors.New("follow failed after the base backup")}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err == nil {
+		t.Fatal("a failed re-clone must surface its error")
+	}
+	if pm.started {
+		t.Fatal("a failed re-clone must not start postgres")
+	}
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o)
+	if !o.UnstartableRecloneSpent {
+		t.Fatal("a re-clone attempt that failed must still be recorded as spent")
+	}
+}
+
+// If the attempt cannot be recorded, nothing is cloned: an unrecorded re-clone could repeat.
+func TestRecloneLocalDoesNotCloneWhenTheAttemptCannotBeRecorded(t *testing.T) {
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
+	m := &rewindStubMech{}
+	a.mech = m
+	if err := os.Mkdir(a.unstartableRecloneMarker(), 0o700); err != nil { // a directory: WriteFile fails
+		t.Fatal(err)
+	}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err == nil {
+		t.Fatal("an unrecordable re-clone must be refused")
+	}
+	if m.reclones != 0 {
+		t.Fatal("re-cloned without recording the attempt")
+	}
+}
+
+// A promotion writes its .history file at once, while the control file's checkpoint timeline
+// lags until the post-promotion checkpoint completes: pg_wal is what reveals newer local history.
+func TestStandbyUnstartableReportsTheHighestLocalWALTimeline(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	wal := filepath.Join(a.cfg.PGDATA, "pg_wal")
+	if err := os.MkdirAll(filepath.Join(wal, "archive_status"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"00000003.history", "00000004.history", "00000003000000000000000C", "00000004000000000000000D.partial", "garbage.history"} {
+		if err := os.WriteFile(filepath.Join(wal, f), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.standbyStartFailures = standbyStartFailureLimit
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true}}
+	a.observeStandbyStartFailures(&o)
+	if !o.StandbyUnstartable || o.LocalWALTimeline != 4 {
+		t.Fatalf("unstartable=%v walTimeline=%d, want true and 4", o.StandbyUnstartable, o.LocalWALTimeline)
+	}
+}
+
+// Unreadable pg_wal: newer local history cannot be ruled out, so no re-clone is offered.
+func TestStandbyUnstartableIsWithheldWhenPgWalIsUnreadable(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a.standbyStartFailures = standbyStartFailureLimit
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o)
+	if o.StandbyUnstartable {
+		t.Fatal("a missing pg_wal must withhold StandbyUnstartable")
+	}
+}
+
+// Never re-clone the lease holder, whatever the tick's sample said.
+func TestRecloneLocalRefusesTheLeaseHolder(t *testing.T) {
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
+	m := &rewindStubMech{}
+	a.mech = m
+	a.dcs = &fakeDCS{leader: true}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err == nil {
+		t.Fatal("re-cloning the lease holder must be refused")
+	}
+	if m.reclones != 0 {
+		t.Fatal("the lease holder was re-cloned")
+	}
+}
+
+// Never re-clone under a live postmaster.
+func TestRecloneLocalRefusesARunningPostmaster(t *testing.T) {
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{running: true})
+	m := &rewindStubMech{}
+	a.mech = m
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err == nil {
+		t.Fatal("re-cloning under a running postmaster must be refused")
+	}
+	if m.reclones != 0 {
+		t.Fatal("re-cloned under a running postmaster")
+	}
+}
+
+// Failed starts of the data a clone replaces must not carry over to the fresh copy: after a
+// /v1/reinitialize, BootstrapClone runs, and one later failure would otherwise re-clone it again.
+func TestBootstrapCloneResetsTheStandbyStartFailures(t *testing.T) {
+	a := newFollowTestAgent(t, &scriptedExec{})
+	a.cfg.PodName = "pg-2"
+	a.standbyStartPending, a.standbyStartFailures = true, standbyStartFailureLimit-1
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.BootstrapClone, Target: "pg-0"}, reconcile.Observation{}); err != nil {
+		t.Fatalf("bootstrap clone: %v", err)
+	}
+	if a.standbyStartPending || a.standbyStartFailures != 0 {
+		t.Fatalf("a clone must reset the start accounting: pending=%v failures=%d", a.standbyStartPending, a.standbyStartFailures)
 	}
 }

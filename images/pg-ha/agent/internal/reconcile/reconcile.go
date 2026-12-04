@@ -34,11 +34,12 @@ const (
 	RestartLocal           // stuck single-node primary: force-restart postgres in place (no peer to fail over to)
 	StartRecovery          // non-holder primary-state data: start READ-ONLY (standby.signal) so its true position is observable
 	Switchover             // operator-requested handoff: a caught-up target standby exists; clear the request + step down so it promotes
+	RecloneLocal           // standby-state data that keeps failing to start: re-clone from Target, preserving the old copy
 )
 
 func (a Action) String() string {
 	return [...]string{"NoOp", "Wait", "BootstrapInitdb", "BootstrapClone", "Promote",
-		"StayPrimary", "Follow", "DemoteFence", "RejoinForward", "ReleaseLease", "StartLocal", "RestartLocal", "StartRecovery", "Switchover"}[a]
+		"StayPrimary", "Follow", "DemoteFence", "RejoinForward", "ReleaseLease", "StartLocal", "RestartLocal", "StartRecovery", "Switchover", "RecloneLocal"}[a]
 }
 
 // Decision is the chosen action plus the peer it targets and a human reason for
@@ -180,6 +181,27 @@ type Observation struct {
 	// absent walreceiver is what separates "lagging, will converge" from "stalled, cannot".
 	// The agent requires it to persist so a routine reconnect blip does not trip it.
 	StandbyStalled bool
+	// StandbyUnstartable is set by the agent (stateful, like StandbyStalled) when standby-state
+	// data has been started repeatedly and the postmaster exited each time before it ever served.
+	//
+	// It catches a standby whose history diverged on the SAME timeline number: two nodes promoted
+	// from one timeline at one LSN, so both wrote the same next timeline. Archive recovery then
+	// restores the primary's copy of a segment, finds no checkpoint record where the local control
+	// file points, and the startup process PANICs. Nothing else sees it: there is no newer-timeline
+	// peer, StandbyStalled needs a running standby, and pg_rewind compares timelines and reports
+	// nothing to rewind. Only a re-clone converges.
+	StandbyUnstartable bool
+	// UnstartableRecloneSpent: this volume was already re-cloned for StandbyUnstartable and the
+	// node has not served since. A start that fails on a fresh clone has a cause a re-clone cannot
+	// fix, and every re-clone is a full base backup (a failed one also leaves a .diverged.<ts> copy
+	// on the PVC), so the re-clone runs once.
+	UnstartableRecloneSpent bool
+	// LocalWALTimeline is the highest timeline named by a file in the local pg_wal (a .history
+	// file or a segment), read only for a stopped standby the agent flags StandbyUnstartable. The
+	// control file's checkpoint timeline lags a promotion until the post-promotion checkpoint
+	// completes, but the promotion writes its .history file at once, so this is the floor of
+	// what the data directory may hold.
+	LocalWALTimeline pg.Timeline
 	// PeersPending is set by the agent only during the cold-boot window (shortly
 	// after agent start) while some peer is not yet SQL-reachable. The holder waits
 	// rather than promoting/resuming, so the most-advanced election runs against
@@ -565,6 +587,19 @@ func Decide(o Observation) Decision {
 				return d(StartRecovery, "", "stopped primary-state data, another node holds the lease; start read-only (recovery mode) so its true position is observable for the election")
 			}
 			return d(Wait, "", "stopped primary-state data, no leader yet; wait to acquire the lease (with no holder there is no election to be observable for, and starting read-only would only delay resuming read-write)")
+		}
+		if o.StandbyUnstartable {
+			if o.UnstartableRecloneSpent {
+				return d(StartLocal, "", "standby-state data keeps failing to start and was already re-cloned once for it; starting again -- the cause is not the data directory, operator action needed")
+			}
+			// The lease holder only, for BootstrapClone's reason: a read-write node that is not
+			// the leader is an old primary about to be fenced. And only when the leader's timeline
+			// is known and not behind ours: an ex-primary that StartRecovery started read-only on
+			// a NEWER timeline also reads InRecovery once archive recovery has begun, and a
+			// successful re-clone deletes the old copy -- that would discard its history.
+			if p := primaryNamed(o, o.LeaderIdentity); p != nil && o.Local.TimelineOK && p.TimelineOK && o.Local.Timeline <= p.Timeline && o.LocalWALTimeline <= p.Timeline {
+				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline, or unreadable); re-clone from the lease holder (the old copy is kept only if the clone fails)")
+			}
 		}
 		return d(StartLocal, "", "standby-state data, stopped: start as a standby")
 	}

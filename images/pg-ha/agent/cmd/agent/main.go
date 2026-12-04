@@ -230,6 +230,13 @@ type agent struct {
 	// that is briefly down -- looks identical for a tick or two, so the signal has to persist.
 	standbyNoReceiverTicks int
 
+	// standbyStartPending is set when a StartLocal started standby-state data and cleared once the
+	// node is observed serving SQL. Reaching StartLocal again with it still set means the
+	// postmaster that start launched exited before it ever served: standbyStartFailures counts
+	// those in a row and feeds reconcile.Observation.StandbyUnstartable.
+	standbyStartPending  bool
+	standbyStartFailures int
+
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
 	// one (#288 review). Zero value = nothing observed yet.
@@ -1429,6 +1436,7 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	} else {
 		a.observeStandbyStall(ctx, &o)
 	}
+	a.observeStandbyStartFailures(&o)
 	// Cascading replication (#29): when enabled, a standby may follow another standby
 	// (the pure cascadeFollowTarget decides; default off -> follow the primary).
 	o.Cascade = a.cfg.CascadeReplication
@@ -2189,6 +2197,9 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 	case reconcile.RejoinForward:
 		return a.rejoinOnto(ctx, dec.Target)
 
+	case reconcile.RecloneLocal:
+		return a.recloneUnstartable(ctx, dec.Target)
+
 	case reconcile.BootstrapClone:
 		// Never clone from a target that is not one of this cluster's pods (#298
 		// security review): the clone source becomes primary_conninfo and dials with the
@@ -2462,6 +2473,13 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 				if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 					return err
 				}
+				// Decide routes StartLocal only for a dead postmaster (a live one that is not yet
+				// SQL-ready waits), so arriving here with the previous standby start still pending
+				// means that postmaster exited without ever serving.
+				if a.standbyStartPending {
+					a.standbyStartFailures++
+				}
+				a.standbyStartPending = true
 			}
 			if err := a.startPostgres(ctx); err != nil {
 				return err
@@ -2871,6 +2889,10 @@ func (a *agent) cloneMarkerPath() string {
 // beginClone records that a base backup is starting. Best-effort: failing to write the marker
 // must not block the clone, it only costs the automatic discard if that clone is interrupted.
 func (a *agent) beginClone() {
+	// Every clone path (BootstrapClone, including after /v1/reinitialize, a rejoin's re-clone and
+	// RecloneLocal) passes here: failed starts of the data being replaced say nothing about the
+	// fresh copy, so they must not carry over and re-clone it after a single failure.
+	a.standbyStartPending, a.standbyStartFailures = false, 0
 	if err := os.WriteFile(a.cloneMarkerPath(), []byte(a.cfg.PodName+"\n"), 0o600); err != nil {
 		a.log.Warn("write the clone-in-progress marker; an interrupted clone will need a manual PVC delete", "err", err)
 	}
@@ -4564,6 +4586,7 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// Zeroing here means one rejoin per stall, and a genuine re-stall has to re-earn its ticks.
 	a.standbyNoReceiverTicks = 0
 	a.standbyLastProgressLSN = pg.LSN{}
+	a.standbyStartPending, a.standbyStartFailures = false, 0
 	// Invariant 9: never rewind/reclone onto a different cluster. Checked before the
 	// demote so a healthy node is not stopped for a doomed rejoin.
 	if err := a.assertSameCluster(ctx, target); err != nil {
@@ -4685,6 +4708,127 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// max_slot_wal_keep_size invalidates it. This is the same reason BootstrapClone latches
 	// dec.Target after its own clone. It also re-arms observeStandbyStall, which requires a
 	// non-empty latch, so a standby that stalls right after a rejoin can escalate again.
+	a.latchFollow(target)
+	return a.startPostgres(ctx)
+}
+
+// standbyStartFailureLimit is how many consecutive standby starts may exit before serving before
+// the data directory is treated as unstartable. A start that PANICs in recovery dies within a
+// second and is retried on the next tick, so three is reached in well under a minute, while a
+// single crash, OOM kill or restart never comes close.
+const standbyStartFailureLimit = 3
+
+// unstartableRecloneMarker records that this volume was re-cloned because its standby kept failing
+// to start. It sits BESIDE PGDATA rather than inside it: ReclonePreserving renames PGDATA aside,
+// and the marker has to outlive that and the container restarts the startup probe causes.
+func (a *agent) unstartableRecloneMarker() string {
+	return strings.TrimRight(a.cfg.PGDATA, "/") + ".unstartable-reclone"
+}
+
+// observeStandbyStartFailures feeds Observation.StandbyUnstartable and UnstartableRecloneSpent.
+// A node observed serving SQL proves its data directory starts: the pending start, the failure
+// count and the spent marker all clear, so a later, unrelated incident can re-clone once again.
+func (a *agent) observeStandbyStartFailures(o *reconcile.Observation) {
+	if o.Local.Running {
+		a.standbyStartPending, a.standbyStartFailures = false, 0
+		if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			a.log.Warn("clear the unstartable re-clone marker", "path", a.unstartableRecloneMarker(), "err", err)
+		}
+	}
+	o.StandbyUnstartable = a.standbyStartFailures >= standbyStartFailureLimit
+	if o.StandbyUnstartable {
+		tl, err := highestWALTimeline(filepath.Join(a.cfg.PGDATA, "pg_wal"))
+		if err != nil {
+			// Without it a re-clone cannot rule out local history newer than the leader's;
+			// keep the ordinary start.
+			a.log.Warn("read the local pg_wal timelines; not re-cloning", "err", err)
+			o.StandbyUnstartable = false
+		}
+		o.LocalWALTimeline = tl
+	}
+	_, err := os.Stat(a.unstartableRecloneMarker())
+	switch {
+	case err == nil:
+		o.UnstartableRecloneSpent = true
+	case errors.Is(err, os.ErrNotExist):
+		o.UnstartableRecloneSpent = false
+	default:
+		// Unreadable: fail closed. Treating it as spent keeps the ordinary start, which is what
+		// every version before this path did; treating it as unspent could re-clone in a loop.
+		a.log.Warn("read the unstartable re-clone marker; treating the re-clone as spent", "path", a.unstartableRecloneMarker(), "err", err)
+		o.UnstartableRecloneSpent = true
+	}
+}
+
+// highestWALTimeline returns the highest timeline any file name in dir carries: a "TTTTTTTT.history"
+// file or a 24-hex-digit WAL segment (its first 8 digits, hex). Partial and backup-label files
+// share the prefix and count too.
+func highestWALTimeline(dir string) (pg.Timeline, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", dir, err)
+	}
+	var hi pg.Timeline
+	for _, e := range entries {
+		name := e.Name()
+		history := len(name) == 16 && strings.HasSuffix(name, ".history")
+		segment := len(name) >= 24 && isHex(name[:24])
+		if !history && !segment {
+			continue
+		}
+		if tl, ok := pg.ParseTimeline(name[:8]); ok && tl > hi {
+			hi = tl
+		}
+	}
+	return hi, nil
+}
+
+func isHex(s string) bool {
+	for _, c := range s {
+		if !strings.ContainsRune("0123456789ABCDEFabcdef", c) {
+			return false
+		}
+	}
+	return true
+}
+
+// recloneUnstartable re-clones standby-state data that keeps failing to start (VIBEC-991 shape:
+// diverged on the same timeline number, so pg_rewind sees nothing to rewind). It skips pg_rewind and
+// goes straight to ReclonePreserving, which keeps the old directory if the clone fails.
+func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
+	if !a.validPeerName(target) {
+		return fmt.Errorf("refusing to re-clone from %q: not a valid cluster pod name (possible tampering)", target)
+	}
+	// Decide routes only a stopped, standby-state non-holder here; re-assert the two facts a
+	// re-clone must never get wrong, since both are samples from the top of the tick.
+	if a.dcs.IsLeader() {
+		return fmt.Errorf("refusing to re-clone %s: this node holds the leader lease", a.cfg.PGDATA)
+	}
+	if a.sup.Running() {
+		return fmt.Errorf("refusing to re-clone %s: the postmaster is running", a.cfg.PGDATA)
+	}
+	if err := a.assertSameCluster(ctx, target); err != nil {
+		return err
+	}
+	a.followUpstream = ""
+	// Recorded BEFORE the clone, so the attempt is spent whatever the clone does: a clone can fail
+	// after pg_basebackup finished (its Follow step) and leave a complete copy plus a .diverged
+	// one, and re-earning the attempt from there would repeat full base backups for a cause the
+	// data never had. If the record cannot be written, nothing is cloned.
+	if err := os.WriteFile(a.unstartableRecloneMarker(), []byte(time.Now().UTC().Format(time.RFC3339)+" "+target+"\n"), 0o600); err != nil {
+		return fmt.Errorf("record the unstartable re-clone at %s: %w", a.unstartableRecloneMarker(), err)
+	}
+	a.log.Warn("standby-state data keeps failing to start; re-cloning from the lease holder", "target", target, "pgdata", a.cfg.PGDATA)
+	a.beginClone()
+	if err := a.beatDuring(func() error { return a.mech.ReclonePreserving(ctx, a.peerMechConn(target)) }); err != nil {
+		a.discardTornClone(ctx)
+		return err
+	}
+	a.endClone()
+	a.dropRestoreRecord("the data directory was re-cloned from " + target + " after it repeatedly failed to start")
+	if _, err := a.ensurePrimaryConninfoDBName(); err != nil {
+		a.log.Warn("ensure dbname in primary_conninfo", "err", err)
+	}
 	a.latchFollow(target)
 	return a.startPostgres(ctx)
 }
