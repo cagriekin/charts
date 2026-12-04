@@ -2611,11 +2611,11 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			}
 			a.log.Warn("restart local: the postmaster did not exit before the stop deadline and was killed; starting it back up", "err", serr)
 		}
-		// The fresh postmaster gets a full grace to finish crash recovery (#402 review). The
-		// tracker's unhealthyAt still dates from the wedge, so without this the very next tick
-		// would see "not serving, past grace" and SIGKILL the recovery it just started, and a
-		// single node whose recovery outlasts one tick would never come back.
-		a.health.restarted(time.Now())
+		// The fresh postmaster is a startup, not a regression (#402 review). The tracker's
+		// unhealthyAt still dates from the wedge, so without this the very next tick would see
+		// "not serving, past grace" and SIGKILL the recovery it just started, and a single node
+		// whose recovery outlasts one tick would never come back.
+		a.health.restarted()
 		return a.startPostgres(ctx)
 
 	case reconcile.BootstrapInitdb:
@@ -5587,13 +5587,13 @@ func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool
 	return now.Sub(h.unhealthyAt) >= h.grace
 }
 
-// restarted re-arms the grace from now after a forced in-place restart, so the restarted
-// postmaster's crash recovery is judged on its own clock. A restart that never comes up is
-// still caught one grace later.
-func (h *selfHealthTracker) restarted(now time.Time) {
-	if h.wasRunning {
-		h.unhealthyAt = now
-	}
+// restarted disarms the tracker after a forced in-place restart: the fresh postmaster is a
+// startup again, judged like any other first start this lifecycle, so its crash recovery is
+// never killed however long the replay takes (#402 review). Re-arming a fixed grace instead
+// SIGKILLed any recovery longer than LeaseDuration and restarted it from the same checkpoint,
+// forever. The tracker re-arms the moment the restarted server answers.
+func (h *selfHealthTracker) restarted() {
+	h.wasRunning, h.unhealthyAt = false, time.Time{}
 }
 
 // nodeIDBase is the repmgr node_id of ordinal 0 (node_id = nodeIDBase + ordinal), as

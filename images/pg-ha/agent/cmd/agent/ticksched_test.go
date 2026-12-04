@@ -52,9 +52,9 @@ func TestFollowUpActionsExcludeSteadyState(t *testing.T) {
 	}
 }
 
-// A forced restart re-arms the grace, so the restarted primary is not judged stuck on the
-// wedge's old clock (#402 review); a restart that never comes up is still caught.
-func TestSelfHealthRestartRearmsGrace(t *testing.T) {
+// A forced restart disarms the tracker (#402 review): crash recovery longer than one grace
+// is a startup and must not be killed; the tracker re-arms once the server answers again.
+func TestSelfHealthRestartTreatsRecoveryAsStartup(t *testing.T) {
 	h := &selfHealthTracker{grace: 15 * time.Second}
 	t0 := time.Unix(0, 0)
 	h.stuck(true, true, t0)
@@ -62,12 +62,17 @@ func TestSelfHealthRestartRearmsGrace(t *testing.T) {
 	if !h.stuck(true, false, t0.Add(20*time.Second)) {
 		t.Fatal("wedged past the grace must be stuck")
 	}
-	h.restarted(t0.Add(20 * time.Second))
+	h.restarted()
 	if h.stuck(true, false, t0.Add(21*time.Second)) {
 		t.Fatal("restarted primary recovering 1s later must not be stuck")
 	}
-	if !h.stuck(true, false, t0.Add(36*time.Second)) {
-		t.Fatal("restarted primary still down one grace later must be stuck again")
+	if h.stuck(true, false, t0.Add(10*time.Minute)) {
+		t.Fatal("a crash recovery longer than the grace must not be judged stuck")
+	}
+	h.stuck(true, true, t0.Add(11*time.Minute))
+	h.stuck(true, false, t0.Add(12*time.Minute))
+	if !h.stuck(true, false, t0.Add(12*time.Minute+16*time.Second)) {
+		t.Fatal("once the restarted server answered, a later wedge must be caught again")
 	}
 }
 

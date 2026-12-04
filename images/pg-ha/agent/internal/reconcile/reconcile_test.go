@@ -132,6 +132,10 @@ func TestDecide(t *testing.T) {
 		// Non-holder, primary-state stopped, NO leader yet (lease settling): wait to acquire,
 		// never recovery mode -- a fresh/sole master has no repmgr record to promote back out.
 		{"not holder + primary-state stopped + no leader -> wait", Observation{HoldLease: false, Local: dataStopped}, Wait, ""},
+		// The recorded holder is THIS node's previous life (restart inside LeaseDuration, before
+		// re-acquiring): not a known leader, so wait to re-acquire instead of StartRecovery (#402).
+		{"not holder + primary-state stopped + stale self holder -> wait", Observation{HoldLease: false, LocalNode: "pg-0", Local: dataStopped, LeaderIdentity: "pg-0"}, Wait, ""},
+		{"not holder + standby running + stale self holder -> wait, never follow self", Observation{HoldLease: false, LocalNode: "pg-0", Local: localStandby, LeaderIdentity: "pg-0"}, Wait, ""},
 		// Non-holder, primary-state data stopped, a same-timeline primary exists: rejoin it as a standby.
 		{"not holder + primary-state stopped + same-tl primary -> rejoin", Observation{HoldLease: false, Local: dataStopped, Peers: []PeerState{primary("pg-1", 5, 5, 0x200)}}, RejoinForward, "pg-1"},
 		// Non-holder, standby-state data stopped: start as a standby.

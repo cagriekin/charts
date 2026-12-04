@@ -353,7 +353,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[?(@.name=="postgresql")].startupProbe.exec.command[2]
-          pattern: '^pg_isready -h 127\.0\.0\.1 -U "\$POSTGRES_USER" -d "\$POSTGRES_DB"$'
+          pattern: '^pg_isready -t 1 -h 127\.0\.0\.1 -U "\$POSTGRES_USER" -d "\$POSTGRES_DB"$'
       - equal:
           path: spec.template.spec.containers[?(@.name=="postgresql")].readinessProbe.httpGet
           value:
@@ -372,7 +372,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[?(@.name=="postgresql")].startupProbe.exec.command[2]
-          pattern: '^pg_isready -h 127\.0\.0\.1 '
+          pattern: '^pg_isready -t 1 -h 127\.0\.0\.1 '
       - matchRegex:
           path: spec.template.spec.containers[?(@.name=="postgresql")].readinessProbe.exec.command[2]
           pattern: '^pg_isready -h 127\.0\.0\.1 '

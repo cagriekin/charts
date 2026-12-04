@@ -2089,7 +2089,7 @@ assert_contains "#170: postgresql container gets NAMESPACE" "${pg_cont}" "name: 
 assert_contains "#172: postgresql container has a startupProbe" "${pg_cont}" "startupProbe:"
 startup_block=$(printf '%s\n' "${pg_cont}" | awk '/startupProbe:/{f=1; next} f && /Probe:/{exit} f{print}')
 assert_contains "#172: startupProbe probes pg_isready" "${startup_block}" "pg_isready"
-assert_contains "#350: startupProbe asks loopback TCP, which the bootstrap's transient postmaster never opens" "${startup_block}" 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+assert_contains "#350: startupProbe asks loopback TCP, which the bootstrap's transient postmaster never opens" "${startup_block}" 'pg_isready -t 1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 # the startup budget (periodSeconds x failureThreshold) must comfortably cover
 # the worst-case guard latency plus crash recovery
 startup_period=$(printf '%s\n' "${startup_block}" | awk '/periodSeconds:/{print $2; exit}')

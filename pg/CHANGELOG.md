@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Upgrade note
+
+- **Probe overrides must be rescaled (#401).** The probe budget is
+  `periodSeconds x failureThreshold`, and this release lowers the default periods:
+  `postgresql.startupProbe.periodSeconds` 10 -> 2 and `postgresql.readinessProbe.periodSeconds`
+  10 -> 5. If you override either `failureThreshold` without also setting `periodSeconds`, your
+  budget shrinks by the same factor on upgrade: multiply a startup override by 5 and a
+  readiness override by 2, or pin `periodSeconds: 10`. The startup budget bounds a standby's
+  first clone, so an unrescaled override kills a long clone and restarts it in a loop.
+
 ### Changed
 
 - **Faster first install and scale-up (#401).** A fresh 3-pod install measured 79s on KinD, mostly
@@ -19,11 +29,13 @@
     waiting a full `reconcileInterval` each time. Takes effect with the next pg-ha image.
   - `postgresql.startupProbe.periodSeconds` 10 -> 2, `timeoutSeconds` 5 -> 2 and
     `failureThreshold` 180 -> 900 (the same 1800s budget); `postgresql.readinessProbe.periodSeconds` 10 -> 5 and
-    `failureThreshold` 6 -> 12 (the same 60s).
-  - **If you override `postgresql.startupProbe.failureThreshold`** (e.g. raised for a long
-    first clone), multiply it by 5 or set `periodSeconds: 10` back: the budget is
-    `periodSeconds x failureThreshold`, and on the new 2s period an unchanged override gives a
-    fifth of the time, so a clone that needed it is killed and restarted in a loop.
+    `failureThreshold` 6 -> 12 (the same 60s). Overrides: see the upgrade note above.
+  - The startup probe passes `-t 1` to `pg_isready`, whose own 3s connect timeout exceeded
+    the 2s probe timeout.
+  - A pod restarted inside `leaseDuration` no longer reads the Lease's record of itself as
+    "another node leads" (it waited to re-acquire instead of starting read-only and promoting
+    again), and a forced single-node restart no longer kills crash recovery that outlasts
+    `leaseDuration`. Takes effect with the next pg-ha image.
 
 ## 2.9.0 - 2026-11-29
 

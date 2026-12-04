@@ -302,6 +302,14 @@ func Decide(o Observation) Decision {
 	if o.Paused {
 		return d(NoOp, "", "paused: automatic failover suspended (maintenance mode)")
 	}
+	// A recorded holder naming THIS node while it does not hold the lease is its own previous
+	// life's record: a pod restarted inside LeaseDuration, before its first election attempt
+	// re-acquires (#402 review). Read as "another node leads", it started primary-state data
+	// read-only (StartRecovery) and promoted it a moment later -- a needless timeline bump every
+	// standby then follows -- or pointed Follow at itself. It is not a known leader.
+	if !o.HoldLease && o.LocalNode != "" && o.LeaderIdentity == o.LocalNode {
+		o.LeaderIdentity = ""
+	}
 	// A holder parked by another member's handoff (#389) hands the lease on -- but only from a
 	// state where releasing cannot leave a writer behind: a confirmed standby, or nothing
 	// running at all. A postmaster that is up but not yet answering may still be coming up
