@@ -2368,6 +2368,7 @@ assert_contains "agent monitoring: rules scoped to this release's headless Servi
 # the chart without values.schema.json -- it is what holds for a render that bypasses the schema.
 # (A copy, not --skip-schema-validation: that flag needs Helm 3.16 and CI pins 3.14.)
 noschema_dir=$(mktemp -d)
+trap 'rm -rf "${noschema_dir}"' EXIT
 cp -rL "${CHART_DIR}" "${noschema_dir}/chart"
 rm -f "${noschema_dir}/chart/values.schema.json"
 agent_pr_300=$(helm template test-pg "${noschema_dir}/chart" -f "${SCRIPT_DIR}/values-agent.yaml" \
@@ -2386,6 +2387,7 @@ agent_sm_dur=$(helm template test-pg "${noschema_dir}/chart" -f "${SCRIPT_DIR}/v
   --show-only templates/agent-servicemonitor.yaml 2>&1 || true)
 assert_contains "#408: a malformed agent scrape interval fails in the template, not only the schema" "${agent_sm_dur}" 'interval "30sec" is not a Prometheus duration'
 rm -rf "${noschema_dir}"
+trap - EXIT
 # disabled by default: neither monitoring template renders
 agent_sm_off=$(helm template test-pg "${CHART_DIR}" -f "${SCRIPT_DIR}/values-agent.yaml" \
   --show-only templates/agent-servicemonitor.yaml 2>&1 || true)

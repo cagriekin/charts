@@ -8,12 +8,12 @@
   hold of `PGHAAgentMultipleLeaders`, default `0`: derived as max(60, 2 x `interval` +
   `scrapeTimeout` + 1) from the agent ServiceMonitor when it is enabled with an explicit
   interval (71s for the 30s/10s defaults), otherwise the rule stays as in 2.9.0. An explicit
-  value must be 60-299, and more than 2 x `interval` + `scrapeTimeout` with the agent
-  ServiceMonitor enabled; an unset `scrapeTimeout` counts as the interval.
-  The bundled agent rules select on the `service` label the Prometheus Operator adds to
+  value must be 60-299, needs the agent ServiceMonitor enabled with an explicit `interval`, and
+  must be more than 2 x `interval` + `scrapeTimeout`; an unset `scrapeTimeout` counts as the
+  interval. The bundled agent rules select on the `service` label the Prometheus Operator adds to
   ServiceMonitor targets, so a PodMonitor or custom scrape config must set
-  `service=<fullname>-headless` (e.g. by relabeling) for any of them to match; then set the window
-  explicitly against that interval.
+  `service=<fullname>-headless` (e.g. by relabeling) for any of them to match; the window then
+  stays `0` (unfiltered), because the chart cannot check it against that scrape interval.
 
 ### Fixed
 
@@ -23,7 +23,7 @@
   `1`, and the rule read two leaders. With a window (above) the rule counts each agent by its
   newest sample inside it (`last_over_time`), so the stale sample drops out, and one failed
   scrape of a live agent no longer drops it for an evaluation; an agent whose scrape target is
-  gone (a deleted pod) still drops out at once (`and on(instance, job) up`), so a rolling update
+  gone (a deleted pod) still drops out at once (`and on(instance, job, pod) up`), so a rolling update
   that moves leadership twice does not page. The alert holds for the window
   instead of 1m, because the old leader's last sample keeps counting for up to that long after
   a failover; a real split-brain still fires, after the window.
@@ -38,6 +38,12 @@
     agent was never scraped), an `interval` or `scrapeTimeout` that is not a Prometheus duration
     (the ServiceMonitor CRD rejected it at apply time anyway; the schema now checks the pattern),
     or one longer than 24h.
+  - An explicit `leaderSampleMaxAgeSeconds` with the agent ServiceMonitor off, or with its
+    `interval` unset or zero: the chart cannot check the window against the scrape interval.
+    Enable the agent ServiceMonitor with an explicit `interval`, or set it to `0`.
+  - Not a failure: with the agent ServiceMonitor `interval` unset or zero, `scrapeTimeout` is now
+    omitted from it too, so Prometheus's global timeout (capped at the interval) applies; a
+    timeout longer than the global interval made Prometheus reject the scrape config.
 
 ## 2.9.0 - 2026-11-29
 

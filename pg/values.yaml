@@ -780,16 +780,18 @@ ha:
         #     the 30s/10s defaults). Without it the chart cannot know the scrape interval, and
         #     the rule stays unfiltered with a 1m hold, as in 2.9.0; the same when the derived
         #     value reaches 300 (the default 5m lookback, where a window filters nothing).
-        #   60-299: an explicit window. With the agent ServiceMonitor it must be more than
-        #     2 x interval + scrapeTimeout (the render fails otherwise): the newest sample can
-        #     be up to interval + scrapeTimeout old when queried, one failed or late scrape
-        #     adds another interval, and a smaller window lets the count drop so the alert may
-        #     never fire. An unset scrapeTimeout counts as the interval (Prometheus caps
-        #     its global default there; the chart cannot see the global value). The bundled rules select the agent by the
-        #     `service` label the Prometheus Operator adds to ServiceMonitor targets, so with
-        #     your own PodMonitor or scrape config they match only if it sets
-        #     service=<fullname>-headless (e.g. by relabeling); then size the window against
-        #     that interval, which the chart cannot check.
+        #   60-299: an explicit window. It needs the agent ServiceMonitor enabled with an
+        #     explicit interval, and must be more than 2 x interval + scrapeTimeout (the
+        #     render fails otherwise): the newest sample can be up to interval + scrapeTimeout
+        #     old when queried, one failed or late scrape adds another interval, and a smaller
+        #     window lets the count drop so the alert may never fire. Without a known interval
+        #     the chart cannot check that floor, so it refuses the explicit window rather than
+        #     render an alert that may be dead. An unset scrapeTimeout counts as the interval
+        #     (Prometheus caps its global default there; the chart cannot see the global value).
+        #     The bundled rules select the agent by the `service` label the Prometheus Operator
+        #     adds to ServiceMonitor targets, so with your own PodMonitor or scrape config they
+        #     match only if it sets service=<fullname>-headless (e.g. by relabeling), and this
+        #     rule then stays unfiltered (0).
         # The hold equals the window because the old leader's last sample counts for up to
         # that long after a failover, and a shorter hold would page on that overlap; it is
         # also the alert's detection delay. An old leader Prometheus cannot scrape drops out

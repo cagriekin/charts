@@ -43,14 +43,16 @@ spec:
                  also skips the staleness marker a single failed scrape writes, so a live agent is
                  not dropped for one evaluation, which would reset the hold.
 
-                 `and on(instance, job) up` keeps only agents whose scrape target still exists. A
+                 `and on(instance, job, pod) up` keeps only agents whose scrape target still exists. A
                  failed scrape records up=0, so the agent stays counted; a deleted pod's target
                  is removed and its `up` gets a staleness marker, so its last is_leader=1 drops
                  out at once, as the instant selector did in 2.9.0. Without it, a rolling update
                  that moves leadership twice inside one window kept two deleted leaders' 1s in
                  the sum past the hold and paged a split-brain that never happened. In the
                  Prometheus-restart case no marker was written for `up` either, so there the
-                 window is what drops the old leader.
+                 window is what drops the old leader. `pod` is in the match because a pod IP is
+                 reused: a recreated pod that gets a deleted leader's address would otherwise
+                 keep that leader's last 1 alive through its own `up` (instance is ip:port).
 
                  With no cutoff (the scrape interval is not the chart's to know) the rule is the
                  unfiltered 2.9.0 one, byte for byte.
@@ -72,7 +74,7 @@ spec:
           {{- $hold := "1m" }}
           {{- if $leaderMaxAge }}
           {{- $hold = printf "%ss" $leaderMaxAge }}
-          expr: sum(last_over_time(pg_ha_agent_is_leader{ {{ $m }} }[{{ $leaderMaxAge }}s]) and on(instance, job) up{ {{ $m }} }) > 1
+          expr: sum(last_over_time(pg_ha_agent_is_leader{ {{ $m }} }[{{ $leaderMaxAge }}s]) and on(instance, job, pod) up{ {{ $m }} }) > 1
           {{- else }}
           expr: sum(pg_ha_agent_is_leader{ {{ $m }} }) > 1
           {{- end }}

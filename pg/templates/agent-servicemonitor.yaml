@@ -37,9 +37,15 @@ spec:
              Prometheus's global default, so it is omitted -- the same reading pg.agentScrapeMs
              gives it, so the rule's window and the scrape agree. An unquoted 0 would also
              render as a YAML integer the CRD rejects (#408). */}}
+      {{- /* With the interval omitted, scrapeTimeout is omitted too: the interval is then the
+             global one, which the chart cannot check the timeout against, and Prometheus
+             rejects the whole scrape config when the timeout exceeds it; an omitted timeout
+             is the global one, capped at the interval (#408). */}}
+      {{- $ivKnown := false }}
       {{- range $k := list "interval" "scrapeTimeout" }}
       {{- $v := index $.Values.ha.agent.monitoring.serviceMonitor $k | default "" | toString | trim }}
-      {{- if gt (include "pg.promDurationMs" (dict "key" (printf "ha.agent.monitoring.serviceMonitor.%s" $k) "value" $v) | atoi) 0 }}
+      {{- if and (gt (include "pg.promDurationMs" (dict "key" (printf "ha.agent.monitoring.serviceMonitor.%s" $k) "value" $v) | atoi) 0) (or (eq $k "interval") $ivKnown) }}
+      {{- if eq $k "interval" }}{{- $ivKnown = true }}{{- end }}
       {{ $k }}: {{ $v | quote }}
       {{- end }}
       {{- end }}

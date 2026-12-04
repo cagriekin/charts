@@ -1831,7 +1831,10 @@ the Prometheus config, which this chart cannot see, so the only bound it can pro
 the interval. Assuming 10s would derive a window too small for a raised global timeout, and the
 alert could then never fire during a real split-brain.
 A scrapeTimeout longer than the interval fails: Prometheus rejects that scrape config, and the
-agent would never be scraped.
+agent would never be scraped. With the interval unknown the ServiceMonitor omits scrapeTimeout
+too (agent-servicemonitor.yaml): a timeout cannot be checked against a global interval the chart
+cannot see, and Prometheus rejects the whole config when the timeout exceeds it, while an
+omitted timeout is the global one, which Prometheus caps at the interval.
 */ -}}
 {{- define "pg.agentScrapeMs" -}}
 {{- $sm := (.Values.ha.agent.monitoring | default dict).serviceMonitor | default dict -}}
@@ -1885,8 +1888,10 @@ leaderSampleMaxAgeSeconds 0 (the default) = derive max(60, 2 x interval + scrape
   the agent ServiceMonitor. With the interval unknown, or a derived value at or past the ceiling,
   there is nothing safe to derive, and the rule renders UNFILTERED with a 1m hold, exactly as in
   2.9.0 -- never a guessed cutoff for an operator-owned PodMonitor or scrape config.
-leaderSampleMaxAgeSeconds > 0 = an explicit cutoff, held to the bounds above (the interval floor
-  only where the interval is known; otherwise it is the operator's statement about their scrape).
+leaderSampleMaxAgeSeconds > 0 = an explicit cutoff, held to the bounds above. It needs a known
+  interval: with the interval unknown (ServiceMonitor off, or a zero interval) the floor cannot be
+  checked, and a window under the real scrape's floor is a dead alert, so the render fails rather
+  than trust it.
 
 An absent or nulled key fails only where the value is used (an explicit cutoff cannot be absent,
 so: the interval is known), per the #367 rule against a hidden copy of the default; with the
@@ -1917,7 +1922,10 @@ interval unknown the rule is the 2.9.0 one either way, so `--reuse-values` from 
 {{- if or (lt $age 60) (ge $age 300) -}}
 {{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is %d; an explicit cutoff must be from 60 to 299 seconds. It is also the alert's hold: below 60 it is most likely a typo and buys nothing over the 1m hold, and at or past Prometheus's default 5m lookback it filters nothing while delaying the page. Use 0 to derive it from the agent ServiceMonitor interval, or e.g. 90 for a 30s scrape interval." $age) -}}
 {{- end -}}
-{{- if and (gt $ivMs 0) (le (mul $age 1000) $minMs) -}}
+{{- if eq $ivMs 0 -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is %d, but the chart cannot see the agent's scrape interval: the agent ServiceMonitor (ha.agent.monitoring.serviceMonitor) is off, or its interval is unset or zero, which leaves it to Prometheus's global config. An explicit window is only safe above 2 x interval + scrapeTimeout of the real scrape; below that the count drops during a real split-brain, which resets the hold, and the alert never fires while reading as coverage. Enable the agent ServiceMonitor with an explicit interval, or set leaderSampleMaxAgeSeconds to 0 to keep the unfiltered rule." $age) -}}
+{{- end -}}
+{{- if le (mul $age 1000) $minMs -}}
 {{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%d) must be greater than 2x the agent scrape interval plus its scrape timeout: 2 x %vs + %vs = %vs, from serviceMonitor.interval and scrapeTimeout (an unset scrapeTimeout counts as the interval: Prometheus caps its global default there, and the chart cannot see the global value). The newest is_leader sample can be up to interval + scrapeTimeout old when queried, and one failed or late scrape adds another interval; a smaller window lets the count drop below 2, which resets the alert's hold, so it may never fire during a real split-brain. Set it to 0 to derive it, raise it, or shorten the interval." $age (divf $ivMs 1000.0) (divf $toMs 1000.0) (divf $minMs 1000.0)) -}}
 {{- end -}}
 {{- $age -}}
