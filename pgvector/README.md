@@ -1171,13 +1171,13 @@ restore's own start: `recovery.signal` without `standby.signal`, which is how th
 primary on the lease holder comes up. Before every other start, standby (`standby.signal`) or
 primary (no signal), the agent removes the `recovery_target*` settings, so a clone or a demoted
 restored primary follows the cluster instead of stopping at the past target and promoting
-itself (#406). A restored data directory started on a pod that does not hold the lease
-therefore replays as a standby and loses its target: restart the restore on the lease holder. The rule
-is stateless, so a restore restarted before it promotes loses its target too: any start
-through the agent's standby path (a pod restart, `/v1/restart`, StartLocal) removes it, and the
-node replays to the end of the archive. Keep the agent from restarting it: `/v1/restore` requires a
-paused cluster and the restore Job a StatefulSet scaled to 0. Re-run an interrupted restore. Any `recovery_target*` setting made
-with `ALTER SYSTEM` is removed the same way before every start that is not a restore's own.
+itself (#406). A restore that has not promoted keeps `recovery.signal`; when the agent would
+start it in standby mode with its stop target still set (a pod restart mid-replay, a start on a
+pod that does not hold the lease, `/v1/restart`), it refuses the start and logs why, since
+stripping the target would replay past it and keeping it would let a standby promote itself.
+Re-run the restore, or remove `recovery.signal` to replay past the target as a standby. Any
+`recovery_target*` setting made with `ALTER SYSTEM` is removed before every start that is not a
+restore's own.
 
 `mode: job` renders a bare Job instead, for passing an arbitrary target inline without
 touching the release (useful when the values live in Git and you cannot wait for a commit):

@@ -91,3 +91,29 @@ func TestRemoveRecoveryTargetsKeepsFileMode(t *testing.T) {
 		t.Fatalf("mode = %o, want 640", fi.Mode().Perm())
 	}
 }
+
+func TestHasStopTarget(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		conf string
+		want bool
+	}{
+		{"recovery_target_time = '2026-12-04'\n", true},
+		{"RECOVERY_TARGET = 'immediate'\n", true},
+		{"recovery_target_lsn '0/3000000'\n", true},
+		{"recovery_target_action = 'promote'\nrecovery_target_timeline = 'latest'\nrecovery_target_inclusive = off\n", false},
+		{"# recovery_target_time = 'x'\nrestore_command = 'x'\n", false},
+	} {
+		p := filepath.Join(dir, "postgresql.auto.conf")
+		if err := os.WriteFile(p, []byte(tc.conf), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := HasStopTarget(p)
+		if err != nil || got != tc.want {
+			t.Errorf("HasStopTarget(%q) = %v, %v; want %v", tc.conf, got, err, tc.want)
+		}
+	}
+	if got, err := HasStopTarget(filepath.Join(dir, "missing")); err != nil || got {
+		t.Errorf("missing file = %v, %v; want false, nil", got, err)
+	}
+}

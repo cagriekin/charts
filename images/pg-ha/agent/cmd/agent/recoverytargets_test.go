@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -55,7 +56,6 @@ func TestStartPostgresKeepsTargetsOnlyForTheRestoreStart(t *testing.T) {
 	}{
 		{"restore's own start: recovery.signal only", []string{"recovery.signal"}, true},
 		{"standby mode: standby.signal", []string{"standby.signal"}, false},
-		{"standby mode wins over recovery.signal", []string{"recovery.signal", "standby.signal"}, false},
 		{"primary: no signal", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,6 +81,45 @@ func TestStartPostgresKeepsTargetsOnlyForTheRestoreStart(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Both signals with a stop target: a restore that did not finish (PostgreSQL removes
+// recovery.signal when it promotes), about to be started in standby mode -- boot after the pod was
+// killed mid-replay. Neither stripping the target (replays past it) nor keeping it (standby promotes
+// itself at it) is safe, so the start is refused and nothing is edited.
+func TestStartPostgresRefusesAnUnfinishedRestoreInStandbyMode(t *testing.T) {
+	pm := &fakePostmaster{}
+	a, pgdata := newRecoveryTargetAgent(t, pm, "recovery.signal", "standby.signal")
+	err := a.startPostgres(context.Background())
+	if !errors.Is(err, errUnfinishedRestore) {
+		t.Fatalf("startPostgres err = %v, want errUnfinishedRestore", err)
+	}
+	if pm.started {
+		t.Error("the postmaster must not start")
+	}
+	if got := readAutoConf(t, pgdata); got != restoredAutoConf {
+		t.Errorf("auto.conf must be left as is:\n%s", got)
+	}
+}
+
+// Both signals but no stop target (only the action and timeline left): nothing to stop at, so the
+// leftovers are removed and the standby starts.
+func TestStartPostgresStartsBothSignalsWithoutAStopTarget(t *testing.T) {
+	pm := &fakePostmaster{}
+	a, pgdata := newRecoveryTargetAgent(t, pm, "recovery.signal", "standby.signal")
+	conf := "recovery_target_action = 'promote'\nrecovery_target_timeline = '3'\n"
+	if err := os.WriteFile(filepath.Join(pgdata, "postgresql.auto.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.startPostgres(context.Background()); err != nil {
+		t.Fatalf("startPostgres: %v", err)
+	}
+	if !pm.started {
+		t.Fatal("the postmaster was not started")
+	}
+	if got := readAutoConf(t, pgdata); strings.Contains(got, "recovery_target") {
+		t.Errorf("leftover settings must be removed:\n%s", got)
 	}
 }
 
