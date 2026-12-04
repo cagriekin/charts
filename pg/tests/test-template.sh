@@ -2364,6 +2364,30 @@ agent_pr=$(helm template test-pg "${CHART_DIR}" -f "${SCRIPT_DIR}/values-agent.y
 assert_contains "agent monitoring: PrometheusRule has the no-leader alert" "${agent_pr}" "PGHAAgentNoLeader"
 assert_contains "agent monitoring: PrometheusRule has the split-brain alert" "${agent_pr}" "PGHAAgentMultipleLeaders"
 assert_contains "agent monitoring: rules scoped to this release's headless Service" "${agent_pr}" "test-pg-headless"
+# #408: the schema's 0..299 range hides the template guard, so check the guard against a copy of
+# the chart without values.schema.json -- it is what holds for a render that bypasses the schema.
+# (A copy, not --skip-schema-validation: that flag needs Helm 3.16 and CI pins 3.14.)
+noschema_dir=$(mktemp -d)
+trap 'rm -rf "${noschema_dir}"' EXIT
+cp -rL "${CHART_DIR}" "${noschema_dir}/chart"
+rm -f "${noschema_dir}/chart/values.schema.json"
+agent_pr_300=$(helm template test-pg "${noschema_dir}/chart" -f "${SCRIPT_DIR}/values-agent.yaml" \
+  --set ha.agent.monitoring.prometheusRule.enabled=true \
+  --set ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds=600 \
+  --show-only templates/agent-prometheusrule.yaml 2>&1 || true)
+assert_contains "#408: a 600s leader window fails in the template, not only the schema" "${agent_pr_300}" "an explicit cutoff must be from 60 to 299 seconds"
+agent_pr_neg=$(helm template test-pg "${noschema_dir}/chart" -f "${SCRIPT_DIR}/values-agent.yaml" \
+  --set ha.agent.monitoring.prometheusRule.enabled=true \
+  --set ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds=-1 \
+  --show-only templates/agent-prometheusrule.yaml 2>&1 || true)
+assert_contains "#408: a negative leader window fails in the template, not only the schema" "${agent_pr_neg}" "must be a whole number of seconds, 0 or more"
+agent_sm_dur=$(helm template test-pg "${noschema_dir}/chart" -f "${SCRIPT_DIR}/values-agent.yaml" \
+  --set ha.agent.monitoring.serviceMonitor.enabled=true \
+  --set ha.agent.monitoring.serviceMonitor.interval=30sec \
+  --show-only templates/agent-servicemonitor.yaml 2>&1 || true)
+assert_contains "#408: a malformed agent scrape interval fails in the template, not only the schema" "${agent_sm_dur}" 'interval "30sec" is not a Prometheus duration'
+rm -rf "${noschema_dir}"
+trap - EXIT
 # disabled by default: neither monitoring template renders
 agent_sm_off=$(helm template test-pg "${CHART_DIR}" -f "${SCRIPT_DIR}/values-agent.yaml" \
   --show-only templates/agent-servicemonitor.yaml 2>&1 || true)
@@ -4110,7 +4134,12 @@ pg_liveness=$(printf '%s' "${probes_default}" \
 assert_contains "liveness probe: default failureThreshold is 10" "${pg_liveness}" "failureThreshold: 10"
 pg_readiness=$(printf '%s' "${probes_default}" \
   | sed -n '/readinessProbe:/,/failureThreshold:/p')
-assert_contains "readiness probe: default failureThreshold stays 6" "${pg_readiness}" "failureThreshold: 6"
+assert_contains "readiness probe: default failureThreshold is 12 (60s at the 5s period)" "${pg_readiness}" "failureThreshold: 12"
+assert_contains "readiness probe: default period is 5s" "${pg_readiness}" "periodSeconds: 5"
+pg_startup=$(helm template test-pg "${CHART_DIR}" --show-only templates/statefulset.yaml 2>&1 \
+  | sed -n '/startupProbe:/,/failureThreshold:/p')
+assert_contains "startup probe: default period is 2s" "${pg_startup}" "periodSeconds: 2"
+assert_contains "startup probe: ... and the budget stays 1800s (2 x 900)" "${pg_startup}" "failureThreshold: 900"
 
 # --- Backup Retention Guard Tests (issue #21) ---
 

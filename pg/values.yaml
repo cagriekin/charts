@@ -130,12 +130,15 @@ postgresql:
   # In agent mode (ha.enabled) this is httpGet /readyz on the agent's metrics port: the agent
   # answers from its own reconcile loop, so no psql runs per probe (#395). Standalone keeps an
   # exec probe (pg_isready over 127.0.0.1, plus `SHOW ssl` under tls.enabled).
+  # periodSeconds 5 (was 10) with failureThreshold 12 (was 6, #401): the same 60s before a failing
+  # pod leaves the Service, but a pod that becomes ready is noticed in at most 5s. In agent
+  # mode the probe is a cheap httpGet; standalone's exec probe runs twice as often.
   readinessProbe:
     enabled: true
     initialDelaySeconds: 5
-    periodSeconds: 10
+    periodSeconds: 5
     timeoutSeconds: 5
-    failureThreshold: 6
+    failureThreshold: 12
 
   # Suspends the liveness and readiness probes until PostgreSQL first accepts
   # connections over loopback TCP, which the bootstrap's socket-only transient postmaster
@@ -157,7 +160,12 @@ postgresql:
   # that cannot finish inside the budget will never finish, and each attempt re-provisions a
   # WAL-retaining slot on the primary.
   #
-  # failureThreshold is 180 (1800s) because the agent clones from THIS container: the budget
+  # periodSeconds is 2 (10 in chart 2.9.0 and earlier, #401) so a postmaster that has come up is noticed
+  # within 2s rather than 10s -- it is on the critical path of every pod start. THE BUDGET IS THE
+  # PRODUCT: if you raised failureThreshold for a long clone on the old 10s period, multiply it
+  # by 5 or set periodSeconds: 10 back, or your budget is now a fifth of what you sized.
+  #
+  # failureThreshold is 900 (1800s) because the agent clones from THIS container: the budget
   # has to cover a full pg_basebackup of your largest database, not just a postmaster start.
   # 30 minutes covers an ordinary clone comfortably; it is NOT enough for a multi-terabyte one, so
   # size it against your own base-backup time if that is you. Raising it costs only how long a
@@ -165,9 +173,9 @@ postgresql:
   # what watches a running server.
   startupProbe:
     enabled: true
-    periodSeconds: 10
-    timeoutSeconds: 5
-    failureThreshold: 180
+    periodSeconds: 2
+    timeoutSeconds: 2
+    failureThreshold: 900
 
   affinity: {}
   # Hard topology spread for the postgresql pods (default none; the affinity above
@@ -770,6 +778,34 @@ ha:
         # enough to fall far behind. Any of those needs a human; none of them clears on
         # its own.
         slotRetainedWALBytes: 3221225472
+        # PGHAAgentMultipleLeaders counts each agent by its newest is_leader sample within
+        # this many seconds (#408), and holds for the same time. Prometheus writes no
+        # staleness marker for a target it lost while it was itself down, so without a
+        # window the old leader's last sample stays visible for the 5m lookback after a
+        # failover and pages as a split-brain.
+        #   0 (default): derived as max(60, 2 x serviceMonitor.interval + scrapeTimeout + 1)
+        #     when the agent ServiceMonitor above is enabled with an explicit interval (71 for
+        #     the 30s/10s defaults). Without it the chart cannot know the scrape interval, and
+        #     the rule stays unfiltered with a 1m hold, as in 2.9.0; the same when the derived
+        #     value reaches 300 (the default 5m lookback, where a window filters nothing).
+        #   60-299: an explicit window. It needs the agent ServiceMonitor enabled with an
+        #     explicit interval, and must be more than 2 x interval + scrapeTimeout (the
+        #     render fails otherwise): the newest sample can be up to interval + scrapeTimeout
+        #     old when queried, one failed or late scrape adds another interval, and a smaller
+        #     window lets the count drop so the alert may never fire. Without a known interval
+        #     the chart cannot check that floor, so it refuses the explicit window rather than
+        #     render an alert that may be dead. An unset scrapeTimeout counts as the interval
+        #     (Prometheus caps its global default there; the chart cannot see the global value).
+        #     The bundled rules select the agent by the `service` label the Prometheus Operator
+        #     adds to ServiceMonitor targets, so with your own PodMonitor or scrape config they
+        #     match only if it sets service=<fullname>-headless (e.g. by relabeling), and this
+        #     rule then stays unfiltered (0).
+        # The hold equals the window because the old leader's last sample counts for up to
+        # that long after a failover, and a shorter hold would page on that overlap; it is
+        # also the alert's detection delay. An old leader Prometheus cannot scrape drops out
+        # after the window; PGHAAgentDown covers it, and the agent self-fences when it cannot
+        # renew its Lease.
+        leaderSampleMaxAgeSeconds: 0
 
     # Authenticated control REST API (#276), agent mode only. OFF by default: with
     # control.enabled=false the chart renders exactly as it did before, and port 9200

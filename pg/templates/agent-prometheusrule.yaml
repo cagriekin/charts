@@ -35,13 +35,55 @@ spec:
             summary: "No pg-ha-agent holds the leader Lease ({{ include "pg.fullname" . }})"
             description: "No agent has held the Lease for 2m, so there is no writable primary. Check agent logs and the Lease object."
         - alert: PGHAAgentMultipleLeaders
+          {{- /* With a cutoff (pg.leaderSampleMaxAge), each agent counts by its newest sample
+                 inside the cutoff window (last_over_time). A Prometheus that was itself down
+                 across the failover writes no staleness marker, so the old leader's last
+                 is_leader=1 was returned for the 5m lookback beside the new leader's 1: a
+                 failover across a Prometheus restart paged as a split-brain. The range selector
+                 also skips the staleness marker a single failed scrape writes, so a live agent is
+                 not dropped for one evaluation, which would reset the hold.
+
+                 `and on(instance, job, pod) up` keeps only agents whose scrape target still exists. A
+                 failed scrape records up=0, so the agent stays counted; a deleted pod's target
+                 is removed and its `up` gets a staleness marker, so its last is_leader=1 drops
+                 out at once, as the instant selector did in 2.9.0. Without it, a rolling update
+                 that moves leadership twice inside one window kept two deleted leaders' 1s in
+                 the sum past the hold and paged a split-brain that never happened. In the
+                 Prometheus-restart case no marker was written for `up` either, so there the
+                 window is what drops the old leader. `pod` is in the match because a pod IP is
+                 reused: a recreated pod that gets a deleted leader's address would otherwise
+                 keep that leader's last 1 alive through its own `up` (instance is ip:port).
+
+                 With no cutoff (the scrape interval is not the chart's to know) the rule is the
+                 unfiltered 2.9.0 one, byte for byte.
+
+                 The hold equals the cutoff (60 to 299s, see pg.leaderSampleMaxAge). The old
+                 leader's last sample still counts for up to the cutoff after it was taken, so
+                 right after a failover the sum can read 2 for anything up to that long -- a 1m
+                 hold under a 90s cutoff still fired. That overlap ends before a hold of the
+                 cutoff elapses; a real split-brain, where both agents keep reporting 1s, holds
+                 indefinitely and still fires.
+
+                 An old leader that Prometheus cannot scrape drops out of the count once its last
+                 sample ages past the cutoff, and that is deliberate: counting the last sample of
+                 an unscrapable target (up == 0) is exactly what re-creates the false page above,
+                 since a dead old leader is unscrapable too. That case belongs to PGHAAgentDown,
+                 and the agent itself self-fences when it cannot renew the Lease within
+                 renewDeadline (PGHAAgentLeaseRenewFailing). */}}
+          {{- $leaderMaxAge := include "pg.leaderSampleMaxAge" . }}
+          {{- $hold := "1m" }}
+          {{- if $leaderMaxAge }}
+          {{- $hold = printf "%ss" $leaderMaxAge }}
+          expr: sum(last_over_time(pg_ha_agent_is_leader{ {{ $m }} }[{{ $leaderMaxAge }}s]) and on(instance, job, pod) up{ {{ $m }} }) > 1
+          {{- else }}
           expr: sum(pg_ha_agent_is_leader{ {{ $m }} }) > 1
-          for: 1m
+          {{- end }}
+          for: {{ $hold }}
           labels:
             severity: critical
           annotations:
             summary: "Multiple pg-ha-agents report leadership ({{ include "pg.fullname" . }})"
-            description: "More than one agent reports is_leader=1 for 1m -- a possible split-brain. The single Lease should permit only one; investigate immediately."
+            description: "More than one agent reports is_leader=1 for {{ $hold }} -- a possible split-brain. The single Lease should permit only one; investigate immediately."
         - alert: PGHAAgentDown
           expr: up{ {{ $m }} } == 0
           for: 5m

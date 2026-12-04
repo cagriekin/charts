@@ -2,7 +2,91 @@
 
 ## Unreleased
 
+### Upgrade note
+
+- **The upgrade rolls every PostgreSQL pod (#401).** The new probe defaults change the
+  StatefulSet pod template, so `helm upgrade` restarts all pods, the primary included (a
+  failover or switchover), even with no values changed. Schedule it like any rolling restart.
+- **Probe overrides must be rescaled (#401).** The probe budget is
+  `periodSeconds x failureThreshold`, and this release lowers the default periods:
+  `postgresql.startupProbe.periodSeconds` 10 -> 2 and `postgresql.readinessProbe.periodSeconds`
+  10 -> 5. If you override either `failureThreshold` without also setting `periodSeconds`, your
+  budget shrinks by the same factor on upgrade: multiply a startup override by 5 and a
+  readiness override by 2, or pin `periodSeconds: 10`. The startup budget bounds a standby's
+  first clone, so an unrescaled override kills a long clone and restarts it in a loop.
+  The reverse also applies: `startupProbe.failureThreshold` went 180 -> 900, so an override of
+  `startupProbe.periodSeconds` alone (e.g. `10`) now gives five times the budget (9000s instead
+  of 1800s); pin `failureThreshold: 180` with it, or drop the override.
+
+### Changed
+
+- **Faster first install and scale-up (#401).** A fresh 3-pod install measured 79s on KinD, mostly
+  waiting rather than working:
+  - The pg-ha image's `initdb` flushes with one `syncfs` instead of an fsync per file
+    (`--sync-method=syncfs`; 10.1s -> 0.8s measured), and so do the agent's `pg_basebackup`
+    clones and `pg_rewind`. Durability is unchanged: on a node kernel older than Linux 5.8
+    (where `syncfs` does not report write errors), with `pg_wal` on its own mount, on a data filesystem other than ext2/3/4, xfs, btrfs or tmpfs (overlay from Linux 5.15; FUSE volumes may not flush on `syncfs`), behind a dangling tablespace link, when a clone's source has user tablespaces, or on a
+    PostgreSQL major before 17 (no `--sync-method`), they keep the per-file fsync. `syncfs`
+    flushes the whole filesystem: on storage that shares the node's root filesystem
+    (local-path, hostPath, KinD/k3s) it also waits for other pods' writes, so the speedup is
+    largest on dedicated block-device volumes. Takes effect with the next pg-ha image.
+  - The agent reconciles as soon as it boots and its first lease election attempt has
+    settled (at most one `reconcileInterval`), and re-checks 1s after a successful `initdb`, the
+    start that follows it, or a clone, instead of waiting a full `reconcileInterval`. Start, promote, rejoin and restart keep
+    the `reconcileInterval` cadence, so failover timing and the old primary's fencing margin are
+    unchanged. Takes effect with the next pg-ha image.
+  - `postgresql.startupProbe.periodSeconds` 10 -> 2, `timeoutSeconds` 5 -> 2 and
+    `failureThreshold` 180 -> 900 (the same 1800s budget); `postgresql.readinessProbe.periodSeconds` 10 -> 5 and
+    `failureThreshold` 6 -> 12 (the same 60s). Overrides: see the upgrade note above.
+  - A forced single-node restart no longer kills crash recovery that outlasts
+    `leaseDuration`. A restarted primary is never killed again while it has not answered (a second
+    kill would discard its replay progress, and a postmaster blocked on hung storage ignores
+    SIGKILL); the agent logs a warning every grace instead. A standby appearing meanwhile does not
+    trigger a failover either: no standby can be proven to hold the WAL the primary is still
+    replaying, so the warning leaves that choice to the operator. Takes effect with the next pg-ha image.
+
+### Added
+
+- **`ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (#408).** The window and
+  hold of `PGHAAgentMultipleLeaders`, default `0`: derived as max(60, 2 x `interval` +
+  `scrapeTimeout` + 1) from the agent ServiceMonitor when it is enabled with an explicit
+  interval (71s for the 30s/10s defaults), otherwise the rule stays as in 2.9.0. An explicit
+  value must be 60-299, needs the agent ServiceMonitor enabled with an explicit `interval`, and
+  must be more than 2 x `interval` + `scrapeTimeout`; an unset `scrapeTimeout` counts as the
+  interval. The bundled agent rules select on the `service` label the Prometheus Operator adds to
+  ServiceMonitor targets, so a PodMonitor or custom scrape config must set
+  `service=<fullname>-headless` (e.g. by relabeling) for any of them to match; the window then
+  stays `0` (unfiltered), because the chart cannot check it against that scrape interval.
+
 ### Fixed
+
+- **`PGHAAgentMultipleLeaders` no longer pages on a failover across a Prometheus restart (#408).**
+  Prometheus writes no staleness marker for a target it lost while it was itself down, so the
+  old leader's last `is_leader=1` stayed visible for the 5m lookback beside the new leader's
+  `1`, and the rule read two leaders. With a window (above) the rule counts each agent by its
+  newest sample inside it (`last_over_time`), so the stale sample drops out, and one failed
+  scrape of a live agent no longer drops it for an evaluation; an agent whose scrape target is
+  gone (a deleted pod) still drops out at once (`and on(instance, job, pod) up`), so a rolling update
+  that moves leadership twice does not page. The alert holds for the window
+  instead of 1m, because the old leader's last sample keeps counting for up to that long after
+  a failover; a real split-brain still fires, after the window.
+
+  **Upgrade note.** With the agent ServiceMonitor enabled, these renders that worked on 2.9.0
+  now fail, each with a message naming the fix:
+  - `helm upgrade --reuse-values` from 2.9.0 with `ha.agent.monitoring.prometheusRule.enabled`:
+    the new key is missing from the reused values. Use `--reset-then-reuse-values`, or set
+    `leaderSampleMaxAgeSeconds: 0`. Without the agent ServiceMonitor the rule is unchanged and
+    the missing key is not an error.
+  - A `scrapeTimeout` longer than the `interval` (Prometheus rejects that scrape config, so the
+    agent was never scraped), an `interval` or `scrapeTimeout` that is not a Prometheus duration
+    (the ServiceMonitor CRD rejected it at apply time anyway; the schema now checks the pattern),
+    or one longer than 24h.
+  - An explicit `leaderSampleMaxAgeSeconds` with the agent ServiceMonitor off, or with its
+    `interval` unset or zero: the chart cannot check the window against the scrape interval.
+    Enable the agent ServiceMonitor with an explicit `interval`, or set it to `0`.
+  - Not a failure: with the agent ServiceMonitor `interval` unset or zero, `scrapeTimeout` is now
+    omitted from it too, so Prometheus's global timeout (capped at the interval) applies; a
+    timeout longer than the global interval made Prometheus reject the scrape config.
 
 - **A standby whose starts keep failing on its data is re-cloned once (#404).** Data that
   diverged on the same timeline number (two nodes promoted from one timeline) cannot start:

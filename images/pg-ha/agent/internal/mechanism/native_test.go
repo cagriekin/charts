@@ -14,6 +14,7 @@ import (
 // postgresql.conf, mirroring what the chart's initdb step always leaves behind.
 func newTestNative(t *testing.T, fr *fakeRunner) (*Native, string) {
 	t.Helper()
+	pinKernelRelease(t, "6.1.0-18-amd64", nil)
 	dataDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dataDir, "postgresql.conf"), []byte("# initial\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -136,7 +137,7 @@ func TestNativeCloneArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := fr.lastArgs()
-	for _, want := range []string{"-h pg-0.h", "-D " + dataDir, "-X stream", "--checkpoint=fast", "--no-password"} {
+	for _, want := range []string{"-h pg-0.h", "-D " + dataDir, "-X stream", "--checkpoint=fast", "--no-password", "--sync-method=syncfs"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("pg_basebackup args %q missing %q", got, want)
 		}
@@ -147,6 +148,40 @@ func TestNativeCloneArgs(t *testing.T) {
 	// is included last).
 	if strings.Contains(got, "-R") {
 		t.Errorf("pg_basebackup args %q must not use -R", got)
+	}
+}
+
+// A clone source with user tablespaces, or one whose tablespaces cannot be listed, clones
+// with per-file fsync: pg_basebackup recreates those tablespaces on filesystems syncfs would
+// reach unchecked (#402 review).
+func TestNativeCloneSyncfsSourceTablespaces(t *testing.T) {
+	source := Conn{Host: "pg-0.h", Port: 5432, User: "repmgr", DB: "repmgr"}
+	cases := []struct {
+		name       string
+		fr         *fakeRunner
+		wantSyncfs bool
+	}{
+		{"no user tablespaces", &fakeRunner{}, true},
+		{"user tablespace", &fakeRunner{tablespaceOIDs: "16400"}, false},
+		{"query fails", &fakeRunner{failOn: "FROM pg_tablespace"}, false},
+		{"garbage output", &fakeRunner{tablespaceOIDs: "x"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _ := newTestNative(t, tc.fr)
+			if err := n.Clone(context.Background(), source); err != nil {
+				t.Fatal(err)
+			}
+			var bb string
+			for _, c := range tc.fr.calls {
+				if strings.HasSuffix(c.name, "pg_basebackup") {
+					bb = strings.Join(c.args, " ")
+				}
+			}
+			if got := strings.Contains(bb, "--sync-method=syncfs"); got != tc.wantSyncfs {
+				t.Errorf("syncfs = %v, want %v (pg_basebackup args %q)", got, tc.wantSyncfs, bb)
+			}
+		})
 	}
 }
 
@@ -1350,5 +1385,65 @@ func TestNativeSlotCreateDisablesTheStartupFile(t *testing.T) {
 	}
 	if !saw {
 		t.Fatal("Clone ran no psql call")
+	}
+}
+
+// pg_rewind flushes the data directory with one syncfs instead of an fsync per file.
+func TestNativeRewindUsesSyncfs(t *testing.T) {
+	fr := &fakeRunner{}
+	n, _ := newTestNative(t, fr)
+	_ = n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"})
+	for _, c := range fr.calls {
+		if strings.HasSuffix(c.name, "pg_rewind") {
+			if !strings.Contains(strings.Join(c.args, " "), "--sync-method=syncfs") {
+				t.Fatalf("pg_rewind args lack --sync-method=syncfs: %v", c.args)
+			}
+			return
+		}
+	}
+	t.Fatal("pg_rewind was not run")
+}
+
+// pg_rewind creates the link for a tablespace the source CREATEd after divergence, on a
+// filesystem nothing checked, so a source tablespace with no local link -- or a source whose
+// tablespaces cannot be listed -- rewinds with per-file fsync (#402 review).
+func TestNativeRewindSyncfsSourceTablespaces(t *testing.T) {
+	cases := []struct {
+		name       string
+		fr         *fakeRunner
+		localLink  string
+		wantSyncfs bool
+	}{
+		{"no user tablespaces", &fakeRunner{}, "", true},
+		{"tablespace linked locally", &fakeRunner{tablespaceOIDs: "16400"}, "16400", true},
+		{"tablespace new on source", &fakeRunner{tablespaceOIDs: "16400\n16500"}, "16400", false},
+		{"query fails", &fakeRunner{failOn: "FROM pg_tablespace"}, "", false},
+		{"garbage output", &fakeRunner{tablespaceOIDs: "x"}, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n, dataDir := newTestNative(t, tc.fr)
+			if tc.localLink != "" {
+				if err := os.MkdirAll(filepath.Join(dataDir, "pg_tblspc"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(t.TempDir(), filepath.Join(dataDir, "pg_tblspc", tc.localLink)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"})
+			var rw string
+			for _, c := range tc.fr.calls {
+				if strings.HasSuffix(c.name, "pg_rewind") {
+					rw = strings.Join(c.args, " ")
+				}
+			}
+			if rw == "" {
+				t.Fatal("pg_rewind was not run")
+			}
+			if got := strings.Contains(rw, "--sync-method=syncfs"); got != tc.wantSyncfs {
+				t.Errorf("syncfs = %v, want %v (pg_rewind args %q)", got, tc.wantSyncfs, rw)
+			}
+		})
 	}
 }

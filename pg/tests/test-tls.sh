@@ -231,7 +231,7 @@ if ! kubectl exec -n "${NS3}" "${SA_POD}" -c postgresql -- bash -c \
       && psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT pg_reload_conf()"' >/dev/null 2>&1; then
   fail "#335: could not turn ssl off to set up the test" "the plaintext-readiness assertion below would prove nothing"
 fi
-# periodSeconds 10 x failureThreshold 6 on chart defaults, so allow generously past 60s.
+# periodSeconds 5 x failureThreshold 12 on chart defaults, so allow generously past 60s.
 went_notready=false; e=0
 while [[ ${e} -lt 150 ]]; do
   [[ "$(pod_ready "${SA_POD}" "${NS3}")" == "false" ]] && { went_notready=true; break; }

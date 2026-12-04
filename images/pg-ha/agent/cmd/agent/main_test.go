@@ -312,6 +312,7 @@ func newFollowTestAgentWithPM(t *testing.T, ex *scriptedExec, pm *fakePostmaster
 		prober: execProber(ex),
 		sup:    process.NewSupervisor(pm),
 		metr:   observe.New(),
+		health: &selfHealthTracker{grace: 15 * time.Second},
 	}
 }
 
@@ -681,11 +682,12 @@ func TestActResetsFollowLatchOnNonFollow(t *testing.T) {
 func newTestAgent(t *testing.T, pm *fakePostmaster, d *fakeDCS) *agent {
 	t.Helper()
 	return &agent{
-		cfg:  &config.Config{PGDATA: t.TempDir(), RenewDeadline: 2 * time.Second},
-		log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-		dcs:  d,
-		sup:  process.NewSupervisor(pm),
-		metr: observe.New(),
+		cfg:    &config.Config{PGDATA: t.TempDir(), RenewDeadline: 2 * time.Second},
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		dcs:    d,
+		sup:    process.NewSupervisor(pm),
+		metr:   observe.New(),
+		health: &selfHealthTracker{grace: 15 * time.Second},
 	}
 }
 

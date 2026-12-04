@@ -386,8 +386,10 @@ type agent struct {
 	// postmaster); snap is the per-tick state the API serves, so a request costs no
 	// probes; pgbr reads the pgBackRest repository and the restore outcome file.
 	intents chan intentRequest
-	snap    atomic.Pointer[control.Snapshot]
-	pgbr    pgbackrest.Client
+	// lastTickAction is the previous tick's decision, for earnsFollowUp. Reconcile goroutine only.
+	lastTickAction reconcile.Action
+	snap           atomic.Pointer[control.Snapshot]
+	pgbr           pgbackrest.Client
 
 	// rehashedManagedUsers latches once the md5->scram managed-user re-hash has
 	// succeeded on this node as primary (#199). It runs once per process on the first
@@ -641,8 +643,16 @@ func (a *agent) run() {
 		a.log.Error("boot", "err", err)
 	}
 
-	ticker := time.NewTicker(a.cfg.ReconcileInterval)
-	defer ticker.Stop()
+	// A timer, not a ticker: the next tick is due ReconcileInterval after the last one
+	// STARTED (the ticker's cadence), but sooner after a bootstrap step (followUpDelay). The
+	// first tick runs once the first election attempt has settled (see
+	// electionSettled) instead of a fixed interval later. The wait is polled inside this
+	// select, not ahead of it, so control-API intents and shutdown are serviced throughout.
+	next := time.NewTimer(0)
+	defer next.Stop()
+	followUps := 0
+	firstTick := true
+	firstTickDeadline := time.Now().Add(a.cfg.ReconcileInterval)
 	for {
 		select {
 		case <-ctx.Done():
@@ -710,8 +720,20 @@ func (a *agent) run() {
 			}
 			ccancel()
 			return
-		case <-ticker.C:
-			a.tick(ctx)
+		case <-next.C:
+			// A timer and ctx.Done ready together are picked at random; never tick on a
+			// cancelled ctx -- the next iteration takes the shutdown path.
+			if ctx.Err() != nil {
+				continue
+			}
+			if firstTick && !electionSettled(a.dcs.IsLeader(), a.dcs.Leader(), a.cfg.PodName) && time.Now().Before(firstTickDeadline) {
+				next.Reset(firstElectionPoll)
+				continue
+			}
+			firstTick = false
+			start := time.Now()
+			changed := a.tick(ctx)
+			next.Reset(nextTickDelay(changed, &followUps, time.Since(start), a.cfg.ReconcileInterval))
 		case req := <-a.intents:
 			// Control-API node-local operations run HERE, in the reconcile goroutine, so
 			// they cannot interleave with a tick: the loop owns the postmaster, and a stop
@@ -840,6 +862,85 @@ func (a *agent) boot(ctx context.Context) error {
 	return nil
 }
 
+// followUpDelay and maxFollowUps bound the quick re-tick after a bootstrap step (#401). A fresh
+// node's bootstrap is a chain of one action per tick (initdb or clone, then start, then a tick
+// that observes the running postmaster and reports Ready), and each link used to wait out a
+// full ReconcileInterval. Every link of initdb's chain earns a follow-up (see earnsFollowUp);
+// after a clone only the start does, and the tick after it keeps the interval. Only a SUCCESSFUL step earns a follow-up, and at most maxFollowUps in
+// a row, so a failing action retries at the normal interval and nothing counted in ticks
+// (standbyStallTicks) is shortened by more than that.
+const (
+	followUpDelay = time.Second
+	maxFollowUps  = 3
+)
+
+// followUpActions are the decisions that earn a follow-up: the two bootstrap steps, which
+// create data on an empty volume and can never make a writer. Everything that can lead to
+// one stays on the ReconcileInterval cadence it has always had (#402 review): StartLocal (a
+// lease holder's start of standby data is followed by its promote), StartRecovery (primary
+// data started read-only, then promoted), Promote, RejoinForward and RestartLocal. A failover
+// therefore keeps the full interval of margin the old primary has always had to notice the
+// loss and fence itself. Follow and StayPrimary are what a healthy node decides on every tick,
+// so listing them would run the loop at followUpDelay forever.
+var followUpActions = map[reconcile.Action]bool{
+	reconcile.BootstrapInitdb: true,
+	reconcile.BootstrapClone:  true,
+}
+
+// earnsFollowUp reports whether a successful act decided as act earns a follow-up, given the
+// action the previous tick decided. Besides followUpActions, the StartLocal right after a
+// BootstrapInitdb does: that data was created by this node a tick ago as the lease holder, so
+// starting it makes the writer the initdb already made it, and no promote follows. Any other
+// StartLocal (a standby's data, which a holder promotes next) keeps the interval.
+func earnsFollowUp(act, prev reconcile.Action) bool {
+	return followUpActions[act] || (act == reconcile.StartLocal && prev == reconcile.BootstrapInitdb)
+}
+
+// nextTickDelay is how long the loop waits before the next tick, measured from the end of
+// the one that just ran (which took elapsed). A state change earns a follow-up after
+// followUpDelay, at most maxFollowUps in a row; otherwise the next tick is due interval
+// after the last one started, or at once if that tick ran longer than interval. The run
+// resets only on a tick that changed nothing (#402 review): resetting when the cap is hit
+// would let an action that keeps "succeeding" (a postmaster that dies after every Start)
+// earn a fresh three follow-ups every fourth tick and run the loop at ~2.7x its interval.
+func nextTickDelay(changed bool, followUps *int, elapsed, interval time.Duration) time.Duration {
+	if !changed {
+		*followUps = 0
+	} else if *followUps < maxFollowUps {
+		*followUps++
+		return min(followUpDelay, interval)
+	}
+	if d := interval - elapsed; d > 0 {
+		return d
+	}
+	return 0
+}
+
+// firstElectionPoll is how often the run loop re-reads the DCS view while the first tick
+// waits for electionSettled.
+const firstElectionPoll = 100 * time.Millisecond
+
+// The first tick waits until the DCS has formed a view of the lease (electionSettled), for at
+// most one ReconcileInterval -- the delay the first tick had before #401 made it immediate.
+// A pod restarted inside LeaseDuration still finds its previous life's record naming it
+// (#402 review). Ticking before its first election attempt re-acquires that record, Decide
+// reads "another node leads" and starts primary-state data read-only (StartRecovery), then
+// promotes it a moment later: a needless timeline bump every standby must follow. On the
+// Kubernetes Lease the first attempt renews the node's own record at once, so the wait ends
+// in milliseconds. On etcd a restarted agent's new session queues behind its old key until
+// that key's TTL, so the wait runs out and the first tick keeps the pre-#401 behaviour:
+// primary-state data starts read-only and stays observable to the peer that acquires next.
+// Decide is deliberately not taught to read a self-naming record as "no leader" -- a node
+// that is not about to re-acquire (etcd, a failed Release, a parked node) would then sit
+// stopped and invisible while a peer promoted past WAL only it has.
+//
+// electionSettled reports whether the DCS view is usable for a first decision: this node
+// holds the lease, or the record names another node. An empty record (no observation yet)
+// or one naming this node without holding it is a first election attempt still pending.
+func electionSettled(isLeader bool, leader, self string) bool {
+	return isLeader || (leader != "" && leader != self)
+}
+
 // Every SQL statement the agent sends goes through a.prober on THIS goroutine -- observe, the
 // durable-timeline check, act() under opMu, the topology pass, the snapshot's replay read, and
 // the intents the control API queues -- except the peer-probe fan-out in observe(), which runs
@@ -848,7 +949,10 @@ func (a *agent) boot(ctx context.Context) error {
 // built so that a future caller on another goroutine could only ever queue a read behind a
 // read, never behind a long write (#371). Keep it that way: a probe added to a control handler
 // or a background ticker is fine, a cached write path is not.
-func (a *agent) tick(ctx context.Context) {
+//
+// tick runs one reconcile pass. It reports whether it completed a state change that the
+// next tick should observe soon (followUpActions).
+func (a *agent) tick(ctx context.Context) bool {
 	a.metr.Beat()
 	if !a.refreshNodeCount(ctx) {
 		// No node count from any source yet: not the StatefulSet, not the env. Acting on
@@ -859,7 +963,7 @@ func (a *agent) tick(ctx context.Context) {
 		// slots. A read of spec.replicas: 0 keeps the last known count (see
 		// refreshNodeCount), so an unknown count is the only way to reach zero; skip the
 		// tick and try again next interval (#373).
-		return
+		return false
 	}
 	// Sampled BEFORE observe() so deriveServingRW can tell whether a demote completed while
 	// this tick was looking (#298 review; see the fenceGen field).
@@ -1003,6 +1107,9 @@ func (a *agent) tick(ctx context.Context) {
 	if a.cfg.ControlEnabled {
 		a.publishSnapshot(ctx, obs, dec)
 	}
+	prev := a.lastTickAction
+	a.lastTickAction = dec.Action
+	return err == nil && earnsFollowUp(dec.Action, prev)
 }
 
 // localRestoredAt returns the FinishedAt of the last SUCCESSFUL restore on this volume, or ""
@@ -1520,6 +1627,13 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
+	if d, ok := a.health.recoveryOverdue(now); ok {
+		if a.sup.Running() {
+			a.log.Warn("primary restarted by self-health has not accepted connections yet; it is left running, since killing it would discard its crash-recovery progress -- check its storage if this persists", "since", d.Round(time.Second))
+		} else {
+			a.log.Warn("primary restarted by self-health exited before accepting connections; reconcile decides whether to start it -- check its log for the cause", "since", d.Round(time.Second))
+		}
+	}
 	o.LocalSaturationExpired = a.localSaturationEpisodeExpired(now)
 	// PeersPending: the holder waits (does not promote/resume) only during a true
 	// cold boot -- some peer's true position is not yet in. The latch (peersSeen)
@@ -2562,7 +2676,17 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			}
 			a.log.Warn("restart local: the postmaster did not exit before the stop deadline and was killed; starting it back up", "err", serr)
 		}
-		return a.startPostgres(ctx)
+		// The fresh postmaster is a startup, not a regression (#402 review). The tracker's
+		// unhealthyAt still dates from the wedge, so without this the very next tick would see
+		// "not serving, past grace" and SIGKILL the recovery it just started, and a single node
+		// whose recovery outlasts one tick would never come back. Only once the start succeeded:
+		// a failed start leaves nothing recovering, and marking it restarted would have the
+		// tracker report crash recovery in progress over a postmaster that is not running.
+		if err := a.startPostgres(ctx); err != nil {
+			return err
+		}
+		a.health.restarted(time.Now())
+		return nil
 
 	case reconcile.BootstrapInitdb:
 		// The entrypoint deliberately does NOT initdb on the agent path (#288). It cannot: the
@@ -5809,6 +5933,10 @@ type selfHealthTracker struct {
 	grace       time.Duration
 	wasRunning  bool
 	unhealthyAt time.Time
+	// restartedAt is when a forced restart disarmed the tracker; zero once the restarted
+	// server answers. lastWarn paces recoveryOverdue.
+	restartedAt time.Time
+	lastWarn    time.Time
 }
 
 // stuck advances the tracker one tick and reports whether the local primary has
@@ -5817,10 +5945,10 @@ type selfHealthTracker struct {
 func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool {
 	switch {
 	case !shouldServe:
-		h.wasRunning, h.unhealthyAt = false, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt = false, time.Time{}, time.Time{}
 		return false
 	case running:
-		h.wasRunning, h.unhealthyAt = true, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt = true, time.Time{}, time.Time{}
 		return false
 	case !h.wasRunning:
 		return false // never came up this lifecycle: a startup, not a regression
@@ -5829,6 +5957,38 @@ func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool
 		h.unhealthyAt = now
 	}
 	return now.Sub(h.unhealthyAt) >= h.grace
+}
+
+// restarted disarms the tracker after a forced in-place restart: the fresh postmaster is a
+// startup again, judged like any other first start this lifecycle, so its crash recovery is
+// never killed however long the replay takes (#402 review). Re-arming a fixed grace instead
+// SIGKILLed any recovery longer than LeaseDuration and restarted it from the same checkpoint,
+// forever. The tracker re-arms the moment the restarted server answers.
+//
+// It is not killed again while it stays unanswered: RestartLocal is the single-node path, so
+// there is no peer to fail over to, and a second kill throws away the replay progress. A
+// postmaster blocked on the same hung storage cannot be fixed by restarting it either (SIGKILL
+// does not reach uninterruptible sleep). What it gets instead is recoveryOverdue: a warning
+// every grace while it has not answered, so the outage is never silent.
+//
+// A standby that appears meanwhile does not re-arm it either (#402 review). Nothing the agent
+// can read from a down postmaster proves a standby holds everything the primary flushed: the
+// control file gives the last checkpoint, and the WAL written after it is exactly what crash
+// recovery is replaying. Failing over to such a standby would discard committed transactions
+// to end an outage, so that choice stays with the operator the warning reaches.
+func (h *selfHealthTracker) restarted(now time.Time) {
+	h.wasRunning, h.unhealthyAt = false, time.Time{}
+	h.restartedAt, h.lastWarn = now, now
+}
+
+// recoveryOverdue reports, at most once per grace, how long a force-restarted primary has
+// gone without answering (false while none is pending or the pacing has not elapsed).
+func (h *selfHealthTracker) recoveryOverdue(now time.Time) (time.Duration, bool) {
+	if h.restartedAt.IsZero() || now.Sub(h.lastWarn) < h.grace {
+		return 0, false
+	}
+	h.lastWarn = now
+	return now.Sub(h.restartedAt), true
 }
 
 // nodeIDBase is the repmgr node_id of ordinal 0 (node_id = nodeIDBase + ordinal), as

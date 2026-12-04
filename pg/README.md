@@ -138,13 +138,13 @@ rendering pipelines that never talk to the cluster (e.g. ArgoCD) must use
 | `postgresql.livenessProbe.failureThreshold` | Failure threshold | `10` |
 | `postgresql.readinessProbe.enabled` | Enable readiness probe | `true` |
 | `postgresql.readinessProbe.initialDelaySeconds` | Initial delay | `5` |
-| `postgresql.readinessProbe.periodSeconds` | Check interval | `10` |
+| `postgresql.readinessProbe.periodSeconds` | Check interval | `5` |
 | `postgresql.readinessProbe.timeoutSeconds` | Timeout | `5` |
-| `postgresql.readinessProbe.failureThreshold` | Failure threshold | `6` |
+| `postgresql.readinessProbe.failureThreshold` | Failure threshold (60s with the 5s period) | `12` |
 | `postgresql.startupProbe.enabled` | Enable startup probe (suspends liveness/readiness until PostgreSQL first accepts connections **over loopback TCP** — the bootstrap's socket-only transient postmaster no longer counts, #350 — so first-boot recovery and WAL replay cannot be killed by the liveness probe) | `true` |
-| `postgresql.startupProbe.periodSeconds` | Check interval | `10` |
-| `postgresql.startupProbe.timeoutSeconds` | Timeout | `5` |
-| `postgresql.startupProbe.failureThreshold` | Failure threshold (`periodSeconds` x this = total startup budget, 1800s; it also bounds a standby's first clone, #288, and in standalone mode how long the postStart hook waits for the real server before failing, floor 300s, #370) | `180` |
+| `postgresql.startupProbe.periodSeconds` | Check interval (10 in 2.9.0 and earlier: a `failureThreshold` sized for that period must be multiplied by 5) | `2` |
+| `postgresql.startupProbe.timeoutSeconds` | Timeout (kept at or below `periodSeconds`, or a hung check stretches each attempt and the real budget past `periodSeconds` x `failureThreshold`) | `2` |
+| `postgresql.startupProbe.failureThreshold` | Failure threshold (`periodSeconds` x this = total startup budget, 2 x 900 = 1800s; it also bounds a standby's first clone, #288, and in standalone mode how long the postStart hook waits for the real server before failing, floor 300s, #370) | `900` |
 
 The startup probe, and the readiness probe in standalone mode, ask `pg_isready` over
 `127.0.0.1` (#350): loopback is the one address the bootstrap's transient postmaster and the
@@ -1510,6 +1510,13 @@ automatic re-clone is reviewed. The kept copy also sits under the data mount the
 `chown -R`s on every pod start, which slows that step for a large copy until it is removed.
 
 The bundled `PrometheusRule` covers leadership/fencing health only; row-level **replication lag** alerts come from the PostgreSQL exporter (`prometheusExporter.enabled`).
+
+`PGHAAgentMultipleLeaders` (critical) counts each agent by its newest `pg_ha_agent_is_leader` sample within a window, `last_over_time(...[window])` (#408). Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last `1` would otherwise stay visible for the 5m query lookback after a failover and page as a split-brain. The range selector also skips the staleness marker a single failed scrape writes, so one missed scrape of a live agent does not reset the hold, while `and on(instance, job, pod) up` drops an agent whose scrape target is gone (a deleted pod) at once, so a rolling update that moves leadership twice does not page. The window is `ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds`:
+
+- `0` (default): max(60, 2 x `interval` + `scrapeTimeout` + 1) from the agent ServiceMonitor (`ha.agent.monitoring.serviceMonitor`) when it is enabled with an explicit interval: 71s for the 30s/10s defaults. Without it the chart cannot see the scrape interval, and the rule stays unfiltered with a 1m hold, as in 2.9.0; the same when the derived value reaches 300s, Prometheus's default 5m lookback, where a window filters nothing.
+- 60 to 299: an explicit window. It needs the agent ServiceMonitor enabled with an explicit `interval` (the render fails otherwise: without a known interval the chart cannot check the window, and a window below the real scrape's floor is an alert that never fires). It must also be more than 2 x `interval` + `scrapeTimeout`, and the render fails otherwise: the newest sample can be up to `interval` + `scrapeTimeout` old when queried (it is stamped when its scrape starts), one failed or late scrape adds another interval, and a smaller window lets the count drop, which resets the hold, so the alert may never fire. A zero duration (`0`, `"0s"`, ...) for either field is omitted from the ServiceMonitor, leaving it to Prometheus's global config; with the `interval` omitted, `scrapeTimeout` is omitted too, because the chart cannot check it against the global interval and Prometheus rejects a timeout longer than the interval. A zero `interval` stops the derivation (the rule stays as in 2.9.0); a zero `scrapeTimeout` counts as the `interval`, because Prometheus caps its global timeout there and the chart cannot see the global value. The bundled rules select the agent's series by the `service` label the Prometheus Operator adds to ServiceMonitor targets, so with your own PodMonitor or scrape config they match only if it sets `service=<fullname>-headless` (for example by relabeling); the window then stays `0` (unfiltered), since the chart cannot check it against that interval.
+
+With a window the alert holds for the window, because the old leader's last sample keeps counting for up to that long after a failover; that is also its detection delay for a real split-brain. A `scrapeTimeout` longer than the `interval`, or either one not a Prometheus duration, fails the render of the agent ServiceMonitor (Prometheus rejects such a scrape config). An old leader that Prometheus cannot scrape drops out of the count after the cutoff; `PGHAAgentDown` covers that case, and the agent self-fences when it cannot renew its Lease.
 
 Two of the rules are worth calling out, because what they catch is otherwise **silent** — the
 cluster keeps serving, every probe stays green, and nothing in the logs of a healthy pod says
