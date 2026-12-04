@@ -11,11 +11,14 @@
   recovery-specific message in the postmaster's stderr, and only when nothing local is ahead of
   the lease holder, the agent re-clones a standby from the holder (the old copy is kept if the
   clone fails). An old primary's data is never re-cloned automatically, since its WAL past the
-  last checkpoint can hold acknowledged commits. A bad setting, an OOM kill, a full or failing
-  volume, or a start while the agent is paused never counts. The count and the one-shot record
-  live on the volume. Whenever such a node is not being re-cloned (the re-clone is spent or was
-  refused), the agent sets `pg_ha_agent_standby_unstartable`, which the new
-  `PGHAStandbyUnstartable` rule pages on. Needs a pg-ha image with the fix.
+  last checkpoint can hold acknowledged commits: only data proven to be a standby (a completed
+  clone, or five minutes streaming from its upstream) is eligible, so a volume an earlier agent
+  demoted waits until it proves itself. A pg_rewind-repairable fork gets one rejoin first. A
+  bad setting, an OOM kill, a full or failing volume, or a start while the agent is paused never
+  counts. The count and the one-shot record live on the volume. Whenever such a node is not
+  being re-cloned (the re-clone is spent or was refused), the agent sets
+  `pg_ha_agent_standby_unstartable`, which the new `PGHAStandbyUnstartable` rule pages on. Needs
+  a pg-ha image with the fix.
 
 ## 2.9.0 - 2026-11-29
 

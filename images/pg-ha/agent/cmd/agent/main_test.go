@@ -5353,26 +5353,60 @@ func TestAPauseKeepsTheStandbyStartFailuresAndAResumeClearsThem(t *testing.T) {
 	}
 }
 
-// #404 review: StartRecovery and a rejoin of primary-state data record the volume's primary
-// history, which keeps it out of RecloneLocal even once pg_control reads "in archive recovery";
-// a clone of fresh data drops the record.
-func TestPrimaryHistoryIsRecordedAndClearedByAClone(t *testing.T) {
+// #404 review: StartRecovery and a rejoin of primary-state data revoke the volume's standby
+// proof, which keeps it out of RecloneLocal even once pg_control reads "in archive recovery". A
+// clone that fails before PGDATA moves leaves it revoked; a completed clone records it.
+func TestStandbyProofIsRevokedByStartRecoveryAndRecordedByACompletedClone(t *testing.T) {
 	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
 	a.mech = &rewindStubMech{}
+	a.proveClonedData()
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartRecovery}, reconcile.Observation{Local: reconcile.LocalState{HasData: true}}); err != nil {
 		t.Fatalf("start recovery: %v", err)
 	}
 	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
 	a.observeStandbyStartFailures(&o, false)
-	if !o.LocalPrimaryHistory {
-		t.Fatal("a StartRecovery start must record primary history")
+	if !o.LocalStandbyUnproven {
+		t.Fatal("a StartRecovery start must revoke the standby proof")
 	}
 	a.beginClone()
-	a.endClone()
 	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
 	a.observeStandbyStartFailures(&o, false)
-	if o.LocalPrimaryHistory {
-		t.Fatal("a clone replaces the data, so the primary-history record must go")
+	if !o.LocalStandbyUnproven {
+		t.Fatal("beginClone must not prove the data: a clone that fails early keeps the old primary's data")
+	}
+	a.endClone()
+	a.proveClonedData()
+	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
+	if o.LocalStandbyUnproven {
+		t.Fatal("a completed clone is a copy of the primary's history and must be proven")
+	}
+}
+
+// #404 review: a volume with no proof file at all (demoted by an earlier agent version that
+// wrote no mark) is unproven, so it is never re-cloned before it proves itself.
+func TestAVolumeWithoutProofIsUnproven(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
+	if !o.LocalStandbyUnproven {
+		t.Fatal("no proof file must read as unproven")
+	}
+}
+
+// #404 review: with cascadeReplication, streaming from a cascade upstream (not the holder) proves
+// the data, or a rejoined old primary would stay unproven forever.
+func TestCascadeStreamingProvesTheStandby(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
+	a.cfg.CascadeReplication = true
+	streaming := true
+	a.localStreaming = &streaming
+	a.followUpstream = "pg-1"
+	a.standbyServingSince = time.Now().Add(-standbyServeProof - time.Minute)
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}, LocalProcessAlive: true}
+	a.observeStandbyStartFailures(&o, false)
+	if o.LocalStandbyUnproven {
+		t.Fatal("streaming from a cascade upstream past the proof window must prove the standby")
 	}
 }
 
@@ -5543,11 +5577,11 @@ func TestRecloneLocalResetsTheRewindFailureStreak(t *testing.T) {
 
 // #404 review: serving read-only for the proof window is not evidence the leader has an old
 // primary's commits (a StartRecovery start serves while replaying its own diverged WAL). The
-// primary-history mark clears only once the node streams from the lease holder.
-func TestPrimaryHistoryClearsOnlyWhenStreamingFromTheHolder(t *testing.T) {
+// standby proof is recorded only once the node streams from the lease holder (no cascade).
+func TestStandbyProofOnlyWhenStreamingFromTheHolder(t *testing.T) {
 	d := &fakeDCS{holder: "pg-0"}
 	a := newTestAgent(t, &fakePostmaster{}, d)
-	if err := a.recordPrimaryHistory(); err != nil {
+	if err := a.revokeStandbyProof(); err != nil {
 		t.Fatal(err)
 	}
 	serve := func() reconcile.Observation {
@@ -5556,17 +5590,17 @@ func TestPrimaryHistoryClearsOnlyWhenStreamingFromTheHolder(t *testing.T) {
 		a.observeStandbyStartFailures(&o, false)
 		return o
 	}
-	if o := serve(); !o.LocalPrimaryHistory {
+	if o := serve(); !o.LocalStandbyUnproven {
 		t.Fatal("serving without streaming from the holder must keep the primary-history mark")
 	}
 	streaming := true
 	a.localStreaming = &streaming
 	a.followUpstream = "pg-1"
-	if o := serve(); !o.LocalPrimaryHistory {
+	if o := serve(); !o.LocalStandbyUnproven {
 		t.Fatal("streaming from a node that is not the lease holder must keep the mark")
 	}
 	a.followUpstream = "pg-0"
-	if o := serve(); o.LocalPrimaryHistory {
+	if o := serve(); o.LocalStandbyUnproven {
 		t.Fatal("streaming from the lease holder past the proof window must clear the mark")
 	}
 }

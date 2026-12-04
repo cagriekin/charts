@@ -305,8 +305,10 @@ func (t *tailBuffer) Write(b []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.buf = append(t.buf, b...)
-	if over := len(t.buf) - t.max; over > 0 {
-		t.buf = append(t.buf[:0:0], t.buf[over:]...)
+	// Compacted only at twice the limit (#404 review): trimming on every write past max copied
+	// ~max bytes per stderr line, in the postmaster's log path, under heavy logging.
+	if len(t.buf) > 2*t.max {
+		t.buf = append(t.buf[:0:0], t.buf[len(t.buf)-t.max:]...)
 	}
 	return len(b), nil
 }
@@ -314,6 +316,9 @@ func (t *tailBuffer) Write(b []byte) (int, error) {
 func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if over := len(t.buf) - t.max; over > 0 {
+		return string(t.buf[over:])
+	}
 	return string(t.buf)
 }
 

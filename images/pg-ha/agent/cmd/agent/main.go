@@ -254,9 +254,11 @@ type agent struct {
 	standbyStartFailuresDirty bool
 	// unstartablePaused: the previous tick was paused, so this one is a resume.
 	unstartablePaused bool
-	// primaryHistoryClearWarned rate-limits a failing removal of the primary-history mark; its own
-	// latch, so it never hides (or is hidden by) a count-persist failure (#404 review).
-	primaryHistoryClearWarned bool
+	// standbyProofRecorded: the standby proof is on disk for the current data, so it is not
+	// rewritten every tick. standbyProofWarned rate-limits a failing write; its own latch, so it
+	// never hides (or is hidden by) a count-persist failure (#404 review).
+	standbyProofRecorded bool
+	standbyProofWarned   bool
 	// unstartableRejoinTried: a rejoin ran while the start count stood at the limit, so the next
 	// unstartable verdict may re-clone. A timeline fork pg_rewind can repair gets that cheaper
 	// repair once before a full base backup (#404 review). Cleared with the count.
@@ -2231,7 +2233,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			// Primary-state data being rejoined (#404 review): pg_rewind on a same-timeline
 			// divergence rewinds nothing, so the tail past the checkpoint survives into the
 			// standby starts that follow and must stay out of RecloneLocal.
-			if err := a.recordPrimaryHistory(); err != nil {
+			if err := a.revokeStandbyProof(); err != nil {
 				return err
 			}
 		}
@@ -2279,6 +2281,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			return err
 		}
 		a.endClone()
+		a.proveClonedData()
 		// A clone REPLACES whatever this volume was, so any initdb marker left by an earlier
 		// bootstrap attempt on this pod is now meaningless -- and actively dangerous, because a
 		// clone taken from a cluster created before the completion sentinel existed carries no
@@ -2542,7 +2545,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 				return err
 			}
-			if err := a.recordPrimaryHistory(); err != nil {
+			if err := a.revokeStandbyProof(); err != nil {
 				return err
 			}
 			// startStandby, not startPostgres (#404 review): an old primary that diverged on the
@@ -2941,7 +2944,8 @@ func (a *agent) beginClone() {
 	// Published now, not after act: a re-clone blocks act for the whole base backup, and the
 	// gauge left at 1 would page "no re-clone running" while one is (#404 review).
 	a.publishStandbyUnstartable()
-	a.clearPrimaryHistory()
+	// The standby proof is left as it is: a clone that fails before PGDATA moves keeps the old
+	// data, whose proof (or lack of it) still describes it. A completed clone records it.
 	if err := os.WriteFile(a.cloneMarkerPath(), []byte(a.cfg.PodName+"\n"), 0o600); err != nil {
 		a.log.Warn("write the clone-in-progress marker; an interrupted clone will need a manual PVC delete", "err", err)
 	}
@@ -4653,9 +4657,6 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// diverged on the same timeline number rewinds nothing, succeeds, and the start PANICs again;
 	// zeroing the count on every attempt kept StandbyUnstartable from ever rising, so the node
 	// rejoined forever. A rejoin that re-clones resets it in beginClone.
-	if a.standbyStartFailures >= standbyStartFailureLimit {
-		a.unstartableRejoinTried = true
-	}
 	// Invariant 9: never rewind/reclone onto a different cluster. Checked before the
 	// demote so a healthy node is not stopped for a doomed rejoin.
 	if err := a.assertSameCluster(ctx, target); err != nil {
@@ -4677,7 +4678,14 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// waited out the full LeaseDuration for a node that had been stopped for minutes. Same
 	// positive-evidence rule as every other proven-stop site.
 	a.clearServingRWForPlannedStepDown()
-	if err := a.beatDuring(func() error { return a.mech.RejoinForceRewind(ctx, a.peerMechConn(target)) }); err != nil {
+	rewindErr := a.beatDuring(func() error { return a.mech.RejoinForceRewind(ctx, a.peerMechConn(target)) })
+	// The rejoin that defers a #404 re-clone counts only once pg_rewind actually ran against
+	// the target (#404 review): a refusal or an unreachable target before it is no evidence
+	// that rewinding does not converge.
+	if a.standbyStartFailures >= standbyStartFailureLimit && !errors.Is(rewindErr, mechanism.ErrRewindUnreachable) {
+		a.unstartableRejoinTried = true
+	}
+	if err := rewindErr; err != nil {
 		// Escalate to a full re-clone ONLY on genuine divergence (#298 review).
 		// RejoinForceRewind already classifies its failures -- ErrRewindDiverged for
 		// "pg_rewind cannot proceed", a plain error for the transient ones (source
@@ -4740,6 +4748,7 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 			return err
 		}
 		a.endClone()
+		a.proveClonedData()
 		// A full re-clone: this directory's contents now come from the peer, not from
 		// whatever restore the record beside it describes.
 		a.dropRestoreRecord("the data directory was re-cloned from " + target)
@@ -4843,10 +4852,10 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 		a.setStandbyStartFailures(0)
 		// Serving read-only says nothing about whether the leader has an old primary's commits:
 		// a StartRecovery start serves while replaying its own diverged local WAL (#404 review).
-		// The mark clears only once the node streams from the lease holder, which a walsender
-		// refuses to a standby whose history the holder does not share.
-		if o.Local.InRecovery && a.streamingFromHolder() {
-			a.clearPrimaryHistory()
+		// The proof is recorded only once the node streams from its upstream, which a walsender
+		// refuses to a standby whose history the upstream does not share.
+		if o.Local.InRecovery && a.streamingFromUpstream() {
+			a.recordStandbyProof()
 		}
 		if !a.unstartableMarkerCleared {
 			if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -4876,7 +4885,7 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	a.unstartablePaused = paused
 	o.StandbyUnstartable = !paused && a.standbyStartFailures >= standbyStartFailureLimit
 	o.UnstartableRejoinTried = a.unstartableRejoinTried
-	o.LocalPrimaryHistory = a.hasPrimaryHistory()
+	o.LocalStandbyUnproven = !a.hasStandbyProof()
 	if o.StandbyUnstartable {
 		tl, err := highestWALTimeline(filepath.Join(a.cfg.PGDATA, "pg_wal"))
 		if err != nil {
@@ -4926,10 +4935,14 @@ const standbyServeProof = 5 * time.Minute
 // the re-clone counts as spent for this incarnation.
 const recloneRefusalLimit = 3
 
-// streamingFromHolder reports whether this tick saw the local standby streaming from the current
-// lease holder.
-func (a *agent) streamingFromHolder() bool {
-	return a.localStreaming != nil && *a.localStreaming && a.followUpstream != "" && a.followUpstream == a.dcs.Leader()
+// streamingFromUpstream reports whether this tick saw the local standby streaming from the
+// upstream it follows: the lease holder, or with cascadeReplication any cascade target, which is
+// itself a standby streaming the holder's history (#404 review).
+func (a *agent) streamingFromUpstream() bool {
+	if a.localStreaming == nil || !*a.localStreaming || a.followUpstream == "" {
+		return false
+	}
+	return a.cfg.CascadeReplication || a.followUpstream == a.dcs.Leader()
 }
 
 // standbyStartFailuresPath holds the failure count beside PGDATA, on the PVC (#404 review). In
@@ -4968,43 +4981,51 @@ func (a *agent) setStandbyStartFailures(n int) {
 	}
 }
 
-// primaryHistoryPath marks, beside PGDATA, that this volume carried primary-state data the agent
-// started read-only or rejoined, and has not yet served as a standby (#404 review).
-func (a *agent) primaryHistoryPath() string {
-	return strings.TrimRight(a.cfg.PGDATA, "/") + ".primary-history"
+// standbyProofPath marks, beside PGDATA, that this volume's data is a proven standby of the
+// cluster's history: a clone from the lease holder that completed, or a start that streamed from
+// its upstream past standbyServeProof (#404 review). RecloneLocal requires it.
+//
+// Positive proof rather than a "primary history" mark, so a missing file is the side that never
+// deletes data. A volume whose primary-state starts ran under an earlier agent that wrote no mark
+// (an image upgrade), or whose mark a failed clone dropped, is not re-cloned until it proves itself.
+func (a *agent) standbyProofPath() string {
+	return strings.TrimRight(a.cfg.PGDATA, "/") + ".standby-proven"
 }
 
-// recordPrimaryHistory writes the mark durably. A failure stops the start: without the mark a
-// later PANIC could make the old primary's only copy of its commits eligible for a re-clone.
-func (a *agent) recordPrimaryHistory() error {
-	if err := atomicfile.Write(a.primaryHistoryPath(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
-		return fmt.Errorf("record primary history at %s: %w", a.primaryHistoryPath(), err)
+// revokeStandbyProof drops the proof before primary-state data is started read-only or rejoined.
+// A failure stops the start: with the proof left, a later PANIC could make the old primary's only
+// copy of its commits eligible for a re-clone.
+func (a *agent) revokeStandbyProof() error {
+	if err := os.Remove(a.standbyProofPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("revoke the standby proof at %s: %w", a.standbyProofPath(), err)
 	}
+	a.standbyProofRecorded = false
 	return nil
 }
 
-// hasPrimaryHistory reads the mark. Unreadable counts as present: the side that never deletes.
-func (a *agent) hasPrimaryHistory() bool {
-	_, err := os.Stat(a.primaryHistoryPath())
-	return !errors.Is(err, os.ErrNotExist)
+// hasStandbyProof reads the proof. Unreadable counts as absent: the side that never deletes.
+func (a *agent) hasStandbyProof() bool {
+	_, err := os.Stat(a.standbyProofPath())
+	return err == nil
 }
 
-// clearPrimaryHistory drops the mark once the data has proven itself as a standby, or a clone
-// replaced it.
-func (a *agent) clearPrimaryHistory() {
-	if err := os.Remove(a.primaryHistoryPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		a.warnOnce(&a.primaryHistoryClearWarned, "clear the primary-history mark", "path", a.primaryHistoryPath(), "err", err)
+// proveClonedData records the proof for a clone that completed: a fresh copy of the source
+// primary's history, whatever the replaced data was.
+func (a *agent) proveClonedData() {
+	a.standbyProofRecorded = false
+	a.recordStandbyProof()
+}
+
+// recordStandbyProof writes the proof durably, once per incarnation of the data.
+func (a *agent) recordStandbyProof() {
+	if a.standbyProofRecorded {
 		return
 	}
-	a.primaryHistoryClearWarned = false
-}
-
-// dropStandbyStartFailuresFile removes a count file that loaded as zero. Every later reset is a
-// no-op at zero, so a file kept here would come back at a later boot (#404 review).
-func (a *agent) dropStandbyStartFailuresFile() {
-	if err := os.Remove(a.standbyStartFailuresPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		a.log.Warn("remove the failed standby start count", "path", a.standbyStartFailuresPath(), "err", err)
+	if err := atomicfile.Write(a.standbyProofPath(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+		a.warnOnce(&a.standbyProofWarned, "record the standby proof; this node's data stays out of the automatic re-clone", "path", a.standbyProofPath(), "err", err)
+		return
 	}
+	a.standbyProofRecorded, a.standbyProofWarned = true, false
 }
 
 // loadStandbyStartFailures restores the persisted count at boot. An unreadable or malformed file
@@ -5169,6 +5190,7 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 		return err
 	}
 	a.endClone()
+	a.proveClonedData()
 	a.dropRestoreRecord("the data directory was re-cloned from " + target + " after it repeatedly failed to start")
 	if _, err := a.ensurePrimaryConninfoDBName(); err != nil {
 		a.log.Warn("ensure dbname in primary_conninfo", "err", err)

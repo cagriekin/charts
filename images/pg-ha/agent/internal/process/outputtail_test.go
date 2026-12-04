@@ -7,6 +7,22 @@ import (
 	"time"
 )
 
+// #404 review: the tail compacts lazily, but String always returns at most the last max bytes,
+// and the newest bytes are kept.
+func TestTailBufferKeepsTheLastMaxBytes(t *testing.T) {
+	b := newTailBuffer(8)
+	for i := 0; i < 5; i++ {
+		_, _ = b.Write([]byte("abcd"))
+	}
+	_, _ = b.Write([]byte("WXYZ"))
+	if got := b.String(); got != "abcdWXYZ" {
+		t.Fatalf("got %q, want the last 8 bytes", got)
+	}
+	if len(b.buf) > 16 {
+		t.Fatalf("buffer grew past twice the limit: %d", len(b.buf))
+	}
+}
+
 // #404 review: the agent tells a start that died on its data from one that died on anything else
 // by the postmaster's stderr, so a fresh start must capture it and replace the previous start's.
 func TestChildPostmasterKeepsTheStderrTailOfTheLatestStart(t *testing.T) {

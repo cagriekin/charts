@@ -940,11 +940,11 @@ func TestDecideNeverReclonesPrimaryStateData(t *testing.T) {
 // The agent's record that the volume carried primary history keeps it out of RecloneLocal.
 func TestDecideNeverReclonesAVolumeWithPrimaryHistory(t *testing.T) {
 	o := Observation{
-		LeaderIdentity:      "pg-0",
-		Local:               LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x5000000}, LSNOK: true},
-		Peers:               []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
-		StandbyUnstartable:  true,
-		LocalPrimaryHistory: true,
+		LeaderIdentity:       "pg-0",
+		Local:                LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x5000000}, LSNOK: true},
+		Peers:                []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
+		StandbyUnstartable:   true,
+		LocalStandbyUnproven: true,
 	}
 	if d := Decide(o); d.Action == RecloneLocal {
 		t.Fatalf("re-cloned a volume with primary history: %s", d.Reason)

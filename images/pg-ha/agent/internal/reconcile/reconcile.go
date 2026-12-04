@@ -199,11 +199,14 @@ type Observation struct {
 	// UnstartableRejoinTried: a rejoin already ran while StandbyUnstartable held, so a newer-
 	// timeline peer no longer defers the re-clone (#404 review).
 	UnstartableRejoinTried bool
-	// LocalPrimaryHistory: this volume carried primary-state data that the agent last started
-	// read-only or rejoined, and has not yet proven itself as a standby (#404 review). Its
-	// control file can read "in archive recovery" once such a start found its checkpoint, so
-	// InRecovery alone does not tell it from a standby; RecloneLocal refuses it.
-	LocalPrimaryHistory bool
+	// LocalStandbyUnproven: this volume has no proof that its data is a standby of the cluster's
+	// history -- no completed clone from a primary, and no start that streamed from its upstream
+	// since primary-state data was last started read-only or rejoined (#404 review). An old
+	// primary's control file can read "in archive recovery" once such a start found its
+	// checkpoint, so InRecovery alone does not tell it from a standby; RecloneLocal refuses it.
+	// Unproven is the default, so a volume an earlier agent version demoted is never re-cloned
+	// before it proves itself.
+	LocalStandbyUnproven bool
 	// LocalWALTimeline is the highest timeline named by a file in the local pg_wal (a .history
 	// file or a segment), read only for a stopped standby the agent flags StandbyUnstartable. The
 	// control file's checkpoint timeline lags a promotion until the post-promotion checkpoint
@@ -592,7 +595,7 @@ func Decide(o Observation) Decision {
 		// timeline's fork point also fails its starts, and pg_rewind repairs that in seconds where
 		// a re-clone costs a base backup and the one attempt. The rejoin keeps the count, so if it
 		// does not converge the next unstartable verdict re-clones.
-		if o.StandbyUnstartable && o.Local.InRecovery && !o.LocalPrimaryHistory && !o.UnstartableRecloneSpent && (newer == nil || o.UnstartableRejoinTried) {
+		if o.StandbyUnstartable && o.Local.InRecovery && !o.LocalStandbyUnproven && !o.UnstartableRecloneSpent && (newer == nil || o.UnstartableRejoinTried) {
 			if p := primaryNamed(o, o.LeaderIdentity); p != nil && recloneKeepsNoNewerHistory(o, p) {
 				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline); re-clone from the lease holder (the old copy is kept only if the clone fails)")
 			}
