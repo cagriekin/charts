@@ -5351,6 +5351,43 @@ func TestAPauseKeepsTheStandbyStartFailuresAndAResumeClearsThem(t *testing.T) {
 	}
 }
 
+// #404 review: StartRecovery and a rejoin of primary-state data record the volume's primary
+// history, which keeps it out of RecloneLocal even once pg_control reads "in archive recovery";
+// a clone of fresh data drops the record.
+func TestPrimaryHistoryIsRecordedAndClearedByAClone(t *testing.T) {
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
+	a.mech = &rewindStubMech{}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartRecovery}, reconcile.Observation{Local: reconcile.LocalState{HasData: true}}); err != nil {
+		t.Fatalf("start recovery: %v", err)
+	}
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
+	if !o.LocalPrimaryHistory {
+		t.Fatal("a StartRecovery start must record primary history")
+	}
+	a.beginClone()
+	a.endClone()
+	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
+	if o.LocalPrimaryHistory {
+		t.Fatal("a clone replaces the data, so the primary-history record must go")
+	}
+}
+
+// #404 review: a node already serving on the first tick after a resume must still have its count
+// dropped; the serving cases came first and skipped the reset.
+func TestAResumeWhileServingStillDropsTheCount(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a.setStandbyStartFailures(2)
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, true)
+	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}, LocalProcessAlive: true}
+	a.observeStandbyStartFailures(&o, false)
+	if a.standbyStartFailures != 0 {
+		t.Fatalf("a resume while serving must drop the count, got %d", a.standbyStartFailures)
+	}
+}
+
 // #404 review: the count lives on the volume. In memory alone, a node whose agent or container
 // restarted before the limit started from zero every time and never reached it.
 func TestTheStandbyStartFailureCountSurvivesARestart(t *testing.T) {

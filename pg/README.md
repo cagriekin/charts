@@ -1485,7 +1485,7 @@ ha:
   agent:
     monitoring:
       serviceMonitor: { enabled: true }   # scrape the agent metrics off the headless Service
-      prometheusRule: { enabled: true }   # example alerts (no-leader, split-brain, renew-failure, flapping, agent-down, paused-too-long, marker-tamper, replicas-not-streaming, slot health)
+      prometheusRule: { enabled: true }   # example alerts (no-leader, split-brain, renew-failure, flapping, agent-down, paused-too-long, marker-tamper, replicas-not-streaming, slot health, standby-unstartable)
 ```
 
 `PGHAStandbyUnstartable` (warning, 5m) fires when a node's starts in recovery keep failing on its

@@ -250,6 +250,8 @@ type agent struct {
 	unstartableWALWarned    bool
 	unstartableMarkerWarned bool
 	unstartableCountWarned  bool
+	// standbyStartFailuresDirty: the count file may still exist on disk (#404 review).
+	standbyStartFailuresDirty bool
 	// unstartablePaused: the previous tick was paused, so this one is a resume.
 	unstartablePaused bool
 
@@ -2213,6 +2215,14 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		return a.sup.Demote(dctx, true)
 
 	case reconcile.RejoinForward:
+		if obs.Local.HasData && !obs.Local.InRecovery {
+			// Primary-state data being rejoined (#404 review): pg_rewind on a same-timeline
+			// divergence rewinds nothing, so the tail past the checkpoint survives into the
+			// standby starts that follow and must stay out of RecloneLocal.
+			if err := a.recordPrimaryHistory(); err != nil {
+				return err
+			}
+		}
 		return a.rejoinOnto(ctx, dec.Target)
 
 	case reconcile.RecloneLocal:
@@ -2518,6 +2528,9 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		// risking a second writer. It promotes only if it later wins the lease.
 		if !obs.Local.Running && obs.Local.HasData {
 			if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
+				return err
+			}
+			if err := a.recordPrimaryHistory(); err != nil {
 				return err
 			}
 			// startStandby, not startPostgres (#404 review): an old primary that diverged on the
@@ -2913,6 +2926,7 @@ func (a *agent) beginClone() {
 	// fresh copy, so they must not carry over and re-clone it after a single failure.
 	a.standbyStartPending, a.standbyServingSince = false, time.Time{}
 	a.setStandbyStartFailures(0)
+	a.clearPrimaryHistory()
 	if err := os.WriteFile(a.cloneMarkerPath(), []byte(a.cfg.PodName+"\n"), 0o600); err != nil {
 		a.log.Warn("write the clone-in-progress marker; an interrupted clone will need a manual PVC delete", "err", err)
 	}
@@ -4790,11 +4804,20 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 		a.standbyServingSince = time.Now()
 	}
 	switch {
+	case a.unstartablePaused && !paused:
+		// First tick after a resume, ahead of the serving cases so a node already serving again
+		// cannot skip it (#404 review). The operator may have changed the data by hand (an
+		// in-place PITR restore); a count carried through would re-clone over it.
+		a.standbyStartPending = false
+		a.setStandbyStartFailures(0)
 	case serving && time.Since(a.standbyServingSince) < standbyServeProof:
 		// Serving, not yet proven: the start stays pending and the count and marker stay.
 	case serving:
 		a.standbyStartPending = false
 		a.setStandbyStartFailures(0)
+		if o.Local.InRecovery {
+			a.clearPrimaryHistory()
+		}
 		if !a.unstartableMarkerCleared {
 			if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
 				// Logged once, not every tick. A marker that stays behind keeps the re-clone
@@ -4808,11 +4831,6 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 		// count is KEPT while paused, so an alert on it does not resolve the moment someone
 		// pauses to investigate; it is dropped on resume, below (#404 review).
 		a.standbyStartPending = false
-	case a.unstartablePaused:
-		// First tick after a resume. The operator may have changed the data by hand (an
-		// in-place PITR restore); a count carried through would re-clone over it at once.
-		a.standbyStartPending = false
-		a.setStandbyStartFailures(0)
 	case a.standbyStartPending && !o.LocalProcessAlive:
 		// Counted here, when the exit is observed, not when the next start is chosen (#404
 		// review): otherwise the limit is only reached by the start after it, one start too many.
@@ -4827,6 +4845,7 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	}
 	a.unstartablePaused = paused
 	o.StandbyUnstartable = !paused && a.standbyStartFailures >= standbyStartFailureLimit
+	o.LocalPrimaryHistory = a.hasPrimaryHistory()
 	if o.StandbyUnstartable {
 		tl, err := highestWALTimeline(filepath.Join(a.cfg.PGDATA, "pg_wal"))
 		if err != nil {
@@ -4878,7 +4897,9 @@ func (a *agent) standbyStartFailuresPath() string {
 // setStandbyStartFailures sets the count and persists it; zero removes the file. A write that
 // fails leaves the in-memory count authoritative for this incarnation and is logged once.
 func (a *agent) setStandbyStartFailures(n int) {
-	if n == a.standbyStartFailures && n == 0 {
+	// Skipped only when the file is known gone: a removal that failed is retried on the next
+	// reset (#404 review), or a later boot would load the stale count.
+	if n == 0 && a.standbyStartFailures == 0 && !a.standbyStartFailuresDirty {
 		return
 	}
 	a.standbyStartFailures = n
@@ -4891,10 +4912,41 @@ func (a *agent) setStandbyStartFailures(n int) {
 		err = atomicfile.Write(a.standbyStartFailuresPath(), []byte(strconv.Itoa(n)+"\n"), 0o600)
 	}
 	if err != nil {
+		a.standbyStartFailuresDirty = true
 		a.warnOnce(&a.unstartableCountWarned, "persist the failed standby start count", "path", a.standbyStartFailuresPath(), "err", err)
 		return
 	}
+	a.standbyStartFailuresDirty = n != 0
 	a.unstartableCountWarned = false
+}
+
+// primaryHistoryPath marks, beside PGDATA, that this volume carried primary-state data the agent
+// started read-only or rejoined, and has not yet served as a standby (#404 review).
+func (a *agent) primaryHistoryPath() string {
+	return strings.TrimRight(a.cfg.PGDATA, "/") + ".primary-history"
+}
+
+// recordPrimaryHistory writes the mark durably. A failure stops the start: without the mark a
+// later PANIC could make the old primary's only copy of its commits eligible for a re-clone.
+func (a *agent) recordPrimaryHistory() error {
+	if err := atomicfile.Write(a.primaryHistoryPath(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+		return fmt.Errorf("record primary history at %s: %w", a.primaryHistoryPath(), err)
+	}
+	return nil
+}
+
+// hasPrimaryHistory reads the mark. Unreadable counts as present: the side that never deletes.
+func (a *agent) hasPrimaryHistory() bool {
+	_, err := os.Stat(a.primaryHistoryPath())
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// clearPrimaryHistory drops the mark once the data has proven itself as a standby, or a clone
+// replaced it.
+func (a *agent) clearPrimaryHistory() {
+	if err := os.Remove(a.primaryHistoryPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		a.warnOnce(&a.unstartableCountWarned, "clear the primary-history mark", "path", a.primaryHistoryPath(), "err", err)
+	}
 }
 
 // dropStandbyStartFailuresFile removes a count file that loaded as zero. Every later reset is a
@@ -4924,6 +4976,7 @@ func (a *agent) loadStandbyStartFailures() {
 		return
 	}
 	a.standbyStartFailures = n
+	a.standbyStartFailuresDirty = n != 0
 }
 
 // warnOnce logs msg once until the caller resets *latch, for conditions observed every tick.

@@ -47,8 +47,9 @@ type Metrics struct {
 	// on it, and a lease-holding standby briefly waits before promoting past it.
 	localSaturated atomic.Int64
 	peersSaturated atomic.Int64
-	// standbyUnstartable is 1 while standby-state data keeps failing to start on its data and
-	// its one re-clone (#404) is already spent: the agent escalates no further, so this pages.
+	// standbyUnstartable is 1 while starts in recovery keep failing on the data and no re-clone
+	// (#404) started: spent, refused (primary history, history ahead of the leader, a newer
+	// restore, no reachable leader, unreadable pg_wal, an unwritable marker), or paused.
 	standbyUnstartable atomic.Int64
 	// Control API (#276). Counted here so the control plane is observable from the
 	// SAME read-only surface Prometheus already scrapes -- a denied or failing control

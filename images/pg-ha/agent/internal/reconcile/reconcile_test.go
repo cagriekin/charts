@@ -929,6 +929,22 @@ func TestDecideNeverReclonesPrimaryStateData(t *testing.T) {
 	}
 }
 
+// #404 review: an old primary's StartRecovery start writes "in archive recovery" to pg_control
+// once it finds its checkpoint, so a later PANIC in redo leaves it reading as standby-state.
+// The agent's record that the volume carried primary history keeps it out of RecloneLocal.
+func TestDecideNeverReclonesAVolumeWithPrimaryHistory(t *testing.T) {
+	o := Observation{
+		LeaderIdentity:      "pg-0",
+		Local:               LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x5000000}, LSNOK: true},
+		Peers:               []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
+		StandbyUnstartable:  true,
+		LocalPrimaryHistory: true,
+	}
+	if d := Decide(o); d.Action == RecloneLocal {
+		t.Fatalf("re-cloned a volume with primary history: %s", d.Reason)
+	}
+}
+
 // Primary-state data ahead of the leader may be the only copy of committed writes: never re-cloned
 // by this path, whatever its starts do.
 func TestDecideNeverReclonesPrimaryStateDataAheadOfTheLeader(t *testing.T) {

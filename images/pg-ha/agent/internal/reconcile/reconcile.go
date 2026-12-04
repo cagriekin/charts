@@ -196,6 +196,11 @@ type Observation struct {
 	// fix, and every re-clone is a full base backup (a failed one also leaves a .diverged.<ts> copy
 	// on the PVC), so the re-clone runs once.
 	UnstartableRecloneSpent bool
+	// LocalPrimaryHistory: this volume carried primary-state data that the agent last started
+	// read-only or rejoined, and has not yet proven itself as a standby (#404 review). Its
+	// control file can read "in archive recovery" once such a start found its checkpoint, so
+	// InRecovery alone does not tell it from a standby; RecloneLocal refuses it.
+	LocalPrimaryHistory bool
 	// LocalWALTimeline is the highest timeline named by a file in the local pg_wal (a .history
 	// file or a segment), read only for a stopped standby the agent flags StandbyUnstartable. The
 	// control file's checkpoint timeline lags a promotion until the post-promotion checkpoint
@@ -579,7 +584,7 @@ func Decide(o Observation) Decision {
 		// can hold commits acknowledged to clients, which the checkpoint comparison cannot see,
 		// and a successful re-clone deletes the only copy. Those starts are still counted, so
 		// pg_ha_agent_standby_unstartable pages and an operator decides.
-		if o.StandbyUnstartable && o.Local.InRecovery && !o.UnstartableRecloneSpent {
+		if o.StandbyUnstartable && o.Local.InRecovery && !o.LocalPrimaryHistory && !o.UnstartableRecloneSpent {
 			if p := primaryNamed(o, o.LeaderIdentity); p != nil && recloneKeepsNoNewerHistory(o, p) {
 				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline); re-clone from the lease holder (the old copy is kept only if the clone fails)")
 			}

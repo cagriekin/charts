@@ -79,12 +79,12 @@ spec:
                directory, the agent escalates no further and keeps retrying the start, and the
                cluster runs a replica short. The gauge is the only signal. */}}
         - alert: PGHAStandbyUnstartable
-          expr: max(pg_ha_agent_standby_unstartable{ {{ $m }} }) > 0
+          expr: max by (pod) (pg_ha_agent_standby_unstartable{ {{ $m }} }) > 0
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: "A pg-ha node keeps failing to start in recovery and is not being re-cloned ({{ include "pg.fullname" . }})"
+            summary: "pg-ha node {{ "{{" }} $labels.pod {{ "}}" }} keeps failing to start in recovery and is not being re-cloned ({{ include "pg.fullname" . }})"
             description: "A node's starts in recovery keep failing on its data (a PANIC such as 'could not locate a valid checkpoint record') and no automatic re-clone (#404) is running: its one re-clone is spent, or the agent refused one because the data may hold history the leader lacks (an old primary's data, a checkpoint ahead of the leader, a restore newer than the leader's), no leader is reachable, or the attempt could not be recorded. The agent's log says which. Before deleting anything, confirm the leader has everything this volume holds: an old primary's WAL past its last checkpoint can hold commits acknowledged to clients. Then re-clone it by hand (delete its PVC and pod), or fix the cause and the node recovers on its next start."
         {{- /* #273: the lag gate refused an automatic promotion. The counter advances once per
                refusal (each lease acquisition a lagging standby ends by releasing) and stops

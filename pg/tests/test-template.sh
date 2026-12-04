@@ -2427,7 +2427,7 @@ assert_contains "#298: the slot-recycle alert is rendered" "${agent_pr}" "- aler
 # #404: once the one automatic re-clone is spent the agent escalates no further; this gauge is
 # the only signal that a node keeps failing to start on its data.
 assert_contains "#404: the unstartable-standby alert is rendered" "${agent_pr}" "- alert: PGHAStandbyUnstartable"
-assert_contains_literal "#404: the unstartable-standby alert reads the agent gauge" "${agent_pr}" "max(pg_ha_agent_standby_unstartable{ ${agent_pr_scope} }) > 0"
+assert_contains_literal "#404: the unstartable-standby alert reads the agent gauge" "${agent_pr}" "max by (pod) (pg_ha_agent_standby_unstartable{ ${agent_pr_scope} }) > 0"
 assert_contains_literal "#298: the recycle alert rates the recycle counter" "${agent_pr}" "rate(pg_ha_agent_replication_slots_recycled_total{ ${agent_pr_scope} }[15m]) > 0"
 # The gauge rule stays: an ACTIVE invalidated slot, or one whose ordinal has no live pod, is
 # never recycled, so both rules have a case only they can catch.
