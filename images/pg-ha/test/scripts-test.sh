@@ -36,15 +36,38 @@ if grep -qE 'initdb -D .*\$sync_flag' "${ROOT}/entrypoint.sh" \
 else
   bad "initdb does not use sync_method_flag" "$(grep -n 'initdb -D' "${ROOT}/entrypoint.sh")"
 fi
-# #402 review: syncfs only on kernels >= 5.8 (earlier ones drop writeback errors) and only
-# when pg_wal is not its own mount; anything unparseable keeps the fsync default.
+# #402 review: syncfs only on kernels >= 5.8 (earlier ones drop writeback errors), on an
+# allow-listed filesystem (FUSE's syncfs may flush nothing) and only when pg_wal is not its own
+# mount; anything unparseable keeps the fsync default. stat is shimmed so the result does not
+# depend on the filesystem the test runs on: SMF_FSTYPE is the statfs f_type (hex),
+# SMF_DEV_DATA / SMF_DEV_WAL the device numbers; an empty value makes that stat fail.
 smf_dir=$(mktemp -d)
 mkdir "${smf_dir}/pg_wal"
+smf_bin=$(mktemp -d)
+cat > "${smf_bin}/stat" <<'SHIM'
+#!/bin/sh
+if [ "$1" = "-f" ]; then
+  [ -n "$SMF_FSTYPE" ] || exit 1
+  echo "$SMF_FSTYPE"; exit 0
+fi
+eval "last=\${$#}"
+case "$last" in
+  */pg_wal) v="$SMF_DEV_WAL" ;;
+  *) v="$SMF_DEV_DATA" ;;
+esac
+[ -n "$v" ] || exit 1
+echo "$v"
+SHIM
+chmod +x "${smf_bin}/stat"
+smf() { # <fstype> <dev-data> <dev-wal> <kernel> <major>
+  SMF_FSTYPE="$1" SMF_DEV_DATA="$2" SMF_DEV_WAL="$3" PATH="${smf_bin}:${PATH}" \
+    bash -c 'source "$1"; sync_method_flag "$2" "$3" "$4"' _ "${ROOT}/pg-common.sh" "$smf_dir" "$4" "$5" 2>/dev/null
+}
 for case_ in "6.1.0-18-amd64:--sync-method=syncfs" "5.8.0:--sync-method=syncfs" "5.10rc1:--sync-method=syncfs" \
              "7.1.8-arch1-3:--sync-method=syncfs" "5.7.19:" "4.18.0-553.el8_10.x86_64:" "3.10.0:" \
              ":" "5:" "x.y.z:" "5.x:"; do
   rel="${case_%%:*}"; want="${case_#*:}"
-  got=$(bash -c 'source "$1"; sync_method_flag "$2" "$3" 18' _ "${ROOT}/pg-common.sh" "$smf_dir" "$rel")
+  got=$(smf ef53 1 1 "$rel" 18)
   if [ "$got" = "$want" ]; then
     ok "sync_method_flag kernel '${rel}' -> '${want}'"
   else
@@ -54,24 +77,36 @@ done
 # --sync-method exists from PostgreSQL 17; a 16 initdb rejects it (#402 review).
 for case_ in "18:--sync-method=syncfs" "17:--sync-method=syncfs" "16:" ":" "x:"; do
   pgm="${case_%%:*}"; want="${case_#*:}"
-  got=$(bash -c 'source "$1"; sync_method_flag "$2" 6.1.0 "$3"' _ "${ROOT}/pg-common.sh" "$smf_dir" "$pgm")
+  got=$(smf ef53 1 1 6.1.0 "$pgm")
   if [ "$got" = "$want" ]; then
     ok "sync_method_flag PG major '${pgm}' -> '${want}'"
   else
     bad "sync_method_flag PG major '${pgm}'" "want '${want}', got '${got}'"
   fi
 done
-# An unreadable device (stat fails, prints nothing) must not compare equal and pass a separate
-# pg_wal mount as same-device: it selects fsync.
-smf_bin=$(mktemp -d)
-printf '#!/bin/sh\nexit 1\n' > "${smf_bin}/stat"
-chmod +x "${smf_bin}/stat"
-got=$(PATH="${smf_bin}:${PATH}" bash -c 'source "$1"; sync_method_flag "$2" 6.1.0 18' _ "${ROOT}/pg-common.sh" "$smf_dir")
-if [ -z "$got" ]; then
-  ok "sync_method_flag: stat failure on pg_wal -> fsync (no flag)"
-else
-  bad "sync_method_flag: stat failure on pg_wal" "want '', got '${got}'"
-fi
+# Filesystem allow-list: ext2/3/4, xfs, btrfs, overlay, tmpfs. FUSE (65735546), NFS (6969) and
+# an unreadable type keep fsync.
+for case_ in "ef53:--sync-method=syncfs" "58465342:--sync-method=syncfs" "9123683e:--sync-method=syncfs" \
+             "794c7630:--sync-method=syncfs" "1021994:--sync-method=syncfs" "65735546:" "6969:" ":"; do
+  fst="${case_%%:*}"; want="${case_#*:}"
+  got=$(smf "$fst" 1 1 6.1.0 18)
+  if [ "$got" = "$want" ]; then
+    ok "sync_method_flag fs type '${fst}' -> '${want}'"
+  else
+    bad "sync_method_flag fs type '${fst}'" "want '${want}', got '${got}'"
+  fi
+done
+# pg_wal on its own device keeps fsync; an unreadable device (stat prints nothing) must not
+# compare equal and pass a separate mount as same-device.
+for case_ in "1:2" "1:" ":1" ":"; do
+  dd="${case_%%:*}"; dw="${case_#*:}"
+  got=$(smf ef53 "$dd" "$dw" 6.1.0 18)
+  if [ -z "$got" ]; then
+    ok "sync_method_flag pg_wal device '${dd}' vs '${dw}' -> fsync (no flag)"
+  else
+    bad "sync_method_flag pg_wal device '${dd}' vs '${dw}'" "want '', got '${got}'"
+  fi
+done
 rm -rf "${smf_dir}" "${smf_bin}"
 
 # The per-statement SET is kept as belt-and-braces even though it now agrees with the default:

@@ -41,9 +41,12 @@ require_pg_bindir() {
 #     would let the tool exit 0 over a torn directory.
 #   - syncfs reaches pg_wal only through a symlink; a separate filesystem mounted directly at
 #     <pgdata>/pg_wal would be skipped.
-# Anything unparseable selects fsync: slower, never less durable.
+#   - syncfs(2) flushes nothing on FUSE without FUSE_SYNCFS, so the data directory's
+#     filesystem must be ext2/3/4, xfs, btrfs, overlay or tmpfs (statfs f_type).
+# Anything unparseable selects fsync: slower, never less durable. A stat that fails is
+# reported on stderr, not swallowed.
 sync_method_flag() {
-    local pgdata="$1" release="$2" pgmajor="$3" major minor rest dev_data dev_wal
+    local pgdata="$1" release="$2" pgmajor="$3" major minor rest dev_data dev_wal fsdir fstype
     case "$pgmajor" in ''|*[!0-9]*) return 0 ;; esac
     [ "$pgmajor" -ge 17 ] || return 0
     major="${release%%.*}"
@@ -55,14 +58,26 @@ sync_method_flag() {
     if [ "$major" -lt 5 ] || { [ "$major" -eq 5 ] && [ "$minor" -lt 8 ]; }; then
         return 0
     fi
+    fsdir="$pgdata"
+    [ -e "$fsdir" ] || fsdir="$(dirname "$pgdata")"
+    if ! fstype="$(stat -f -c %t "$fsdir")" || [ -z "$fstype" ]; then
+        echo "sync_method_flag: cannot read the filesystem type of ${fsdir}; keeping per-file fsync" >&2
+        return 0
+    fi
+    case "$fstype" in
+        ef53|58465342|9123683e|794c7630|1021994) ;;
+        *) return 0 ;;
+    esac
     if [ -d "$pgdata/pg_wal" ] && [ ! -L "$pgdata/pg_wal" ]; then
         # A stat that fails prints nothing; two empty results would compare equal and pass a
         # separate pg_wal mount as same-device, so an unreadable device selects fsync.
-        dev_data="$(stat -c %d "$pgdata" 2>/dev/null)"
-        dev_wal="$(stat -c %d "$pgdata/pg_wal" 2>/dev/null)"
-        if [ -z "$dev_data" ] || [ -z "$dev_wal" ] || [ "$dev_data" != "$dev_wal" ]; then
+        dev_data="$(stat -c %d "$pgdata")"
+        dev_wal="$(stat -c %d "$pgdata/pg_wal")"
+        if [ -z "$dev_data" ] || [ -z "$dev_wal" ]; then
+            echo "sync_method_flag: cannot read the device of ${pgdata} or its pg_wal; keeping per-file fsync" >&2
             return 0
         fi
+        [ "$dev_data" = "$dev_wal" ] || return 0
     fi
     echo "--sync-method=syncfs"
 }

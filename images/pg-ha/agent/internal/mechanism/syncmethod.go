@@ -1,6 +1,7 @@
 package mechanism
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -17,7 +18,7 @@ import (
 // hostPath, KinD/k3s: the node's root filesystem) it also waits for their dirty pages and can
 // be slower than per-file fsync on a busy node; a dedicated block-device PVC avoids that.
 //
-// It is only accepted, and only as durable as fsync, under three conditions, checked per call
+// It is only accepted, and only as durable as fsync, under four conditions, checked per call
 // by syncMethodArgs (#402 review). Any doubt selects PostgreSQL's default per-file fsync: slower, never less
 // durable, so failing towards it hides no error.
 const syncMethodSyncfs = "--sync-method=syncfs"
@@ -31,18 +32,28 @@ var kernelRelease = func() (string, error) {
 // syncMethodArgs is the --sync-method flag for a pg_basebackup/pg_rewind of dataDir run from
 // pgBindir: syncfs when it is accepted and as durable as fsync there, otherwise none
 // (PostgreSQL's fsync default).
+//
 //   - --sync-method exists from PostgreSQL 17; a 16 binary rejects it and every clone and
 //     rewind would fail. The major comes from pgBindir (/usr/lib/postgresql/<major>/bin, the
 //     only layout config.PGBindir produces); any other shape counts as too old.
+//
 //   - Linux before 5.8 does not report writeback errors through syncfs(2), so a failed write
 //     during the flush would let the tool exit 0 over a torn data directory (PostgreSQL
 //     documents the same caveat for recovery_init_sync_method).
+//
 //   - syncfs flushes the data directory's filesystem, the tablespaces', and pg_wal's only
 //     when pg_wal is a symlink. A separate filesystem mounted directly AT dataDir/pg_wal
 //     (postgresql.extraVolumeMounts allows it) would be skipped; fsync walks into it.
 //
+//   - syncfs(2) is only as good as the filesystem's sync_fs. On FUSE (CephFS-fuse,
+//     GlusterFS-fuse, JuiceFS and other FUSE CSI drivers) it flushes nothing unless the
+//     server implements FUSE_SYNCFS, so the data directory's filesystem must be on a short
+//     allow-list of local filesystems whose syncfs is known to flush (syncfsSafeFS).
+//
 // Each fallback is logged with its reason, so an operator can see why a clone or rewind did
-// not get the syncfs speedup (they are rare, so one line per call is not noise).
+// not get the syncfs speedup (they are rare, so one line per call is not noise). An
+// unexpected read error is a Warn: it is the one fallback that means something on the node is
+// not as expected, though fsync stays the correct, durable choice either way.
 func syncMethodArgs(dataDir, pgBindir string) []string {
 	if m := bindirMajor(pgBindir); m < 17 {
 		slog.Info("native: per-file fsync, not syncfs: PostgreSQL major before 17 has no --sync-method", "bindir", pgBindir, "major", m)
@@ -50,18 +61,57 @@ func syncMethodArgs(dataDir, pgBindir string) []string {
 	}
 	rel, err := kernelRelease()
 	if err != nil {
-		slog.Info("native: per-file fsync, not syncfs: kernel release unreadable", "err", err)
+		slog.Warn("native: per-file fsync, not syncfs: kernel release unreadable", "err", err)
 		return nil
 	}
 	if !kernelSyncfsReportsErrors(rel) {
 		slog.Info("native: per-file fsync, not syncfs: kernel before 5.8 (or unparseable) does not report syncfs write errors", "release", rel)
 		return nil
 	}
+	fsType, err := dataFSType(dataDir)
+	if err != nil {
+		slog.Warn("native: per-file fsync, not syncfs: data directory filesystem type unreadable", "pgdata", dataDir, "err", err)
+		return nil
+	}
+	if !syncfsSafeFS[fsType] {
+		slog.Info("native: per-file fsync, not syncfs: data directory filesystem is not on the syncfs allow-list (ext4, xfs, btrfs, overlay, tmpfs)", "pgdata", dataDir, "fsType", fmt.Sprintf("0x%x", fsType))
+		return nil
+	}
 	if walOnSeparateMount(dataDir) {
-		slog.Info("native: per-file fsync, not syncfs: pg_wal is a separate mount (or could not be checked) that syncfs would skip", "pgdata", dataDir)
+		slog.Warn("native: per-file fsync, not syncfs: pg_wal is a separate mount (or could not be checked) that syncfs would skip", "pgdata", dataDir)
 		return nil
 	}
 	return []string{syncMethodSyncfs}
+}
+
+// Filesystem magic numbers (statfs f_type, linux/magic.h) whose sync_fs flushes the whole
+// filesystem. ext2/3/4 share one magic. Overlay passes syncfs to its upper filesystem.
+const (
+	fsMagicExt4    = 0xEF53
+	fsMagicXFS     = 0x58465342
+	fsMagicBtrfs   = 0x9123683E
+	fsMagicOverlay = 0x794C7630
+	fsMagicTmpfs   = 0x01021994
+)
+
+var syncfsSafeFS = map[int64]bool{
+	fsMagicExt4: true, fsMagicXFS: true, fsMagicBtrfs: true, fsMagicOverlay: true, fsMagicTmpfs: true,
+}
+
+// dataFSType is the statfs f_type of dataDir's filesystem, or of its parent while dataDir
+// does not exist yet (a clone into a fresh volume). A var so tests pin it.
+var dataFSType = realDataFSType
+
+func realDataFSType(dataDir string) (int64, error) {
+	var st syscall.Statfs_t
+	err := syscall.Statfs(dataDir, &st)
+	if os.IsNotExist(err) {
+		err = syscall.Statfs(filepath.Dir(filepath.Clean(dataDir)), &st)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return int64(st.Type), nil
 }
 
 // bindirMajor is the PostgreSQL major in a /usr/lib/postgresql/<major>/bin path, 0 for any

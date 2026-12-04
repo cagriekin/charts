@@ -4,8 +4,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
+
+// TestMain pins the host-dependent inputs of syncMethodArgs for the whole package, so a test
+// that builds a Native by hand (scenario_test) still renders the same argv on every runner.
+func TestMain(m *testing.M) {
+	kernelRelease = func() (string, error) { return "6.1.0-18-amd64", nil }
+	dataFSType = func(string) (int64, error) { return fsMagicExt4, nil }
+	os.Exit(m.Run())
+}
 
 // pinKernelRelease makes syncMethodArgs see a fixed kernel, so the tests do not depend on
 // the host running them.
@@ -14,6 +23,52 @@ func pinKernelRelease(t *testing.T, release string, err error) {
 	prev := kernelRelease
 	kernelRelease = func() (string, error) { return release, err }
 	t.Cleanup(func() { kernelRelease = prev })
+}
+
+// pinFSType makes syncMethodArgs see a fixed data-directory filesystem.
+func pinFSType(t *testing.T, magic int64, err error) {
+	t.Helper()
+	prev := dataFSType
+	dataFSType = func(string) (int64, error) { return magic, err }
+	t.Cleanup(func() { dataFSType = prev })
+}
+
+// FUSE's syncfs flushes nothing without FUSE_SYNCFS; only allow-listed local filesystems get
+// syncfs, and an unreadable type keeps fsync (#402 review).
+func TestSyncMethodArgsFilesystemGate(t *testing.T) {
+	dir := t.TempDir()
+	pinKernelRelease(t, "6.1.0", nil)
+	const fsMagicFuse = 0x65735546
+	for magic, want := range map[int64]bool{
+		fsMagicExt4: true, fsMagicXFS: true, fsMagicBtrfs: true, fsMagicOverlay: true, fsMagicTmpfs: true,
+		fsMagicFuse: false, 0x6969: false, 0: false,
+	} {
+		pinFSType(t, magic, nil)
+		got := syncMethodArgs(dir, pg18Bindir)
+		if (len(got) == 1 && got[0] == syncMethodSyncfs) != want {
+			t.Errorf("fs 0x%x: got %v, want syncfs=%v", magic, got, want)
+		}
+	}
+	pinFSType(t, 0, errors.New("statfs failed"))
+	if got := syncMethodArgs(dir, pg18Bindir); len(got) != 0 {
+		t.Fatalf("unreadable fs type: got %v, want fsync default (no flag)", got)
+	}
+}
+
+// dataFSType falls back to the parent while the data directory does not exist yet.
+func TestDataFSTypeMissingDirUsesParent(t *testing.T) {
+	parent := t.TempDir()
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(parent, &st); err != nil {
+		t.Skip("statfs unavailable:", err)
+	}
+	prev := dataFSType
+	t.Cleanup(func() { dataFSType = prev })
+	dataFSType = realDataFSType
+	got, err := dataFSType(filepath.Join(parent, "pgdata"))
+	if err != nil || got != int64(st.Type) {
+		t.Fatalf("missing dir: got 0x%x, %v; want parent's 0x%x", got, err, int64(st.Type))
+	}
 }
 
 // syncfs reports writeback errors only from Linux 5.8; anything older or unparseable keeps

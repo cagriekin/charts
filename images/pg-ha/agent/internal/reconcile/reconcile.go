@@ -306,7 +306,10 @@ func Decide(o Observation) Decision {
 	// life's record: a pod restarted inside LeaseDuration, before its first election attempt
 	// re-acquires (#402 review). Read as "another node leads", it started primary-state data
 	// read-only (StartRecovery) and promoted it a moment later -- a needless timeline bump every
-	// standby then follows -- or pointed Follow at itself. It is not a known leader.
+	// standby then follows -- or pointed Follow at itself. It is not a known leader. On etcd,
+	// or on a node parked out of the election, the record outlives the restart until its TTL
+	// (the new session queues behind the old key); waiting that out is the point -- the old key
+	// is this node's own, so no other node can lead before it expires.
 	// recordedLeader keeps the raw record for the one branch where "no leader at all" unlocks
 	// something riskier than waiting (the empty-data clone fallback below).
 	recordedLeader := o.LeaderIdentity

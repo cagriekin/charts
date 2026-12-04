@@ -11,6 +11,9 @@
   budget shrinks by the same factor on upgrade: multiply a startup override by 5 and a
   readiness override by 2, or pin `periodSeconds: 10`. The startup budget bounds a standby's
   first clone, so an unrescaled override kills a long clone and restarts it in a loop.
+  The reverse also applies: `startupProbe.failureThreshold` went 180 -> 900, so an override of
+  `startupProbe.periodSeconds` alone (e.g. `10`) now gives five times the budget (9000s instead
+  of 1800s); pin `failureThreshold: 180` with it, or drop the override.
 
 ### Changed
 
@@ -19,7 +22,7 @@
   - The pg-ha image's `initdb` flushes with one `syncfs` instead of an fsync per file
     (`--sync-method=syncfs`; 10.1s -> 0.8s measured), and so do the agent's `pg_basebackup`
     clones and `pg_rewind`. Durability is unchanged: on a node kernel older than Linux 5.8
-    (where `syncfs` does not report write errors), with `pg_wal` on its own mount, or on a
+    (where `syncfs` does not report write errors), with `pg_wal` on its own mount, on a data filesystem other than ext2/3/4, xfs, btrfs, overlay or tmpfs (FUSE volumes may not flush on `syncfs`), or on a
     PostgreSQL major before 17 (no `--sync-method`), they keep the per-file fsync. `syncfs`
     flushes the whole filesystem: on storage that shares the node's root filesystem
     (local-path, hostPath, KinD/k3s) it also waits for other pods' writes, so the speedup is
