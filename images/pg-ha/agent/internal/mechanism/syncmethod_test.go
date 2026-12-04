@@ -189,3 +189,21 @@ func TestSyncMethodArgsMajorGate(t *testing.T) {
 		}
 	}
 }
+
+// A pg_tblspc that cannot be listed (wrong owner after a restore, EIO) may hide a link to a
+// FUSE filesystem, so it keeps fsync rather than reading as "no tablespaces" (#402 review).
+func TestSyncMethodArgsUnreadableTblspc(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a 0000 directory")
+	}
+	pinKernelRelease(t, "6.1.0", nil)
+	dir := t.TempDir()
+	ts := filepath.Join(dir, "pg_tblspc")
+	if err := os.Mkdir(ts, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ts, 0o700) })
+	if got := syncMethodArgs(dir, pg18Bindir); len(got) != 0 {
+		t.Fatalf("unreadable pg_tblspc: got %v, want fsync default (no flag)", got)
+	}
+}

@@ -540,21 +540,47 @@ func (n *Native) cloneSyncMethodArgs(ctx context.Context, source Conn) []string 
 	if len(sm) == 0 {
 		return nil
 	}
-	has, err := n.sourceHasTablespaces(ctx, source)
+	oids, err := n.sourceTablespaceOIDs(ctx, source)
 	if err != nil {
 		slog.Warn("native: per-file fsync, not syncfs: could not list the clone source's tablespaces", "source", source.Host, "err", err)
 		return nil
 	}
-	if has {
+	if len(oids) > 0 {
 		slog.Info("native: per-file fsync, not syncfs: the clone source has user tablespaces whose filesystems syncfs would reach unchecked", "source", source.Host)
 		return nil
 	}
 	return sm
 }
 
-// sourceHasTablespaces reports whether source has any tablespace besides pg_default and
-// pg_global. Bounded like ensureSlotOnUpstream, and with --no-psqlrc for the same reason.
-func (n *Native) sourceHasTablespaces(ctx context.Context, source Conn) (bool, error) {
+// rewindSyncMethodArgs is syncMethodArgs for a rewind. syncMethodArgs checks the tablespace
+// links already in the target's pg_tblspc, but pg_rewind also creates the link for any
+// tablespace the source CREATEd after the timelines diverged, and its syncfs pass then reaches
+// that filesystem unchecked (#402 review). So a source tablespace with no local link, or a
+// source whose tablespaces cannot be listed, rewinds with per-file fsync.
+func (n *Native) rewindSyncMethodArgs(ctx context.Context, source Conn) []string {
+	sm := syncMethodArgs(n.DataDir, n.PGBindir)
+	if len(sm) == 0 {
+		return nil
+	}
+	oids, err := n.sourceTablespaceOIDs(ctx, source)
+	if err != nil {
+		slog.Warn("native: per-file fsync, not syncfs: could not list the rewind source's tablespaces", "source", source.Host, "err", err)
+		return nil
+	}
+	for _, oid := range oids {
+		if _, err := os.Lstat(filepath.Join(n.DataDir, "pg_tblspc", oid)); err != nil {
+			slog.Info("native: per-file fsync, not syncfs: the rewind source has a tablespace this node has no link for, which pg_rewind would create on an unchecked filesystem", "source", source.Host, "oid", oid)
+			return nil
+		}
+	}
+	return sm
+}
+
+// sourceTablespaceOIDs lists the OIDs of source's tablespaces besides pg_default and
+// pg_global (the names of their pg_tblspc links). Bounded like ensureSlotOnUpstream, and with
+// --no-psqlrc for the same reason. Any line that is not an OID is an error, so garbage never
+// reads as "no tablespaces".
+func (n *Native) sourceTablespaceOIDs(ctx context.Context, source Conn) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, slotEnsureTimeout)
 	defer cancel()
 	out, err := n.runConn(ctx, source, n.bin("psql"),
@@ -563,15 +589,22 @@ func (n *Native) sourceHasTablespaces(ctx context.Context, source Conn) (bool, e
 		"-p", strconv.Itoa(source.port()),
 		"-U", source.User,
 		"-d", source.database(),
-		"-tAc", "SELECT count(*) FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global')")
+		"-tAc", "SELECT oid FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global')")
 	if err != nil {
-		return false, fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
 	}
-	c, err := strconv.Atoi(strings.TrimSpace(out))
-	if err != nil {
-		return false, fmt.Errorf("unexpected tablespace count %q", strings.TrimSpace(out))
+	var oids []string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if _, err := strconv.ParseUint(line, 10, 32); err != nil {
+			return nil, fmt.Errorf("unexpected tablespace oid %q", line)
+		}
+		oids = append(oids, line)
 	}
-	return c > 0, nil
+	return oids, nil
 }
 
 // slotEnsureTimeout is the total budget for the slot-create query, generous enough that a
@@ -780,7 +813,7 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		"--source-server=" + target.conninfo(),
 		"--progress",
 	}
-	base = append(base, syncMethodArgs(n.DataDir, n.PGBindir)...)
+	base = append(base, n.rewindSyncMethodArgs(ctx, target)...)
 	// --source-server carries connect_timeout already; PGCONNECT_TIMEOUT (via runConn) is
 	// belt-and-braces so every peer-addressed command in this file is bounded the same way.
 	out, err := n.runConn(ctx, target, n.bin("pg_rewind"), append([]string{"--restore-target-wal"}, base...)...)

@@ -1620,7 +1620,7 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// the bound keeps a primary whose slots are all held by sessions stuck on hung storage
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
-	if len(o.Peers) > 0 {
+	if promotablePeerPresent(o.Peers) {
 		a.health.peersPresent()
 	}
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
@@ -5660,9 +5660,9 @@ func (h *selfHealthTracker) restarted(now time.Time) {
 	h.restartedAt, h.lastWarn = now, now
 }
 
-// peersPresent ends a restarted() disarm once the node has peers (#402 review). The disarm
-// exists only because RestartLocal is the single-node path with nobody to fail over to; once
-// peers exist (spec.replicas raised to recover), a restarted primary that still has not
+// peersPresent ends a restarted() disarm once the node has a peer that could promote
+// (promotablePeerPresent, #402 review). The disarm exists only because RestartLocal is the
+// single-node path with nobody to fail over to; once such a peer exists, a restarted primary that still has not
 // answered is wedged like any other, so the tracker re-arms from now and, one grace later,
 // reports it stuck so Decide releases the lease for failover. Without this it never re-armed
 // and the node held the lease serving nothing.
@@ -5671,6 +5671,20 @@ func (h *selfHealthTracker) peersPresent() {
 		return
 	}
 	h.wasRunning, h.unhealthyAt, h.restartedAt = true, time.Time{}, time.Time{}
+}
+
+// promotablePeerPresent reports whether some peer could take over from this primary: a
+// reachable standby whose timeline and position are known. Only such a peer ends a
+// restarted() disarm (#402 review): a fresh pod with an empty volume (replicas raised to
+// recover) or an unreachable peer cannot promote, so re-arming for it would release the
+// lease and SIGQUIT the crash recovery that is the only copy of the data.
+func promotablePeerPresent(peers []reconcile.PeerState) bool {
+	for _, p := range peers {
+		if p.Reachable && p.Role == pg.RoleStandby && p.TimelineOK && p.LSNOK {
+			return true
+		}
+	}
+	return false
 }
 
 // recoveryOverdue reports, at most once per grace, how long a force-restarted primary has

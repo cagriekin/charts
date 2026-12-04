@@ -26,8 +26,8 @@ type fakeRunner struct {
 	// RejoinForceRewind takes standby.signal out of the way for pg_rewind and puts it
 	// back afterwards (#298 review).
 	onCall func(name string, args []string)
-	// tablespaceCount is the output of the clone source's tablespace query ("0" when empty).
-	tablespaceCount string
+	// tablespaceOIDs is the output of the source's tablespace query (no rows when empty).
+	tablespaceOIDs string
 }
 
 func (f *fakeRunner) Run(_ context.Context, env []string, name string, args ...string) (string, error) {
@@ -42,12 +42,9 @@ func (f *fakeRunner) Run(_ context.Context, env []string, name string, args ...s
 		}
 		return out, errors.New("exit status 23")
 	}
-	// The clone's source-tablespace count (cloneSyncMethodArgs): none unless a test sets one.
+	// The source's tablespace OIDs (clone/rewindSyncMethodArgs): none unless a test sets some.
 	if strings.Contains(strings.Join(args, " "), "FROM pg_tablespace") {
-		if f.tablespaceCount != "" {
-			return f.tablespaceCount, nil
-		}
-		return "0", nil
+		return f.tablespaceOIDs, nil
 	}
 	// A real pg_basebackup creates -D's target directory and copies the whole source
 	// PGDATA tree into it (including postgresql.conf); native.Clone's caller (e.g.

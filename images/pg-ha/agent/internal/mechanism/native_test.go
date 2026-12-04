@@ -162,9 +162,9 @@ func TestNativeCloneSyncfsSourceTablespaces(t *testing.T) {
 		wantSyncfs bool
 	}{
 		{"no user tablespaces", &fakeRunner{}, true},
-		{"user tablespace", &fakeRunner{tablespaceCount: "1"}, false},
+		{"user tablespace", &fakeRunner{tablespaceOIDs: "16400"}, false},
 		{"query fails", &fakeRunner{failOn: "FROM pg_tablespace"}, false},
-		{"garbage count", &fakeRunner{tablespaceCount: "x"}, false},
+		{"garbage output", &fakeRunner{tablespaceOIDs: "x"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1402,4 +1402,48 @@ func TestNativeRewindUsesSyncfs(t *testing.T) {
 		}
 	}
 	t.Fatal("pg_rewind was not run")
+}
+
+// pg_rewind creates the link for a tablespace the source CREATEd after divergence, on a
+// filesystem nothing checked, so a source tablespace with no local link -- or a source whose
+// tablespaces cannot be listed -- rewinds with per-file fsync (#402 review).
+func TestNativeRewindSyncfsSourceTablespaces(t *testing.T) {
+	cases := []struct {
+		name       string
+		fr         *fakeRunner
+		localLink  string
+		wantSyncfs bool
+	}{
+		{"no user tablespaces", &fakeRunner{}, "", true},
+		{"tablespace linked locally", &fakeRunner{tablespaceOIDs: "16400"}, "16400", true},
+		{"tablespace new on source", &fakeRunner{tablespaceOIDs: "16400\n16500"}, "16400", false},
+		{"query fails", &fakeRunner{failOn: "FROM pg_tablespace"}, "", false},
+		{"garbage output", &fakeRunner{tablespaceOIDs: "x"}, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n, dataDir := newTestNative(t, tc.fr)
+			if tc.localLink != "" {
+				if err := os.MkdirAll(filepath.Join(dataDir, "pg_tblspc"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(t.TempDir(), filepath.Join(dataDir, "pg_tblspc", tc.localLink)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"})
+			var rw string
+			for _, c := range tc.fr.calls {
+				if strings.HasSuffix(c.name, "pg_rewind") {
+					rw = strings.Join(c.args, " ")
+				}
+			}
+			if rw == "" {
+				t.Fatal("pg_rewind was not run")
+			}
+			if got := strings.Contains(rw, "--sync-method=syncfs"); got != tc.wantSyncfs {
+				t.Errorf("syncfs = %v, want %v (pg_rewind args %q)", got, tc.wantSyncfs, rw)
+			}
+		})
+	}
 }

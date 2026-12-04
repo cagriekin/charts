@@ -83,7 +83,12 @@ func syncMethodArgs(dataDir, pgBindir string) []string {
 	}
 	// syncfs also flushes the filesystems behind a symlinked pg_wal and each tablespace link,
 	// so each of those must be on the allow-list too (statfs follows the link).
-	for _, link := range linkedDirs(dataDir) {
+	links, err := linkedDirs(dataDir)
+	if err != nil {
+		slog.Warn("native: per-file fsync, not syncfs: pg_wal/pg_tblspc links could not be listed", "pgdata", dataDir, "err", err)
+		return nil
+	}
+	for _, link := range links {
 		t, err := dataFSType(link)
 		if err != nil {
 			slog.Warn("native: per-file fsync, not syncfs: filesystem type behind a pg_wal/tablespace link unreadable", "link", link, "err", err)
@@ -98,19 +103,30 @@ func syncMethodArgs(dataDir, pgBindir string) []string {
 }
 
 // linkedDirs is dataDir's symlinked pg_wal (when it is one) and every pg_tblspc entry: the
-// directories syncfs reaches on other filesystems.
-func linkedDirs(dataDir string) []string {
+// directories syncfs reaches on other filesystems. Only a missing pg_wal or pg_tblspc is
+// "nothing to check"; any other read error (EACCES after a restore with the wrong owner, EIO)
+// is returned, because a tablespace link that cannot be listed cannot be cleared for syncfs
+// (#402 review).
+func linkedDirs(dataDir string) ([]string, error) {
 	var out []string
 	wal := filepath.Join(dataDir, "pg_wal")
-	if li, err := os.Lstat(wal); err == nil && li.Mode()&os.ModeSymlink != 0 {
-		out = append(out, wal)
-	}
-	if ents, err := os.ReadDir(filepath.Join(dataDir, "pg_tblspc")); err == nil {
-		for _, e := range ents {
-			out = append(out, filepath.Join(dataDir, "pg_tblspc", e.Name()))
+	li, err := os.Lstat(wal)
+	switch {
+	case err == nil:
+		if li.Mode()&os.ModeSymlink != 0 {
+			out = append(out, wal)
 		}
+	case !os.IsNotExist(err):
+		return nil, err
 	}
-	return out
+	ents, err := os.ReadDir(filepath.Join(dataDir, "pg_tblspc"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	for _, e := range ents {
+		out = append(out, filepath.Join(dataDir, "pg_tblspc", e.Name()))
+	}
+	return out, nil
 }
 
 // Filesystem magic numbers (statfs f_type, linux/magic.h) whose sync_fs flushes the whole

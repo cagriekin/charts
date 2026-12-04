@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cagriekin/pg-ha-agent/internal/pg"
 	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
 )
 
@@ -39,7 +40,8 @@ func TestNextTickDelay(t *testing.T) {
 // Steady-state decisions must never earn a follow-up, or a healthy node would tick at
 // followUpDelay forever.
 func TestFollowUpActionsExcludeSteadyState(t *testing.T) {
-	// RestartLocal: a 1s follow-up would SIGKILL the restarted primary's crash recovery.
+	// RestartLocal: the restarted postmaster has nothing to observe 1s later, and restarted()
+	// already keeps self-health from judging its recovery.
 	for _, act := range []reconcile.Action{reconcile.NoOp, reconcile.Wait, reconcile.Follow, reconcile.StayPrimary, reconcile.RestartLocal} {
 		if followUpActions[act] {
 			t.Errorf("%s is a steady-state decision and must not be a follow-up action", act)
@@ -109,6 +111,33 @@ func TestSelfHealthPeersRearmAfterRestart(t *testing.T) {
 	idle.peersPresent()
 	if idle.wasRunning {
 		t.Fatal("peersPresent must not arm a tracker that was never restarted")
+	}
+}
+
+// Only a peer that could promote ends the restart disarm (#402 review): a fresh pod with an
+// empty volume, or an unreachable one, must not get the recovering primary's lease released.
+func TestPromotablePeerPresent(t *testing.T) {
+	ready := reconcile.PeerState{Name: "pg-1", Reachable: true, Role: pg.RoleStandby, TimelineOK: true, LSNOK: true}
+	empty := reconcile.PeerState{Name: "pg-1", Reachable: true}
+	unreachable := ready
+	unreachable.Reachable = false
+	noPos := ready
+	noPos.LSNOK = false
+	cases := []struct {
+		name  string
+		peers []reconcile.PeerState
+		want  bool
+	}{
+		{"no peers", nil, false},
+		{"fresh pod, empty volume", []reconcile.PeerState{empty}, false},
+		{"unreachable standby", []reconcile.PeerState{unreachable}, false},
+		{"standby without a known position", []reconcile.PeerState{noPos}, false},
+		{"streaming standby", []reconcile.PeerState{empty, ready}, true},
+	}
+	for _, tc := range cases {
+		if got := promotablePeerPresent(tc.peers); got != tc.want {
+			t.Errorf("%s: promotablePeerPresent = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
