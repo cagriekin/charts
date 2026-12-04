@@ -1826,9 +1826,10 @@ intervalMs 0 = unknown: the ServiceMonitor is off, or its interval is a zero dur
 "0", "0s", ...) or null, which leaves the scrape interval to Prometheus's global default, a value
 this chart cannot see; the ServiceMonitor omits such a field the same way.
 timeoutMs is the bound on a scrape's duration: a zero or null scrapeTimeout means Prometheus's
-global scrape_timeout capped at the interval, i.e. min(10s, interval) under Prometheus's default
-global config. A global scrape_timeout raised above 10s is invisible here; the 2 x interval floor
-in pg.leaderSampleMaxAge leaves a whole interval of slack for it.
+global scrape_timeout capped at the interval. The global value (10s by default) can be raised in
+the Prometheus config, which this chart cannot see, so the only bound it can prove is the cap:
+the interval. Assuming 10s would derive a window too small for a raised global timeout, and the
+alert could then never fire during a real split-brain.
 A scrapeTimeout longer than the interval fails: Prometheus rejects that scrape config, and the
 agent would never be scraped.
 */ -}}
@@ -1844,7 +1845,7 @@ agent would never be scraped.
 {{- if and (gt $ivMs 0) (gt $toMs $ivMs) -}}
 {{- fail (printf "ha.agent.monitoring.serviceMonitor.scrapeTimeout %q is longer than serviceMonitor.interval %q. Prometheus rejects a scrape config whose timeout exceeds its interval, so the agent would never be scraped. Set scrapeTimeout to at most the interval (lowering the interval below the 10s default timeout needs scrapeTimeout lowered with it, e.g. scrapeTimeout %q), or raise the interval." $to $iv $iv) -}}
 {{- end -}}
-{{- if eq $toMs 0 -}}{{- $toMs = min 10000 $ivMs -}}{{- end -}}
+{{- if eq $toMs 0 -}}{{- $toMs = $ivMs -}}{{- end -}}
 {{- end -}}
 {{- printf "%d,%d" $ivMs $toMs -}}
 {{- end -}}
@@ -1917,7 +1918,7 @@ interval unknown the rule is the 2.9.0 one either way, so `--reuse-values` from 
 {{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is %d; an explicit cutoff must be from 60 to 299 seconds. It is also the alert's hold: below 60 it is most likely a typo and buys nothing over the 1m hold, and at or past Prometheus's default 5m lookback it filters nothing while delaying the page. Use 0 to derive it from the agent ServiceMonitor interval, or e.g. 90 for a 30s scrape interval." $age) -}}
 {{- end -}}
 {{- if and (gt $ivMs 0) (le (mul $age 1000) $minMs) -}}
-{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%d) must be greater than 2x the agent scrape interval plus its scrape timeout: 2 x %vs + %vs = %vs, from serviceMonitor.interval and scrapeTimeout (an unset scrapeTimeout counts as Prometheus's default, the smaller of 10s and the interval). The newest is_leader sample can be up to interval + scrapeTimeout old when queried, and one failed or late scrape adds another interval; a smaller window lets the count drop below 2, which resets the alert's hold, so it may never fire during a real split-brain. Set it to 0 to derive it, raise it, or shorten the interval." $age (divf $ivMs 1000.0) (divf $toMs 1000.0) (divf $minMs 1000.0)) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%d) must be greater than 2x the agent scrape interval plus its scrape timeout: 2 x %vs + %vs = %vs, from serviceMonitor.interval and scrapeTimeout (an unset scrapeTimeout counts as the interval: Prometheus caps its global default there, and the chart cannot see the global value). The newest is_leader sample can be up to interval + scrapeTimeout old when queried, and one failed or late scrape adds another interval; a smaller window lets the count drop below 2, which resets the alert's hold, so it may never fire during a real split-brain. Set it to 0 to derive it, raise it, or shorten the interval." $age (divf $ivMs 1000.0) (divf $toMs 1000.0) (divf $minMs 1000.0)) -}}
 {{- end -}}
 {{- $age -}}
 {{- end -}}
@@ -1939,15 +1940,25 @@ int64), fails naming `key`.
 {{- $ms := 0 -}}
 {{- $mult := dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000 "d" 86400000 "w" 604800000 "y" 31536000000 -}}
 {{- range $tok := regexFindAll "[0-9]+(ms|y|w|d|h|m|s)" $v -1 -}}
+{{- /* Once over 24h, later terms are skipped rather than `break`ing: break/continue in a
+       range need Go 1.18 text/template, and _helpers.tpl is parsed on every render. */ -}}
+{{- if le $ms 86400000 -}}
 {{- $digits := regexReplaceAll "^0+" (regexFind "^[0-9]+" $tok) "" -}}
 {{- $u := regexReplaceAll "^[0-9]+" $tok "" -}}
 {{- /* Bound each term before converting and multiplying, so a huge count can neither
        overflow atoi (which would read as 0) nor wrap int64. Ten or more significant digits
        is over 24h in every unit, the smallest being 1000000000ms. */ -}}
-{{- if gt (len $digits) 9 -}}{{- $ms = 86400001 -}}{{- break -}}{{- end -}}
+{{- if gt (len $digits) 9 -}}
+{{- $ms = 86400001 -}}
+{{- else -}}
 {{- $n := $digits | default "0" | atoi -}}
-{{- if gt $n (div 86400000 (index $mult $u)) -}}{{- $ms = 86400001 -}}{{- break -}}{{- end -}}
+{{- if gt $n (div 86400000 (index $mult $u)) -}}
+{{- $ms = 86400001 -}}
+{{- else -}}
 {{- $ms = add $ms (mul $n (index $mult $u)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if gt $ms 86400000 -}}
 {{- fail (printf "%s %q is longer than 24h, which is not a usable scrape duration. Use e.g. \"30s\" or \"1m\"." .key $v) -}}

@@ -9,7 +9,7 @@
   `scrapeTimeout` + 1) from the agent ServiceMonitor when it is enabled with an explicit
   interval (71s for the 30s/10s defaults), otherwise the rule stays as in 2.9.0. An explicit
   value must be 60-299, and more than 2 x `interval` + `scrapeTimeout` with the agent
-  ServiceMonitor enabled; an unset `scrapeTimeout` counts as the smaller of 10s and the interval.
+  ServiceMonitor enabled; an unset `scrapeTimeout` counts as the interval.
   The bundled agent rules select on the `service` label the Prometheus Operator adds to
   ServiceMonitor targets, so a PodMonitor or custom scrape config must set
   `service=<fullname>-headless` (e.g. by relabeling) for any of them to match; then set the window

@@ -152,38 +152,38 @@ tests:
           path: spec.groups[0].rules[1].expr
           pattern: '\[71s\]\) and on\(instance, job\) up\{ [^}]* \}\) > 1$'
 
-  # An empty, "0" or nulled scrapeTimeout is Prometheus's global scrape_timeout (10s by default)
-  # capped at the interval, so the bound is min(10s, interval).
-  - it: an unset scrapeTimeout counts as min(10s, interval)
+  # An empty, "0" or nulled scrapeTimeout is Prometheus's global scrape_timeout capped at the
+  # interval; the global value is invisible to the chart, so the interval is the bound.
+  - it: an unset scrapeTimeout counts as the interval
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.serviceMonitor.enabled: true
       ha.agent.monitoring.serviceMonitor.scrapeTimeout: ""
-      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 70
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 90
     asserts:
       - failedTemplate:
-          errorPattern: '2 x 30s \+ 10s = 70s'
+          errorPattern: '2 x 30s \+ 30s = 90s'
 
   - it: a nulled scrapeTimeout is treated like an empty one
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.serviceMonitor.enabled: true
       ha.agent.monitoring.serviceMonitor.scrapeTimeout: null
-      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 70
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 90
     asserts:
       - failedTemplate:
-          errorPattern: '2 x 30s \+ 10s = 70s'
+          errorPattern: '2 x 30s \+ 30s = 90s'
 
-  - it: an unset scrapeTimeout does not count as a long interval
+  - it: an unset scrapeTimeout with a 1m interval derives 2 x 60 + 60 + 1
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.serviceMonitor.enabled: true
-      ha.agent.monitoring.serviceMonitor.interval: 2m
+      ha.agent.monitoring.serviceMonitor.interval: 1m
       ha.agent.monitoring.serviceMonitor.scrapeTimeout: ""
     asserts:
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '\[251s\]\) and on\(instance, job\) up'
+          pattern: '\[181s\]\) and on\(instance, job\) up'
 
   - it: a "0s" interval is unknown, so the rule stays unfiltered
     set:

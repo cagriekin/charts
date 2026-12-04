@@ -784,8 +784,8 @@ ha:
         #     2 x interval + scrapeTimeout (the render fails otherwise): the newest sample can
         #     be up to interval + scrapeTimeout old when queried, one failed or late scrape
         #     adds another interval, and a smaller window lets the count drop so the alert may
-        #     never fire. An unset scrapeTimeout counts as Prometheus's default, the
-        #     smaller of 10s and the interval. The bundled rules select the agent by the
+        #     never fire. An unset scrapeTimeout counts as the interval (Prometheus caps
+        #     its global default there; the chart cannot see the global value). The bundled rules select the agent by the
         #     `service` label the Prometheus Operator adds to ServiceMonitor targets, so with
         #     your own PodMonitor or scrape config they match only if it sets
         #     service=<fullname>-headless (e.g. by relabeling); then size the window against
