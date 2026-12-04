@@ -14,6 +14,7 @@ import (
 	"github.com/cagriekin/pg-ha-agent/internal/k8s"
 	"github.com/cagriekin/pg-ha-agent/internal/pg"
 	"github.com/cagriekin/pg-ha-agent/internal/pgbackrest"
+	"github.com/cagriekin/pg-ha-agent/internal/pgconf"
 	"github.com/cagriekin/pg-ha-agent/internal/process"
 	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
 )
@@ -288,15 +289,15 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 			"node", a.cfg.PodName)
 	}
 	// SAY SO when a pgBackRest restore's recovery.signal is also present (#298 review). When
-	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins -- so the restore's
-	// recovery_target/--target-action=promote is not honoured and the node sits in recovery
-	// instead of coming up as a primary at the target. That is still the right answer here (a
-	// non-holder that promoted itself at the target would be a second writer, which is the whole
-	// point of this function), but it is the single most confusing shape an operator can hit on
-	// the documented restore-then-POST-/v1/restart path, so it must not be silent: the fix is to
+	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins. startPostgres then
+	// removes the target (#406) unless the restore record beside PGDATA is still unadopted; in
+	// that case the target and its promote action are KEPT, so a non-holder can still promote
+	// itself at the target, as it did before #406 (the #288 restore handoff, bounded by
+	// DemoteFence). Either way this is the most confusing shape an operator can hit on the
+	// documented restore-then-POST-/v1/restart path, so it must not be silent: the fix is to
 	// restart on the pod that holds the lease, which this function leaves untouched.
 	if _, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "recovery.signal")); serr == nil {
-		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode and the restore's recovery target will NOT promote. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
+		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode, so unless this volume's restore record is still unadopted the restore's recovery target settings are removed before the start (#406) and the data replays as a standby instead of promoting at the target. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
 			"node", a.cfg.PodName, "pgdata", a.cfg.PGDATA)
 	}
 	if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
@@ -330,6 +331,56 @@ func (a *agent) dropRestoreRecord(why string) {
 	}
 	a.log.Info("removed the restore record: it no longer describes this data directory",
 		"path", p, "reason", why)
+}
+
+// dropCopiedRecoverySignal removes a recovery.signal that a clone or rewind brought over from
+// its source (#406 review: pg_basebackup does not exclude signal files). Data copied from a peer
+// is a standby, never a restore's own start. scrubCopiedRestoreState strips the copied targets
+// itself, so a signal that cannot be removed is only logged.
+func (a *agent) dropCopiedRecoverySignal() error {
+	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove %s copied into a cloned or rewound data directory (#406): %w", p, err)
+	}
+	return nil
+}
+
+// scrubCopiedRestoreState makes a cloned or rewound data directory unable to keep a restore's
+// recovery target (#406 review). Copied data is never a restore's own start, so the targets are
+// stripped from its postgresql.auto.conf directly, whatever signal files or record surround it;
+// that strip is the only hard failure. The restore record and a copied recovery.signal are then
+// removed best-effort: with the targets gone neither can bring one back. On an error the caller
+// fails its action, and the clone paths drop the copy (dropUnscrubbedCopy) so the next tick
+// clones again. No state is carried between ticks.
+func (a *agent) scrubCopiedRestoreState(why string) error {
+	a.dropRestoreRecord("the data directory was " + why)
+	if err := a.dropCopiedRecoverySignal(); err != nil {
+		a.log.Warn("could not remove a copied recovery.signal; its recovery targets are stripped, so it cannot stop this copy at a restore's target (#406)",
+			"reason", why, "err", err)
+	}
+	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
+	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
+	if err != nil {
+		return fmt.Errorf("strip the recovery targets copied into a data directory that was %s (#406): %w", why, err)
+	}
+	if len(removed) > 0 {
+		a.log.Warn("removed recovery target settings copied from a peer: a copy is never a restore's own start (#406)",
+			"settings", removed, "file", autoConf, "reason", why)
+	}
+	return nil
+}
+
+// dropUnscrubbedCopy wipes a cloned data directory whose copied recovery targets could not be
+// stripped (#406 review), so the reconcile loop sees an empty PGDATA and clones again. A copy is
+// reproducible from its source; starting it could let a restore's target promote this standby.
+// discardTornClone's keep branch would not: it keeps any directory with a readable pg_control.
+func (a *agent) dropUnscrubbedCopy() {
+	if err := process.WipeDataDir(a.cfg.PGDATA); err != nil {
+		a.log.Error("could not drop a cloned data directory that may still carry a restore's recovery target; "+
+			"remove the recovery_target* lines from PGDATA/postgresql.auto.conf or delete the PVC (#406)", "pgdata", a.cfg.PGDATA, "err", err)
+		return
+	}
+	a.endClone()
 }
 
 // adoptRestoreIfServing stamps the restore record as adopted when this node is serving as

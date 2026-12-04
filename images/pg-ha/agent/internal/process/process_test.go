@@ -2,6 +2,7 @@ package process
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -269,5 +270,38 @@ func TestSupervisorPassesEachVerbThrough(t *testing.T) {
 	}
 	if f.stopCalls != 1 || f.stopMode != Fast {
 		t.Errorf("Stop reached the postmaster %d times with mode %v", f.stopCalls, f.stopMode)
+	}
+}
+
+// StartPrepared runs prepare only when a fresh postmaster is launched, and a failing prepare
+// refuses the launch (#406 review).
+func TestSupervisorStartPrepared(t *testing.T) {
+	ctx := context.Background()
+	f := &fakePostmaster{}
+	s := NewSupervisor(f)
+	calls := 0
+	if err := s.StartPrepared(ctx, func() error { calls++; return errors.New("boom") }); err == nil || f.started {
+		t.Fatalf("a failing prepare must refuse the launch: err=%v started=%v", err, f.started)
+	}
+	if err := s.StartPrepared(ctx, func() error { calls++; return nil }); err != nil || !f.started {
+		t.Fatalf("StartPrepared: err=%v started=%v", err, f.started)
+	}
+	if err := s.StartPrepared(ctx, func() error { calls++; return nil }); err != nil {
+		t.Fatalf("StartPrepared on a running postmaster: %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("prepare must be skipped while the postmaster runs: calls=%d, want 2", calls)
+	}
+}
+
+// ChildPostmaster runs prepare under its own lock and refuses the launch when it fails.
+func TestChildPostmasterStartPreparedRefusesOnPrepareError(t *testing.T) {
+	p := NewChildPostmaster("/nonexistent/postgres", t.TempDir())
+	p.procRoot = t.TempDir()
+	if err := p.StartPrepared(context.Background(), func() error { return errors.New("boom") }); err == nil || err.Error() != "boom" {
+		t.Fatalf("StartPrepared: %v, want the prepare error", err)
+	}
+	if p.Running() {
+		t.Error("no postmaster may be launched when prepare fails")
 	}
 }

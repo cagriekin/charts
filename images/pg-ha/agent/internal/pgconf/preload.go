@@ -445,12 +445,12 @@ func recoveryGUCRHS(rhs string) string {
 //
 // Idempotent: a second call on a cleared file reports nothing removed and rewrites nothing.
 func RemoveRecoveryConfig(confPath string) ([]string, error) {
-	data, err := os.ReadFile(confPath)
+	data, mode, err := readWithMode(confPath)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", confPath, err)
+		return nil, err
 	}
 	var removed []string
 	kept := make([]string, 0)
@@ -480,7 +480,8 @@ func RemoveRecoveryConfig(confPath string) ([]string, error) {
 		return nil, nil
 	}
 	content := strings.TrimRight(strings.Join(kept, "\n"), "\n") + "\n"
-	if err := atomicfile.Write(confPath, []byte(content), 0o600); err != nil {
+	// The file's own mode, not 0600: initdb -g clusters keep it 0640 for group readers (#406 review).
+	if err := atomicfile.Write(confPath, []byte(content), mode); err != nil {
 		return nil, fmt.Errorf("write %s: %w", confPath, err)
 	}
 	return removed, nil

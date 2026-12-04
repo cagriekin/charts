@@ -11,7 +11,32 @@ type Supervisor struct {
 // NewSupervisor wraps pm.
 func NewSupervisor(pm Postmaster) *Supervisor { return &Supervisor{pm: pm} }
 
-func (s *Supervisor) Start(ctx context.Context) error  { return s.pm.Start(ctx) }
+func (s *Supervisor) Start(ctx context.Context) error { return s.pm.Start(ctx) }
+
+// preparedStarter is implemented by a Postmaster that can run a preparation step atomically with
+// its own "already running?" decision.
+type preparedStarter interface {
+	StartPrepared(ctx context.Context, prepare func() error) error
+}
+
+// StartPrepared starts the postmaster, running prepare first only when a fresh postmaster is
+// actually launched (#406 review). A running postmaster is left untouched and prepare is skipped:
+// it exists to edit files the server reads at startup, which must not change under a live server.
+// ChildPostmaster decides and prepares under one lock, so a postmaster that exits between a
+// liveness check and the launch cannot start unprepared.
+func (s *Supervisor) StartPrepared(ctx context.Context, prepare func() error) error {
+	if ps, ok := s.pm.(preparedStarter); ok {
+		return ps.StartPrepared(ctx, prepare)
+	}
+	// Fallback for a Postmaster without its own locked step (test fakes): not atomic, since the
+	// liveness read and the launch are separate calls.
+	if prepare != nil && !s.pm.Running() {
+		if err := prepare(); err != nil {
+			return err
+		}
+	}
+	return s.pm.Start(ctx)
+}
 func (s *Supervisor) Reload(ctx context.Context) error { return s.pm.Reload(ctx) }
 
 // Running reports process liveness of the supervised postmaster (alive, not SQL
