@@ -42,11 +42,12 @@ spec:
                  split-brain. With no cutoff (the scrape interval is not the chart's to know) the
                  rule is the unfiltered 2.9.0 one, byte for byte.
 
-                 The hold is at least the cutoff. The old leader's last sample still counts for
-                 up to the cutoff after it was taken, so right after a failover the sum can read
-                 2 for anything up to that long -- a 1m hold under a 90s cutoff still fired.
-                 That overlap ends before a hold of the cutoff elapses; a real split-brain, where
-                 both agents keep reporting fresh 1s, holds indefinitely and still fires.
+                 The hold equals the cutoff (60 to 299s, see pg.leaderSampleMaxAge). The old
+                 leader's last sample still counts for up to the cutoff after it was taken, so
+                 right after a failover the sum can read 2 for anything up to that long -- a 1m
+                 hold under a 90s cutoff still fired. That overlap ends before a hold of the
+                 cutoff elapses; a real split-brain, where both agents keep reporting fresh 1s,
+                 holds indefinitely and still fires.
 
                  An old leader that Prometheus cannot scrape drops out of the count once its last
                  sample ages past the cutoff, and that is deliberate: counting the last sample of
@@ -57,7 +58,7 @@ spec:
           {{- $leaderMaxAge := include "pg.leaderSampleMaxAge" . }}
           {{- $hold := "1m" }}
           {{- if $leaderMaxAge }}
-          {{- $hold = printf "%ds" (max 60 (atoi $leaderMaxAge)) }}
+          {{- $hold = printf "%ss" $leaderMaxAge }}
           expr: sum(pg_ha_agent_is_leader{ {{ $m }} } and (time() - timestamp(pg_ha_agent_is_leader{ {{ $m }} })) < {{ $leaderMaxAge }}) > 1
           {{- else }}
           expr: sum(pg_ha_agent_is_leader{ {{ $m }} }) > 1

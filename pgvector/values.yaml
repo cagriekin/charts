@@ -521,22 +521,26 @@ ha:
         # the pg chart README.
         slotRetainedWALBytes: 3221225472
         # PGHAAgentMultipleLeaders counts an agent's is_leader sample only while it is
-        # younger than this many seconds (#408). Prometheus writes no staleness marker for a
-        # target it lost while it was itself down, so without a cutoff the old leader's last
-        # sample stays visible for the 5m lookback after a failover and pages as a split-brain.
-        #   0 (default): 3x serviceMonitor.interval when the agent ServiceMonitor above is
-        #     enabled with an explicit interval (90 for the 30s default). Without it the
-        #     chart cannot know the scrape interval, and the rule stays unfiltered, as in 2.9.0.
-        #   > 0: an explicit cutoff. With the agent ServiceMonitor it must be at least
+        # younger than this many seconds (#408), and holds for the same time. Prometheus
+        # writes no staleness marker for a target it lost while it was itself down, so
+        # without a cutoff the old leader's last sample stays visible for the 5m lookback
+        # after a failover and pages as a split-brain.
+        #   0 (default): derived as max(60, 2 x serviceMonitor.interval + scrapeTimeout) when
+        #     the agent ServiceMonitor above is enabled with an explicit interval (70 for the
+        #     30s/10s defaults). Without it the chart cannot know the scrape interval, and the
+        #     rule stays unfiltered with a 1m hold, as in 2.9.0; the same when the derived
+        #     value reaches 300 (the default 5m lookback, where a cutoff filters nothing).
+        #   60-299: an explicit cutoff. With the agent ServiceMonitor it must be at least
         #     2 x interval + scrapeTimeout (the render fails otherwise): the newest sample can
         #     be up to interval + scrapeTimeout old when queried, a late scrape adds up to
         #     another interval, and a smaller cutoff lets the count drop between scrapes so
         #     the alert may never fire. Scraping the agent with your own PodMonitor or scrape
         #     config, size it the same way against that interval; the chart cannot check it.
-        # With a cutoff the alert's `for:` is max(60s, the cutoff): the old leader's last
-        # sample counts for up to that long after a failover, and a shorter hold would page
-        # on the overlap. An old leader Prometheus cannot scrape drops out after the cutoff;
-        # PGHAAgentDown covers it, and the agent self-fences when it cannot renew its Lease.
+        # The hold equals the cutoff because the old leader's last sample counts for up to
+        # that long after a failover, and a shorter hold would page on that overlap; it is
+        # also the alert's detection delay. An old leader Prometheus cannot scrape drops out
+        # after the cutoff; PGHAAgentDown covers it, and the agent self-fences when it cannot
+        # renew its Lease.
         leaderSampleMaxAgeSeconds: 0
 
     # Authenticated control REST API (#276), agent mode only. OFF by default: with

@@ -2,30 +2,35 @@
 
 ## Unreleased
 
+### Added
+
+- **`ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (#408).** The freshness
+  cutoff and hold of `PGHAAgentMultipleLeaders`, default `0`: derived as max(60,
+  2 x `interval` + `scrapeTimeout`) from the agent ServiceMonitor when it is enabled with an
+  explicit interval (70s for the 30s/10s defaults), otherwise the rule stays as in 2.9.0. An
+  explicit value must be 60-299, and at least 2 x `interval` + `scrapeTimeout` with the agent
+  ServiceMonitor enabled. Scraping the agent with your own PodMonitor, set it explicitly against
+  that interval to get the fix below.
+
 ### Fixed
 
 - **`PGHAAgentMultipleLeaders` no longer pages on a failover across a Prometheus restart (#408).**
   Prometheus writes no staleness marker for a target it lost while it was itself down, so the
   old leader's last `is_leader=1` stayed visible for the 5m lookback beside the new leader's
-  `1`, and the rule read two leaders. With the agent ServiceMonitor enabled
-  (`ha.agent.monitoring.serviceMonitor.enabled`) the rule now counts only samples younger than a
-  cutoff, `ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (new): `0`, the
-  default, derives 3x the ServiceMonitor `interval` (90s for the 30s default); a positive value
-  is used as given. With a cutoff the alert holds for max(60s, the cutoff), because the old
-  leader's last sample keeps counting for up to that long after a failover. A real split-brain
-  still fires: both agents keep reporting fresh samples. Without the agent ServiceMonitor, or
-  with an empty or `0` interval, the chart cannot see the scrape interval and the rule is
-  unchanged from 2.9.0; scraping the agent with your own PodMonitor, set the cutoff explicitly
-  to at least 2x your interval plus its scrape timeout.
+  `1`, and the rule read two leaders. With a cutoff (above) the rule counts only samples younger
+  than it and holds for the cutoff instead of 1m, because the old leader's last sample keeps
+  counting for up to that long after a failover. A real split-brain still fires, after the
+  cutoff: both agents keep reporting fresh samples.
 
-  **Upgrade note.** With `ha.agent.monitoring.prometheusRule.enabled`, these renders that
-  worked on 2.9.0 now fail, each with a message naming the fix:
-  - `helm upgrade --reuse-values` from 2.9.0: the new key is missing from the reused values. Use
-    `--reset-then-reuse-values`, or set `leaderSampleMaxAgeSeconds: 0`.
-  - With the agent ServiceMonitor also enabled, a `scrapeTimeout` longer than the `interval`
-    (Prometheus rejects that scrape config, so the agent was never scraped), or an `interval` /
-    `scrapeTimeout` that is not a Prometheus duration (the ServiceMonitor CRD rejected it at
-    apply time anyway).
+  **Upgrade note.** With the agent ServiceMonitor enabled, these renders that worked on 2.9.0
+  now fail, each with a message naming the fix:
+  - `helm upgrade --reuse-values` from 2.9.0 with `ha.agent.monitoring.prometheusRule.enabled`:
+    the new key is missing from the reused values. Use `--reset-then-reuse-values`, or set
+    `leaderSampleMaxAgeSeconds: 0`. Without the agent ServiceMonitor the rule is unchanged and
+    the missing key is not an error.
+  - A `scrapeTimeout` longer than the `interval` (Prometheus rejects that scrape config, so the
+    agent was never scraped), an `interval` or `scrapeTimeout` that is not a Prometheus duration
+    (the ServiceMonitor CRD rejected it at apply time anyway), or one longer than 24h.
 
 ## 2.9.0 - 2026-11-29
 

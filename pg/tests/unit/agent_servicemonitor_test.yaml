@@ -1,0 +1,48 @@
+suite: pg agent ServiceMonitor
+templates:
+  - templates/agent-servicemonitor.yaml
+release:
+  name: test-pg
+tests:
+  # #408: the duration guards follow the ServiceMonitor itself, not only the PrometheusRule.
+  - it: renders the default interval and scrapeTimeout
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+    asserts:
+      - equal:
+          path: spec.endpoints[0].interval
+          value: 30s
+      - equal:
+          path: spec.endpoints[0].scrapeTimeout
+          value: 10s
+
+  - it: a scrapeTimeout longer than the interval fails without the PrometheusRule
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: 40s
+    asserts:
+      - failedTemplate:
+          errorPattern: 'scrapeTimeout "40s" is longer than serviceMonitor\.interval "30s"'
+
+  - it: an interval that is not a Prometheus duration fails
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 30sec
+    asserts:
+      - failedTemplate:
+          errorPattern: 'interval "30sec" is not a Prometheus duration'
+
+  - it: a huge interval fails instead of wrapping int64
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 300000000y
+    asserts:
+      - failedTemplate:
+          errorPattern: 'is longer than 24h'
+
+  - it: an empty interval still renders (Prometheus's global default)
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: ""
+    asserts:
+      - notFailedTemplate: {}
