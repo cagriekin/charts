@@ -41,9 +41,9 @@
   - A forced single-node restart no longer kills crash recovery that outlasts
     `leaseDuration`. A restarted primary is never killed again while it has not answered (a second
     kill would discard its replay progress, and a postmaster blocked on hung storage ignores
-    SIGKILL); the agent logs a warning every grace instead. The exception is a standby on the same
-    timeline at or past the restarted primary's last checkpoint appearing meanwhile: the lease
-    then fails over to it after one grace. Takes effect with the next pg-ha image.
+    SIGKILL); the agent logs a warning every grace instead. A standby appearing meanwhile does not
+    trigger a failover either: no standby can be proven to hold the WAL the primary is still
+    replaying, so the warning leaves that choice to the operator. Takes effect with the next pg-ha image.
 
 ## 2.9.0 - 2026-11-29
 

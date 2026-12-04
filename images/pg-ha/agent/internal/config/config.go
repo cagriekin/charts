@@ -293,7 +293,7 @@ func (l *loader) dur(key string) time.Duration {
 	// Zero and negative PARSE cleanly, and every cross-field check below is gated on
 	// `> 0` -- so without this the most broken values are exactly the ones that skip
 	// validation. RECONCILE_INTERVAL=0s reached time.NewTicker in run(), which PANICS on a
-	// non-positive interval: PID 1 crash-loops on every pod at once, over a value the chart
+	// non-positive interval (run() now uses a Timer, which a zero interval would spin): PID 1 crash-loops on every pod at once, over a value the chart
 	// renders happily (its own validator only checks parseability). LEASE_DURATION=-1s
 	// bypassed all three ordering checks and the etcd >= 5s floor the same way. All four
 	// durations this loads are intervals; none has a meaningful zero.

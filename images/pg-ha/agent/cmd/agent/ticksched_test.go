@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cagriekin/pg-ha-agent/internal/pg"
 	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
 )
 
@@ -34,6 +33,10 @@ func TestNextTickDelay(t *testing.T) {
 	}
 	if d := nextTickDelay(false, &n, 7*time.Second, iv); d != 0 {
 		t.Fatalf("a tick longer than the interval is followed at once, got %v", d)
+	}
+	// An interval shorter than followUpDelay: a follow-up is never later than the cadence.
+	if d := nextTickDelay(true, &n, 0, 500*time.Millisecond); d != 500*time.Millisecond {
+		t.Fatalf("follow-up with a sub-second interval: got %v, want the interval", d)
 	}
 }
 
@@ -92,127 +95,6 @@ func TestSelfHealthRestartTreatsRecoveryAsStartup(t *testing.T) {
 	h.stuck(true, false, t0.Add(12*time.Minute))
 	if !h.stuck(true, false, t0.Add(12*time.Minute+16*time.Second)) {
 		t.Fatal("once the restarted server answered, a later wedge must be caught again")
-	}
-}
-
-// Peers appearing (replicas raised to recover) end the restart disarm: a restarted primary
-// still unanswered one grace later is stuck, so Decide can release the lease (#402 review).
-func TestSelfHealthPeersRearmAfterRestart(t *testing.T) {
-	h := &selfHealthTracker{grace: 15 * time.Second}
-	t0 := time.Unix(1_000_000, 0)
-	h.stuck(true, true, t0)
-	h.restarted(t0.Add(time.Second))
-	if h.stuck(true, false, t0.Add(time.Hour)) {
-		t.Fatal("single node: a restarted primary is never judged stuck")
-	}
-	h.peerAvailable(true, t0.Add(time.Hour))
-	if h.stuck(true, false, t0.Add(time.Hour+time.Second)) {
-		t.Fatal("re-armed from now: not stuck before one grace")
-	}
-	h.peerAvailable(true, t0.Add(time.Hour+20*time.Second)) // still there next tick: the grace keeps running, not restarted
-	if !h.stuck(true, false, t0.Add(time.Hour+20*time.Second)) {
-		t.Fatal("peers present and unanswered past the grace: stuck")
-	}
-	var idle selfHealthTracker
-	idle.peerAvailable(true, t0)
-	if idle.wasRunning {
-		t.Fatal("peerAvailable must not arm a tracker that was never restarted")
-	}
-}
-
-// A promotable standby that appears and leaves again before the grace runs out must put the
-// restarted primary back under the disarm: with no peers, a stuck verdict would make Decide
-// pick RestartLocal and kill the replay (#402 review).
-func TestSelfHealthPeerLeavesRestoresDisarm(t *testing.T) {
-	h := &selfHealthTracker{grace: 15 * time.Second}
-	t0 := time.Unix(2_000_000, 0)
-	h.stuck(true, true, t0)
-	h.restarted(t0.Add(time.Second))
-	h.peerAvailable(true, t0.Add(2*time.Second))
-	h.stuck(true, false, t0.Add(2*time.Second))
-	h.peerAvailable(false, t0.Add(3*time.Second))
-	h.stuck(true, false, t0.Add(3*time.Second))
-	h.peerAvailable(false, t0.Add(time.Hour))
-	if h.stuck(true, false, t0.Add(time.Hour)) {
-		t.Fatal("peer gone: the restarted primary is back under the disarm, never stuck")
-	}
-	if _, ok := h.recoveryOverdue(t0.Add(time.Hour)); !ok {
-		t.Fatal("still unanswered with the disarm restored: the overdue warning continues")
-	}
-	h.peerAvailable(true, t0.Add(time.Hour+time.Second))
-	if h.stuck(true, false, t0.Add(time.Hour+time.Second)) {
-		t.Fatal("peer back: re-armed from scratch, not stuck before one grace")
-	}
-	h.peerAvailable(true, t0.Add(time.Hour+20*time.Second))
-	if !h.stuck(true, false, t0.Add(time.Hour+20*time.Second)) {
-		t.Fatal("peer back and unanswered past a fresh grace: stuck")
-	}
-}
-
-// A promotable peer that drops out for a tick (a slow probe) must not restart the grace: the
-// wedged restarted primary is still judged stuck one grace after the peer first appeared, so
-// a flickering standby cannot keep it on the lease forever (#402 review).
-func TestSelfHealthPeerFlickerKeepsGrace(t *testing.T) {
-	h := &selfHealthTracker{grace: 15 * time.Second}
-	t0 := time.Unix(3_000_000, 0)
-	h.stuck(true, true, t0)
-	h.restarted(t0.Add(time.Second))
-	for i := 0; i < 30; i++ {
-		now := t0.Add(time.Duration(10+i) * time.Second)
-		present := i%10 != 9
-		h.peerAvailable(present, now)
-		got := h.stuck(true, false, now)
-		if i < 15 && got {
-			t.Fatalf("tick %d: stuck before one grace", i)
-		}
-		if !present && got {
-			t.Fatalf("tick %d: verdict must wait while the peer is missing", i)
-		}
-		if i == 20 && !got {
-			t.Fatal("peer flickered once but is present past the grace: stuck")
-		}
-	}
-}
-
-// Only a caught-up peer ends the restart disarm (#402 review): a fresh pod with an empty
-// volume, an unreachable one, or a standby behind this node's last checkpoint must not get the
-// recovering primary's lease released.
-func TestPromotablePeerPresent(t *testing.T) {
-	local := reconcile.LocalState{HasData: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 1, Lo: 0x100}, LSNOK: true}
-	ready := reconcile.PeerState{Name: "pg-1", Reachable: true, Role: pg.RoleStandby, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 1, Lo: 0x100}, LSNOK: true}
-	empty := reconcile.PeerState{Name: "pg-1", Reachable: true}
-	unreachable := ready
-	unreachable.Reachable = false
-	noPos := ready
-	noPos.LSNOK = false
-	behind := ready
-	behind.LSN = pg.LSN{Hi: 0, Lo: 0xFFFFFFFF}
-	otherTL := ready
-	otherTL.Timeline = 2
-	ahead := ready
-	ahead.LSN = pg.LSN{Hi: 2, Lo: 0}
-	unknownLocal := local
-	unknownLocal.LSNOK = false
-	cases := []struct {
-		name  string
-		local reconcile.LocalState
-		peers []reconcile.PeerState
-		want  bool
-	}{
-		{"no peers", local, nil, false},
-		{"fresh pod, empty volume", local, []reconcile.PeerState{empty}, false},
-		{"unreachable standby", local, []reconcile.PeerState{unreachable}, false},
-		{"standby without a known position", local, []reconcile.PeerState{noPos}, false},
-		{"standby behind the local checkpoint", local, []reconcile.PeerState{behind}, false},
-		{"standby on another timeline", local, []reconcile.PeerState{otherTL}, false},
-		{"local position unknown", unknownLocal, []reconcile.PeerState{ready}, false},
-		{"standby at the local checkpoint", local, []reconcile.PeerState{empty, ready}, true},
-		{"standby past the local checkpoint", local, []reconcile.PeerState{behind, ahead}, true},
-	}
-	for _, tc := range cases {
-		if got := promotablePeerPresent(tc.local, tc.peers); got != tc.want {
-			t.Errorf("%s: promotablePeerPresent = %v, want %v", tc.name, got, tc.want)
-		}
 	}
 }
 

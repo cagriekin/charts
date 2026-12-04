@@ -874,7 +874,7 @@ func nextTickDelay(changed bool, followUps *int, elapsed, interval time.Duration
 		*followUps = 0
 	} else if *followUps < maxFollowUps {
 		*followUps++
-		return followUpDelay
+		return min(followUpDelay, interval)
 	}
 	if d := interval - elapsed; d > 0 {
 		return d
@@ -1584,13 +1584,12 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// the bound keeps a primary whose slots are all held by sessions stuck on hung storage
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
-	a.health.peerAvailable(promotablePeerPresent(o.Local, o.Peers), now)
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
 	if d, ok := a.health.recoveryOverdue(now); ok {
 		if a.sup.Running() {
-			a.log.Warn("single-node primary restarted by self-health has not accepted connections yet; it is left running, since killing it would discard its crash-recovery progress -- check its storage if this persists", "since", d.Round(time.Second))
+			a.log.Warn("primary restarted by self-health has not accepted connections yet; it is left running, since killing it would discard its crash-recovery progress -- check its storage if this persists", "since", d.Round(time.Second))
 		} else {
-			a.log.Warn("single-node primary restarted by self-health exited before accepting connections; reconcile decides whether to start it -- check its log for the cause", "since", d.Round(time.Second))
+			a.log.Warn("primary restarted by self-health exited before accepting connections; reconcile decides whether to start it -- check its log for the cause", "since", d.Round(time.Second))
 		}
 	}
 	o.LocalSaturationExpired = a.localSaturationEpisodeExpired(now)
@@ -5588,9 +5587,6 @@ type selfHealthTracker struct {
 	// server answers. lastWarn paces recoveryOverdue.
 	restartedAt time.Time
 	lastWarn    time.Time
-	// peerGoneAt is when the promotable peer that re-armed a restarted() disarm was last seen
-	// missing (zero while one is present); see peerAvailable.
-	peerGoneAt time.Time
 }
 
 // stuck advances the tracker one tick and reports whether the local primary has
@@ -5599,19 +5595,16 @@ type selfHealthTracker struct {
 func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool {
 	switch {
 	case !shouldServe:
-		h.wasRunning, h.unhealthyAt, h.restartedAt, h.peerGoneAt = false, time.Time{}, time.Time{}, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt = false, time.Time{}, time.Time{}
 		return false
 	case running:
-		h.wasRunning, h.unhealthyAt, h.restartedAt, h.peerGoneAt = true, time.Time{}, time.Time{}, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt = true, time.Time{}, time.Time{}
 		return false
 	case !h.wasRunning:
 		return false // never came up this lifecycle: a startup, not a regression
 	}
 	if h.unhealthyAt.IsZero() {
 		h.unhealthyAt = now
-	}
-	if !h.restartedAt.IsZero() && !h.peerGoneAt.IsZero() {
-		return false // re-armed restart with its peer briefly missing: clock runs, verdict waits
 	}
 	return now.Sub(h.unhealthyAt) >= h.grace
 }
@@ -5627,69 +5620,15 @@ func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool
 // postmaster blocked on the same hung storage cannot be fixed by restarting it either (SIGKILL
 // does not reach uninterruptible sleep). What it gets instead is recoveryOverdue: a warning
 // every grace while it has not answered, so the outage is never silent.
+//
+// A standby that appears meanwhile does not re-arm it either (#402 review). Nothing the agent
+// can read from a down postmaster proves a standby holds everything the primary flushed: the
+// control file gives the last checkpoint, and the WAL written after it is exactly what crash
+// recovery is replaying. Failing over to such a standby would discard committed transactions
+// to end an outage, so that choice stays with the operator the warning reaches.
 func (h *selfHealthTracker) restarted(now time.Time) {
 	h.wasRunning, h.unhealthyAt = false, time.Time{}
-	h.restartedAt, h.lastWarn, h.peerGoneAt = now, now, time.Time{}
-}
-
-// peerAvailable runs every tick while a restarted() disarm is pending (restartedAt set): with
-// a peer that could promote (promotablePeerPresent, #402 review) it re-arms the tracker, and
-// once that peer is gone again it goes back to the disarm. The disarm exists only because
-// RestartLocal is the single-node path with nobody to fail over to, so it must hold exactly
-// while there is still nobody: a standby that appears and then leaves before the grace runs
-// out would otherwise leave the tracker armed with no peers, and Decide would pick
-// RestartLocal again and SIGKILL the replay. While such a peer exists, a restarted primary
-// that still has not answered is wedged like any other, so the tracker re-arms from the
-// moment the peer appeared and, one grace later, reports it stuck so Decide releases the
-// lease for failover. Without the re-arm the node held the lease serving nothing.
-// restartedAt stays set throughout; the server answering (stuck with running) clears it.
-//
-// A peer missing for a tick or two (a slow probe, an LSN read timeout) must not restart the
-// grace, or a flickering standby would keep a wedged primary on the lease forever (#402
-// review). So a missing peer only suspends the verdict (stuck reports false while peerGoneAt
-// is set, but its clock keeps running), and the disarm is restored only once the peer has been
-// missing for a whole grace.
-func (h *selfHealthTracker) peerAvailable(present bool, now time.Time) {
-	if h.restartedAt.IsZero() {
-		return
-	}
-	if present {
-		h.peerGoneAt = time.Time{}
-		if !h.wasRunning {
-			h.wasRunning, h.unhealthyAt = true, time.Time{}
-		}
-		return
-	}
-	if !h.wasRunning {
-		return
-	}
-	if h.peerGoneAt.IsZero() {
-		h.peerGoneAt = now
-	}
-	if now.Sub(h.peerGoneAt) >= h.grace {
-		h.wasRunning, h.unhealthyAt, h.peerGoneAt = false, time.Time{}, time.Time{}
-	}
-}
-
-// promotablePeerPresent reports whether some peer could take over from this primary without
-// losing what it has: a reachable standby on the same timeline whose position is at or past
-// this node's last checkpoint (the control-file position observe reads for a down postmaster).
-// Only such a peer ends a restarted() disarm (#402 review). A fresh pod with an empty volume, an
-// unreachable peer, or a standby that is behind cannot take over without losing commits the
-// recovering primary holds, so re-arming for it would release the lease and SIGQUIT the crash
-// recovery that is the only complete copy of the data. An unknown local position counts as
-// "nobody can take over": the disarm stays.
-func promotablePeerPresent(local reconcile.LocalState, peers []reconcile.PeerState) bool {
-	if !local.TimelineOK || !local.LSNOK {
-		return false
-	}
-	for _, p := range peers {
-		if p.Reachable && p.Role == pg.RoleStandby && p.TimelineOK && p.LSNOK &&
-			p.Timeline == local.Timeline && p.LSN.Uint64() >= local.LSN.Uint64() {
-			return true
-		}
-	}
-	return false
+	h.restartedAt, h.lastWarn = now, now
 }
 
 // recoveryOverdue reports, at most once per grace, how long a force-restarted primary has
