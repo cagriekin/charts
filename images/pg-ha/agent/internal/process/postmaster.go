@@ -10,8 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -152,71 +150,6 @@ func (p *ChildPostmaster) Running() bool {
 	alive := p.cmd != nil
 	p.mu.Unlock()
 	return alive && !p.done.Load()
-}
-
-// Progress is the I/O the postmaster's startup process (the one replaying WAL) has done so
-// far: rchar+wchar from its /proc/<pid>/io, tagged with its pid so a new startup process is
-// never compared with an old one. It is a progress counter, not a measure of anything: the
-// agent only compares two samples to tell a crash recovery that is still reading WAL from one
-// that has stopped moving (#402 review). Only the startup process counts: the postmaster, the
-// backends it forks to refuse connections while starting up, and the checkpointer/bgwriter
-// all do I/O of their own while recovery itself is blocked. ok is false while no postmaster
-// is running, no startup process is found (recovery over, or not begun), or /proc cannot be
-// read (no task/<pid>/children without CONFIG_PROC_CHILDREN); the caller must treat that as
-// unknown, never as stalled.
-func (p *ChildPostmaster) Progress() (uint64, bool) {
-	p.mu.Lock()
-	cmd := p.cmd
-	p.mu.Unlock()
-	if cmd == nil || cmd.Process == nil || p.done.Load() {
-		return 0, false
-	}
-	pid := strconv.Itoa(cmd.Process.Pid)
-	kids, err := os.ReadFile(filepath.Join(p.procRoot, pid, "task", pid, "children"))
-	if err != nil {
-		return 0, false
-	}
-	for _, id := range strings.Fields(string(kids)) {
-		title, err := os.ReadFile(filepath.Join(p.procRoot, id, "cmdline"))
-		// "postgres: startup recovering ...", or "postgres: <cluster_name>: startup ..."
-		if err != nil || !strings.HasPrefix(string(title), "postgres: ") || !strings.Contains(string(title), ": startup") {
-			continue
-		}
-		kid, err := strconv.ParseUint(id, 10, 32)
-		if err != nil {
-			return 0, false
-		}
-		n, ok := procIOChars(filepath.Join(p.procRoot, id, "io"))
-		if !ok {
-			return 0, false
-		}
-		// The pid in the top bits makes a replaced startup process read as movement.
-		return kid<<40 ^ n, true
-	}
-	return 0, false
-}
-
-// procIOChars is rchar+wchar from a /proc/<pid>/io file.
-func procIOChars(path string) (uint64, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0, false
-	}
-	var total uint64
-	found := 0
-	for _, line := range strings.Split(string(b), "\n") {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok || (k != "rchar" && k != "wchar") {
-			continue
-		}
-		n, err := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
-		if err != nil {
-			return 0, false
-		}
-		total += n
-		found++
-	}
-	return total, found == 2
 }
 
 // reapGrace bounds the wait for a SIGKILLed postmaster to be reaped, mirroring the

@@ -25,7 +25,7 @@
   - The pg-ha image's `initdb` flushes with one `syncfs` instead of an fsync per file
     (`--sync-method=syncfs`; 10.1s -> 0.8s measured), and so do the agent's `pg_basebackup`
     clones and `pg_rewind`. Durability is unchanged: on a node kernel older than Linux 5.8
-    (where `syncfs` does not report write errors), with `pg_wal` on its own mount, on a data filesystem other than ext2/3/4, xfs, btrfs or tmpfs (overlay from Linux 5.15; FUSE volumes may not flush on `syncfs`), behind a dangling tablespace link, or on a
+    (where `syncfs` does not report write errors), with `pg_wal` on its own mount, on a data filesystem other than ext2/3/4, xfs, btrfs or tmpfs (overlay from Linux 5.15; FUSE volumes may not flush on `syncfs`), behind a dangling tablespace link, when a clone's source has user tablespaces, or on a
     PostgreSQL major before 17 (no `--sync-method`), they keep the per-file fsync. `syncfs`
     flushes the whole filesystem: on storage that shares the node's root filesystem
     (local-path, hostPath, KinD/k3s) it also waits for other pods' writes, so the speedup is
@@ -38,9 +38,9 @@
     `failureThreshold` 180 -> 900 (the same 1800s budget); `postgresql.readinessProbe.periodSeconds` 10 -> 5 and
     `failureThreshold` 6 -> 12 (the same 60s). Overrides: see the upgrade note above.
   - A forced single-node restart no longer kills crash recovery that outlasts
-    `leaseDuration`: it is restarted again only once its WAL-replaying startup process has done no I/O for a
-    whole grace, and only with no peers.
-    Takes effect with the next pg-ha image.
+    `leaseDuration`. A restarted primary is never killed again while it has not answered (a second
+    kill would discard its replay progress, and a postmaster blocked on hung storage ignores
+    SIGKILL); the agent logs a warning every grace instead. Takes effect with the next pg-ha image.
 
 ## 2.9.0 - 2026-11-29
 

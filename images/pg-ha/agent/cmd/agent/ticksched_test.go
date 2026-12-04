@@ -90,41 +90,6 @@ func TestSelfHealthRestartTreatsRecoveryAsStartup(t *testing.T) {
 	}
 }
 
-// A restarted primary whose postmaster I/O keeps moving is never stuck however long recovery
-// takes; one whose I/O stops for a whole grace is wedged again and is stuck, and an unreadable
-// counter is never taken for a stall (#402 review).
-func TestSelfHealthRestartRearmsOnlyWhenIOStalls(t *testing.T) {
-	h := &selfHealthTracker{grace: 15 * time.Second}
-	t0 := time.Unix(2_000_000, 0)
-	h.stuck(true, true, t0)
-	h.restarted(t0.Add(time.Second))
-	tick := func(count uint64, ok, noPeers bool, now time.Time) bool {
-		h.peerAvailable(false)
-		h.progress(count, ok, noPeers, now)
-		return h.stuck(true, false, now)
-	}
-	for i := 0; i < 120; i++ {
-		if tick(uint64(1000+i), true, true, t0.Add(time.Duration(2+5*i)*time.Second)) {
-			t.Fatalf("recovery whose I/O moves must not be stuck (tick %d)", i)
-		}
-	}
-	base := t0.Add(10 * time.Minute)
-	if tick(5000, true, true, base) {
-		t.Fatal("a moved counter only restarts the stall clock")
-	}
-	for i := 1; i <= 4; i++ {
-		if tick(0, false, true, base.Add(time.Duration(5*i)*time.Second)) {
-			t.Fatal("an unreadable sample must never be taken for a stall")
-		}
-	}
-	if tick(5000, true, false, base.Add(25*time.Second)) {
-		t.Fatal("a stall with a peer that cannot promote must not re-arm (Decide would release the lease)")
-	}
-	if !tick(5000, true, true, base.Add(25*time.Second)) {
-		t.Fatal("unreadable samples must not restart the stall clock: 25s unmoved past a 15s grace is stuck")
-	}
-}
-
 // Peers appearing (replicas raised to recover) end the restart disarm: a restarted primary
 // still unanswered one grace later is stuck, so Decide can release the lease (#402 review).
 func TestSelfHealthPeersRearmAfterRestart(t *testing.T) {
