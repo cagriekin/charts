@@ -11,8 +11,8 @@
   recovery-specific PANIC in the postmaster's stderr, the agent moves the standby's data
   directory aside to `<PGDATA>.unstartable-<timestamp>` and re-clones from the lease holder. The
   old copy is **kept**, whether or not the clone succeeds: it may hold WAL the leader never had,
-  so check it and remove it by hand. It needs free space for a second copy on the volume, and
-  while it exists no further automatic re-clone runs. Primary-state data is never re-cloned
+  so check it and remove it by hand. Without free space for a second copy the re-clone is
+  refused and pages, and while a kept copy exists no further automatic re-clone runs. Primary-state data is never re-cloned
   automatically. A bad setting, an OOM kill, a full or failing volume, or a start while the agent
   is paused never counts. Whenever such a node keeps failing and is not being re-cloned, the
   agent sets `pg_ha_agent_standby_unstartable`, which the new `PGHAStandbyUnstartable` rule pages

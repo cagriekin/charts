@@ -1494,8 +1494,8 @@ is running. The agent re-clones such a standby once from the lease holder, movin
 directory aside to `<PGDATA>.unstartable-<timestamp>` on the same volume and keeping it; while that
 copy exists no further automatic re-clone runs, and primary-state data is never re-cloned
 automatically. So the rule fires for an old primary's data, a fresh clone that fails the same
-way, a re-clone that failed (for example for lack of space for the second copy), or no reachable
-lease holder. The agent's log says which. Before deleting anything, confirm the leader has
+way, a re-clone refused for lack of space for the second copy or one that failed (its retried
+clone keeps the rule firing), or no reachable lease holder. The agent's log says which. Before deleting anything, confirm the leader has
 everything the volume holds: an old primary's WAL past its last checkpoint, or the kept copy, can
 hold commits acknowledged to clients. Remove the kept copy once checked.
 Fed by `pg_ha_agent_standby_unstartable`.

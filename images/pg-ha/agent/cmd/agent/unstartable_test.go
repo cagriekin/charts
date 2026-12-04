@@ -122,6 +122,40 @@ func TestAPauseKeepsTheCountAndAResumeDropsIt(t *testing.T) {
 	}
 }
 
+// An unreadable marker is not a pause: one failed apiserver read must neither count a start nor
+// arm the resume reset that would wipe the count and resolve the page.
+func TestAnUnreadableMarkerTickNeitherCountsNorResets(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{outputTail: recoveryPanicTail}, &fakeDCS{})
+	a.standbyStartFailures = standbyStartFailureLimit - 1
+	a.standbyStartPending = true
+	// observe skips observeStandbyStartFailures on an unreadable tick, so the pause state and the
+	// pending start are untouched, and the next readable tick counts the dead start.
+	o := stoppedStandby
+	a.observeStandbyStartFailures(&o, false)
+	if a.standbyStartFailures != standbyStartFailureLimit || !o.StandbyUnstartable {
+		t.Fatalf("the start pending across an unreadable tick must still count: failures=%d", a.standbyStartFailures)
+	}
+}
+
+// A volume without room for a fresh clone beside the kept copy refuses the re-clone, and the
+// refusal spends it until the episode ends, so the free-space walk is not repeated every tick.
+func TestARecloneRefusedForSpaceSpendsTheBudgetUntilTheCountResets(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a.standbyStartFailures, a.recloneNoSpace = standbyStartFailureLimit, true
+	o := stoppedStandby
+	a.observeStandbyStartFailures(&o, false)
+	if !o.StandbyUnstartable || !o.UnstartableRecloneSpent {
+		t.Fatalf("want unstartable and spent, got %+v", o)
+	}
+	a.resetStandbyStartFailures()
+	if a.recloneNoSpace {
+		t.Fatal("a reset must end the refusal with the episode")
+	}
+	if err := cloneFitsBeside(a.cfg.PGDATA); err != nil {
+		t.Fatalf("an empty directory must fit: %v", err)
+	}
+}
+
 func newRecloneTestAgent(t *testing.T) (*agent, *fakePostmaster, *rewindStubMech) {
 	t.Helper()
 	pm := &fakePostmaster{}

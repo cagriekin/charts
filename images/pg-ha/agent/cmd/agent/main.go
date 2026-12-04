@@ -241,6 +241,9 @@ type agent struct {
 	standbyServingSince  time.Time
 	// unstartablePaused is the previous tick's pause state, so a resume can drop the count.
 	unstartablePaused bool
+	// recloneNoSpace: the volume had no room for a fresh clone beside the kept copy, so the
+	// re-clone counts as spent until the count resets (its free-space walk is not re-run per tick).
+	recloneNoSpace bool
 
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
@@ -1442,9 +1445,11 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	} else {
 		a.observeStandbyStall(ctx, &o)
 	}
-	// An unreadable marker counts as paused here: the pause state is unknown, and a start the
-	// operator made by hand is not the agent's evidence.
-	a.observeStandbyStartFailures(&o, m.Paused || o.MarkerUnreadable)
+	// With the marker unreadable the pause state is unknown: nothing is counted or reset that
+	// tick (Decide takes no action on it anyway).
+	if !o.MarkerUnreadable {
+		a.observeStandbyStartFailures(&o, m.Paused)
+	}
 	// Cascading replication (#29): when enabled, a standby may follow another standby
 	// (the pure cascadeFollowTarget decides; default off -> follow the primary).
 	o.Cascade = a.cfg.CascadeReplication
@@ -2905,7 +2910,8 @@ func (a *agent) beginClone() {
 // cloneCompleted clears the marker after a clone completes. Failed starts of the data it replaced
 // say nothing about the fresh copy, so the #404 count starts over.
 func (a *agent) cloneCompleted() {
-	a.standbyStartPending, a.standbyStartFailures, a.standbyServingSince = false, 0, time.Time{}
+	a.resetStandbyStartFailures()
+	a.standbyServingSince = time.Time{}
 	a.endClone()
 }
 
@@ -4767,10 +4773,10 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	case paused:
 		a.standbyStartPending = false
 	case a.unstartablePaused:
-		a.standbyStartPending, a.standbyStartFailures = false, 0
+		a.resetStandbyStartFailures()
 	case serving:
 		if time.Since(a.standbyServingSince) >= standbyServeProof {
-			a.standbyStartPending, a.standbyStartFailures = false, 0
+			a.resetStandbyStartFailures()
 		}
 	case a.standbyStartPending && !o.LocalProcessAlive:
 		// Counted when the exit is observed, so the limit is reached by the third failed start,
@@ -4792,8 +4798,13 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 			// fill the volume with a second one.
 			a.log.Warn("check for a copy kept by an earlier re-clone; not re-cloning", "err", err)
 		}
-		o.UnstartableRecloneSpent = err != nil || len(kept) > 0
+		o.UnstartableRecloneSpent = err != nil || len(kept) > 0 || a.recloneNoSpace
 	}
+}
+
+// resetStandbyStartFailures ends a #404 episode: the count, the pending start and a no-space refusal.
+func (a *agent) resetStandbyStartFailures() {
+	a.standbyStartPending, a.standbyStartFailures, a.recloneNoSpace = false, 0, false
 }
 
 // publishStandbyUnstartable sets pg_ha_agent_standby_unstartable after act: starts keep failing on
@@ -4860,6 +4871,36 @@ func dataUnrecoverableEvidence(stderr string) string {
 	return ""
 }
 
+// cloneFitsBeside reports an error unless the filesystem holding dir has free space for another
+// copy of it, plus a tenth for the leader's growth since this copy last replayed.
+func cloneFitsBeside(dir string) error {
+	var used int64
+	if err := filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			used += fi.Size()
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("measure %s: %w", dir, err)
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(filepath.Dir(filepath.Clean(dir)), &st); err != nil {
+		return fmt.Errorf("statfs %s: %w", filepath.Dir(filepath.Clean(dir)), err)
+	}
+	need, free := used+used/10, int64(st.Bavail)*int64(st.Bsize)
+	if free < need {
+		return fmt.Errorf("the volume has %d bytes free and a fresh clone beside the kept copy needs about %d; free space or re-clone by hand", free, need)
+	}
+	return nil
+}
+
 // recloneUnstartable re-clones standby-state data that keeps failing to start (#404: diverged on
 // the same timeline number, so pg_rewind sees nothing to rewind). PGDATA is renamed aside to
 // <PGDATA>.unstartable-<UTC timestamp> and KEPT, whether or not the clone succeeds: the old copy may
@@ -4884,6 +4925,13 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 	}
 	if err := a.assertSameCluster(ctx, target); err != nil {
 		return err
+	}
+	// The old copy stays on the volume, so the fresh clone needs room beside it. Without it the
+	// clone fails part-way and every later tick's BootstrapClone streams the same doomed backup
+	// from the leader; refusing here keeps the node crash-looping locally and paging instead.
+	if err := cloneFitsBeside(a.cfg.PGDATA); err != nil {
+		a.recloneNoSpace = true
+		return fmt.Errorf("refusing to re-clone %s: %w", a.cfg.PGDATA, err)
 	}
 	kept := a.unstartableCopyPrefix() + time.Now().UTC().Format("20060102T150405Z")
 	a.log.Warn("standby-state data keeps failing to start; moving it aside and re-cloning from the lease holder. The old copy is kept: remove it once you have checked it holds nothing the leader lacks",
