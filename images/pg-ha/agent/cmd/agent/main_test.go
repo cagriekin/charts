@@ -5394,7 +5394,7 @@ func TestAPauseKeepsTheStandbyStartFailuresAndAResumeClearsThem(t *testing.T) {
 func TestStandbyProofIsRevokedByStartRecoveryAndRecordedByACompletedClone(t *testing.T) {
 	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
 	a.mech = &rewindStubMech{}
-	a.proveClonedData()
+	a.proveClonedData(a.dcs.Leader())
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartRecovery}, reconcile.Observation{Local: reconcile.LocalState{HasData: true}}); err != nil {
 		t.Fatalf("start recovery: %v", err)
 	}
@@ -5410,7 +5410,7 @@ func TestStandbyProofIsRevokedByStartRecoveryAndRecordedByACompletedClone(t *tes
 		t.Fatal("beginClone must not prove the data: a clone that fails early keeps the old primary's data")
 	}
 	a.endClone()
-	a.proveClonedData()
+	a.proveClonedData(a.dcs.Leader())
 	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
 	a.observeStandbyStartFailures(&o, false)
 	if o.LocalStandbyUnproven {
@@ -5447,6 +5447,26 @@ func TestCascadeStreamingDoesNotProveTheStandby(t *testing.T) {
 
 // #404 review: a node already serving on the first tick after a resume must still have its count
 // dropped; the serving cases came first and skipped the reset.
+// #404 review: the pause state is persisted, so an agent restarted during a pause still treats
+// its first unpaused tick as a resume and drops the count carried from before.
+func TestAResumeAfterARestartDuringAPauseDropsTheCount(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a.setStandbyStartFailures(standbyStartFailureLimit)
+	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, true)
+	b := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	b.cfg.PGDATA = a.cfg.PGDATA
+	b.loadStandbyStartFailures()
+	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	b.observeStandbyStartFailures(&o, false)
+	if b.standbyStartFailures != 0 || o.StandbyUnstartable {
+		t.Fatalf("a resume observed by a restarted agent must drop the count: count=%d unstartable=%v", b.standbyStartFailures, o.StandbyUnstartable)
+	}
+	if _, err := os.Stat(b.unstartablePausedPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the resume must clear the pause record, stat err = %v", err)
+	}
+}
+
 func TestAResumeWhileServingStillDropsTheCount(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
 	a.setStandbyStartFailures(2)
@@ -5500,10 +5520,10 @@ func TestAMissedProbeKeepsTheServeProofClock(t *testing.T) {
 	b := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
 	b.cfg.PGDATA = a.cfg.PGDATA
 	b.loadStandbyStartFailures()
-	// #404 review: a malformed count loads as zero but is KEPT for inspection (no silent
-	// fallback), marked dirty so the next reset removes it.
-	if _, err := os.Stat(b.standbyStartFailuresPath()); b.standbyStartFailures != 0 || err != nil || !b.standbyStartFailuresDirty {
-		t.Fatalf("a malformed count must load as zero and be kept, dirty: count=%d stat err=%v dirty=%v", b.standbyStartFailures, err, b.standbyStartFailuresDirty)
+	// #404 review: a malformed count loads as zero and is moved aside for inspection, so the
+	// next counted failure cannot overwrite it.
+	if _, err := os.Stat(b.standbyStartFailuresPath() + ".bad"); b.standbyStartFailures != 0 || err != nil || b.standbyStartFailuresDirty {
+		t.Fatalf("a malformed count must load as zero and be moved aside: count=%d stat err=%v dirty=%v", b.standbyStartFailures, err, b.standbyStartFailuresDirty)
 	}
 	b.setStandbyStartFailures(0)
 	if _, err := os.Stat(b.standbyStartFailuresPath()); !errors.Is(err, os.ErrNotExist) {
@@ -5646,9 +5666,42 @@ func TestStandbyProofOnlyWhenStreamingFromTheHolder(t *testing.T) {
 
 // #404 review: a walsender also serves a diverged old primary whose replay is behind the fork
 // point, so once the proof is revoked streaming never restores it; only a completed clone does.
+// #404 review: a clone from a node that does not hold the lease copies a history that may be
+// rewound away, so it revokes rather than proves.
+func TestACloneFromANonHolderDoesNotProve(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
+	a.proveClonedData("pg-0")
+	a.proveClonedData("pg-2")
+	if a.hasStandbyProof() || !a.standbyProofRevoked() {
+		t.Fatalf("a non-holder clone must revoke: proof=%v revoked=%v", a.hasStandbyProof(), a.standbyProofRevoked())
+	}
+}
+
+// #404 review: a fenced ex-primary restarted through the control API starts read-only like
+// StartRecovery, so its standby proof is revoked first. Exercised through the unknown-role arm
+// (pg_controldata unreadable), which takes the same read-only start.
+func TestControlRestartOfUnknownRoleDataRevokesTheProof(t *testing.T) {
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
+	a.dcs = &fakeDCS{holder: "pg-1"}
+	a.proveClonedData("pg-1")
+	if err := os.MkdirAll(a.cfg.PGDATA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "PG_VERSION"), []byte("18\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.pgControlDataBin = filepath.Join(t.TempDir(), "no-pg_controldata")
+	if err := a.assertRestartRecoverySignal(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a.hasStandbyProof() {
+		t.Fatal("a control restart of primary-state data must revoke the standby proof")
+	}
+}
+
 func TestARevokedProofIsRestoredOnlyByACompletedClone(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
-	a.proveClonedData()
+	a.proveClonedData(a.dcs.Leader())
 	if err := a.revokeStandbyProof(); err != nil {
 		t.Fatal(err)
 	}
@@ -5664,7 +5717,7 @@ func TestARevokedProofIsRestoredOnlyByACompletedClone(t *testing.T) {
 	if o := serve(); !o.LocalStandbyUnproven {
 		t.Fatal("streaming from the holder must not restore a revoked proof")
 	}
-	a.proveClonedData()
+	a.proveClonedData(a.dcs.Leader())
 	if o := serve(); o.LocalStandbyUnproven {
 		t.Fatal("a completed clone must restore the proof")
 	}

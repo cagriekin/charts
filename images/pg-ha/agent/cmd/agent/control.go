@@ -299,6 +299,14 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode and the restore's recovery target will NOT promote. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
 			"node", a.cfg.PodName, "pgdata", a.cfg.PGDATA)
 	}
+	// Primary-state (or unknown) data started read-only is the StartRecovery shape: revoke its
+	// standby proof first, or a fenced ex-primary restarted here would keep a pre-promotion proof
+	// and become eligible for the automatic re-clone (#404 review).
+	if err != nil || !cd.InRecovery {
+		if rerr := a.revokeStandbyProof(); rerr != nil {
+			return fmt.Errorf("control restart: %w", rerr)
+		}
+	}
 	if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 		return fmt.Errorf("control restart: assert standby.signal before starting: %w", err)
 	}

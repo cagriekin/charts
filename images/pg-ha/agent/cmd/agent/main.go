@@ -2014,6 +2014,13 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			a.log.Warn("lease lost while re-reading the handoff marker; not promoting (#389)", "node", a.cfg.PodName)
 			return nil
 		}
+		// Data about to take writes is no longer a proven standby (#404 review). Best-effort here:
+		// blocking a failover on a file write would trade availability for a guard that every
+		// later read-only start of this data (StartRecovery, a rejoin, a control restart) re-applies
+		// and does fail on.
+		if err := a.revokeStandbyProof(); err != nil {
+			a.log.Error("revoke the standby proof before promoting; a later read-only start revokes it again", "err", err)
+		}
 		a.servingRW.Store(true)
 		if err := a.beatDuring(func() error { return a.mech.Promote(ctx) }); err != nil {
 			return err
@@ -2281,7 +2288,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			return err
 		}
 		a.endClone()
-		a.proveClonedData()
+		a.proveClonedData(dec.Target)
 		// A clone REPLACES whatever this volume was, so any initdb marker left by an earlier
 		// bootstrap attempt on this pod is now meaningless -- and actively dangerous, because a
 		// clone taken from a cluster created before the completion sentinel existed carries no
@@ -4749,7 +4756,7 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 			return err
 		}
 		a.endClone()
-		a.proveClonedData()
+		a.proveClonedData(target)
 		// A full re-clone: this directory's contents now come from the peer, not from
 		// whatever restore the record beside it describes.
 		a.dropRestoreRecord("the data directory was re-cloned from " + target)
@@ -4885,7 +4892,7 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 			a.log.Info("standby start exited before serving with no sign of unrecoverable data; not counted toward a re-clone")
 		}
 	}
-	a.unstartablePaused = paused
+	a.setUnstartablePaused(paused)
 	o.StandbyUnstartable = !paused && a.standbyStartFailures >= standbyStartFailureLimit
 	o.UnstartableRejoinTried = a.unstartableRejoinTried
 	o.LocalStandbyUnproven = !a.hasStandbyProof()
@@ -4967,6 +4974,11 @@ func (a *agent) setStandbyStartFailures(n int) {
 		return
 	}
 	a.standbyStartFailures = n
+	if n == 0 {
+		// The episode flags describe the in-memory episode, not the file (#404 review): they reset
+		// even when removing the file fails.
+		a.unstartableRejoinTried, a.recloneRefusals = false, 0
+	}
 	var err error
 	if n == 0 {
 		if err = os.Remove(a.standbyStartFailuresPath()); errors.Is(err, os.ErrNotExist) {
@@ -4982,9 +4994,6 @@ func (a *agent) setStandbyStartFailures(n int) {
 	}
 	a.standbyStartFailuresDirty = n != 0
 	a.unstartableCountWarned = false
-	if n == 0 {
-		a.unstartableRejoinTried, a.recloneRefusals = false, 0
-	}
 }
 
 // standbyProofPath marks, beside PGDATA, that this volume's data is a proven standby of the
@@ -5017,8 +5026,12 @@ func (a *agent) standbyProofRevoked() bool {
 // provable by streaming. A failure stops the start: with the proof left, a later PANIC could make
 // the old primary's only copy of its commits eligible for a re-clone.
 func (a *agent) revokeStandbyProof() error {
-	if err := atomicfile.Write(a.standbyRevokedPath(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
-		return fmt.Errorf("mark the standby proof revoked at %s: %w", a.standbyRevokedPath(), err)
+	// Already revoked: skip the fsync'd rewrite, which an old primary failing on every
+	// StartRecovery tick would otherwise repeat every interval (#404 review).
+	if _, err := os.Stat(a.standbyRevokedPath()); err != nil {
+		if err := atomicfile.Write(a.standbyRevokedPath(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+			return fmt.Errorf("mark the standby proof revoked at %s: %w", a.standbyRevokedPath(), err)
+		}
 	}
 	if err := os.Remove(a.standbyProofPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("revoke the standby proof at %s: %w", a.standbyProofPath(), err)
@@ -5033,9 +5046,18 @@ func (a *agent) hasStandbyProof() bool {
 	return err == nil
 }
 
-// proveClonedData records the proof for a clone that completed: a fresh copy of the source
-// primary's history, whatever the replaced data was.
-func (a *agent) proveClonedData() {
+// proveClonedData records the proof for a clone that completed from the lease holder: a fresh copy
+// of the cluster's history, whatever the replaced data was. A clone from any other source (a live
+// primary that does not hold the lease, or no known holder) copies a history that may be about to
+// be rewound away, so it revokes instead (#404 review): such data stays out of the automatic
+// re-clone until a clone from the holder replaces it.
+func (a *agent) proveClonedData(source string) {
+	if holder := a.dcs.Leader(); source != holder {
+		if err := a.revokeStandbyProof(); err != nil {
+			a.log.Warn("revoke the standby proof after a clone from a node that does not hold the lease", "source", source, "holder", holder, "err", err)
+		}
+		return
+	}
 	a.standbyProofRecorded = false
 	a.recordStandbyProof()
 	if !a.standbyProofRecorded {
@@ -5060,28 +5082,69 @@ func (a *agent) recordStandbyProof() {
 	a.standbyProofRecorded, a.standbyProofWarned = true, false
 }
 
-// loadStandbyStartFailures restores the persisted count at boot. An unreadable or malformed file
-// is reported at Error and KEPT for inspection (#404 review: no silent fallback). The in-memory
-// count starts at zero, the side that never deletes data, and the file is marked dirty so the
-// next reset on a proven-serving start removes it.
+// loadStandbyStartFailures restores the persisted count and pause state at boot. An unreadable or
+// malformed count file is reported at Error, moved aside for inspection, and the count restarts
+// at zero, the side that never deletes data (#404 review). A file that cannot be moved aside is
+// marked dirty so the next reset removes it.
 func (a *agent) loadStandbyStartFailures() {
+	if _, err := os.Stat(a.unstartablePausedPath()); !errors.Is(err, os.ErrNotExist) {
+		// Paused when the previous incarnation stopped, or unreadable: either way the next
+		// unpaused tick is a resume and drops the count (#404 review).
+		a.unstartablePaused = true
+	}
 	b, err := os.ReadFile(a.standbyStartFailuresPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	if err != nil {
-		a.log.Error("read the failed standby start count; not counting toward a re-clone until this node serves again (fix or remove the file)", "path", a.standbyStartFailuresPath(), "err", err)
-		a.standbyStartFailuresDirty = true
+		a.setAsideStandbyStartFailures("read the failed standby start count", "err", err)
 		return
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || n < 0 {
-		a.log.Error("malformed failed standby start count; not counting toward a re-clone until this node serves again (fix or remove the file)", "path", a.standbyStartFailuresPath(), "content", strings.TrimSpace(string(b)))
-		a.standbyStartFailuresDirty = true
+		a.setAsideStandbyStartFailures("malformed failed standby start count", "content", strings.TrimSpace(string(b)))
 		return
 	}
 	a.standbyStartFailures = n
 	a.standbyStartFailuresDirty = n != 0
+}
+
+// setAsideStandbyStartFailures moves an unusable count file aside so the next counted failure does
+// not overwrite what the operator needs to inspect, and restarts the count at zero.
+func (a *agent) setAsideStandbyStartFailures(msg string, args ...any) {
+	aside := a.standbyStartFailuresPath() + ".bad"
+	if err := os.Rename(a.standbyStartFailuresPath(), aside); err != nil {
+		a.standbyStartFailuresDirty = true
+		a.log.Error(msg+"; resetting the count to 0 (the file could not be moved aside; fix or remove it)", append(args, "path", a.standbyStartFailuresPath(), "moveErr", err)...)
+		return
+	}
+	a.log.Error(msg+"; resetting the count to 0 and keeping the file for inspection", append(args, "path", aside)...)
+}
+
+// unstartablePausedPath records, beside the count, that the agent was paused while the count was
+// kept (#404 review). In memory alone a restart during a pause lost it, and a resume observed on
+// the new process's first tick did not drop a count carried from before the operator's changes.
+func (a *agent) unstartablePausedPath() string {
+	return strings.TrimRight(a.cfg.PGDATA, "/") + ".unstartable-paused"
+}
+
+// setUnstartablePaused records the pause state, persisting each transition. A pause that cannot be
+// recorded drops the count instead, so a restart cannot carry it past the operator's changes.
+func (a *agent) setUnstartablePaused(paused bool) {
+	if paused == a.unstartablePaused {
+		return
+	}
+	a.unstartablePaused = paused
+	if !paused {
+		if err := os.Remove(a.unstartablePausedPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			a.log.Warn("clear the unstartable pause record; the next boot treats its first unpaused tick as a resume", "path", a.unstartablePausedPath(), "err", err)
+		}
+		return
+	}
+	if err := atomicfile.Write(a.unstartablePausedPath(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+		a.log.Warn("record the unstartable pause; dropping the failed start count instead", "path", a.unstartablePausedPath(), "err", err)
+		a.setStandbyStartFailures(0)
+	}
 }
 
 // warnOnce logs msg once until the caller resets *latch, for conditions observed every tick.
@@ -5224,7 +5287,7 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 		return err
 	}
 	a.endClone()
-	a.proveClonedData()
+	a.proveClonedData(target)
 	a.dropRestoreRecord("the data directory was re-cloned from " + target + " after it repeatedly failed to start")
 	if _, err := a.ensurePrimaryConninfoDBName(); err != nil {
 		a.log.Warn("ensure dbname in primary_conninfo", "err", err)
