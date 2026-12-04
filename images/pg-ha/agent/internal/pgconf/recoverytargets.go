@@ -101,10 +101,11 @@ var recoveryTargetActionRe = regexp.MustCompile(`(?i)^[ \t]*recovery_target_acti
 
 // PauseRecoveryTargetAction rewrites an explicit recovery_target_action other than 'pause' to
 // 'pause' and reports whether it changed the file (#406 review). A node that keeps a restore's
-// target but does not hold the leader lease must not end recovery on its own at the target: with
-// 'promote' it comes up as a second writer. Paused there it stays read-only, and pg_ctl promote
-// ends the recovery if it later wins the lease. An absent setting already means 'pause'. Same
-// rules as RemoveRecoveryTargets: postmaster stopped, file mode kept.
+// target must not end recovery on its own at the target: unless it holds the leader lease at that
+// moment, 'promote' brings it up as a second writer. Paused there it stays read-only, and pg_ctl
+// promote ends the recovery once it holds the lease. 'pause' needs hot_standby = on; with it off
+// PostgreSQL shuts down at the target instead. An absent setting already means 'pause'. Same rules
+// as RemoveRecoveryTargets: postmaster stopped, file mode kept.
 func PauseRecoveryTargetAction(confPath string) (bool, error) {
 	fi, err := os.Stat(confPath)
 	if os.IsNotExist(err) {

@@ -3848,9 +3848,12 @@ func (a *agent) startPostgres(ctx context.Context) error {
 // restoreInFlight decides whenever either is present; a leftover recovery.signal goes with the
 // target, or the next primary start would re-enter targeted recovery.
 //
-// A restore in flight on a node that does not hold the lease keeps its target with
-// recovery_target_action rewritten to 'pause' (#406 review): reaching the target there must not
-// promote a second writer. Paused, it stays read-only until it wins the lease and is promoted.
+// A restore in flight keeps its target with recovery_target_action rewritten to 'pause' (#406
+// review), on every node: whether this node holds the lease is not known at boot, and a lease
+// held at start can be lost during a replay of hours, so PostgreSQL promoting itself at the
+// target could always be a second writer. Paused there it stays read-only, and the agent's own
+// Promote ends the recovery under the lease and its fencing. With hot_standby = off PostgreSQL
+// treats 'pause' as 'shutdown'; the chart leaves hot_standby on.
 //
 // Never while a postmaster is alive (#406 review): Start is a no-op on a running or still
 // starting postmaster, and PostgreSQL rewrites auto.conf wholesale on ALTER SYSTEM, so an edit
@@ -3898,15 +3901,12 @@ func (a *agent) resolveRecoveryFiles(ctx context.Context) error {
 	}
 	if inFlight {
 		a.log.Info("keeping the recovery target: a restore is in flight", "reason", why, "recoverySignal", hasSig)
-		if a.dcs.IsLeader() {
-			return nil
-		}
 		paused, err := pgconf.PauseRecoveryTargetAction(autoConf)
 		if err != nil {
-			return fmt.Errorf("pause the restore's recovery_target_action on a node that does not hold the lease: %w", err)
+			return fmt.Errorf("pause the restore's recovery_target_action: %w", err)
 		}
 		if paused {
-			a.log.Warn("set recovery_target_action = 'pause' for a restore in flight on a node that does not hold the lease: reaching the target must not promote a second writer; it is promoted if it wins the lease",
+			a.log.Warn("set recovery_target_action = 'pause' for a restore in flight: PostgreSQL must not promote itself at the target, the agent promotes it there while it holds the leader lease",
 				"path", autoConf)
 		}
 		return nil

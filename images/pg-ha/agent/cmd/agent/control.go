@@ -12,6 +12,7 @@ import (
 
 	"github.com/cagriekin/pg-ha-agent/internal/control"
 	"github.com/cagriekin/pg-ha-agent/internal/k8s"
+	"github.com/cagriekin/pg-ha-agent/internal/mechanism"
 	"github.com/cagriekin/pg-ha-agent/internal/pg"
 	"github.com/cagriekin/pg-ha-agent/internal/pgbackrest"
 	"github.com/cagriekin/pg-ha-agent/internal/process"
@@ -285,9 +286,9 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 	// SAY SO when a pgBackRest restore's recovery.signal is also present (#298 review). When
 	// both files exist PostgreSQL takes STANDBY mode -- standby.signal wins. Standby mode still
 	// honours recovery_target_*, and startPostgres keeps them only while restoreInFlight says the
-	// restore has not finished (#406). On a node that does not hold the lease it also sets
-	// recovery_target_action = 'pause' (#406 review), so the restore replays to its target and
-	// waits there read-only instead of promoting a second writer. That is the safe outcome here,
+	// restore has not finished (#406), with recovery_target_action = 'pause' (#406 review), so
+	// the restore replays to its target and waits there read-only until the agent promotes it
+	// under the lease, never promoting a second writer on its own. That is the safe outcome here,
 	// but it is the single most confusing shape an operator can hit on the documented
 	// restore-then-POST-/v1/restart path, so it must not be silent: to bring the restored data up
 	// read-write, restart on the pod that holds the lease, which this function leaves untouched.
@@ -316,6 +317,11 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 // path so an operator can remove it by hand.
 func (a *agent) dropRestoreRecord(why string) {
 	a.dropStagedRestore(why)
+	// A rewind's moved-aside marker describes the directory that was just replaced too (#406
+	// review); left behind, the next start would write recovery.signal into the new copy.
+	if err := os.Remove(mechanism.MovedRecoverySignalPath(a.cfg.PGDATA)); err != nil && !os.IsNotExist(err) {
+		a.log.Warn("could not remove the rewind's moved-recovery.signal marker", "reason", why, "err", err)
+	}
 	p := a.cfg.RestoreStatusPath()
 	if err := os.Remove(p); err != nil {
 		if os.IsNotExist(err) {

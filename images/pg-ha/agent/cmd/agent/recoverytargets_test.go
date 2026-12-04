@@ -277,10 +277,10 @@ func TestStandbyModeRestoreKeepsTargetOnlyWithClaim(t *testing.T) {
 	}
 }
 
-// #406 review: a restore in flight on a node that does not hold the lease keeps its target, but
-// reaching it must not promote a second writer, so the action becomes 'pause'. The holder's is
-// left as the restore wrote it.
-func TestNonHolderRestoreInFlightPausesAtTarget(t *testing.T) {
+// #406 review: a restore in flight keeps its target, but PostgreSQL must not promote itself on
+// reaching it -- the lease can be lost mid-replay, and is unknown at boot -- so the action
+// becomes 'pause' on every node and the agent promotes it under the lease.
+func TestRestoreInFlightPausesAtTarget(t *testing.T) {
 	for name, holder := range map[string]bool{"non-holder": false, "holder": true} {
 		t.Run(name, func(t *testing.T) {
 			pm := &fakePostmaster{}
@@ -299,9 +299,8 @@ func TestNonHolderRestoreInFlightPausesAtTarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			paused := strings.Contains(string(b), "recovery_target_action = 'pause'")
-			if paused == holder {
-				t.Fatalf("paused = %v on holder = %v", paused, holder)
+			if !strings.Contains(string(b), "recovery_target_action = 'pause'") {
+				t.Fatalf("holder = %v: the target action must be 'pause', got %q", holder, b)
 			}
 		})
 	}
@@ -354,6 +353,18 @@ func TestStagedRestoreRecordsTimelineAndKeepsTargetOnSameTimeline(t *testing.T) 
 	}
 	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
 		t.Fatal("a staged restore on its staging timeline must keep its target")
+	}
+}
+
+// A clone or rebuild replaces the directory a killed rewind's marker described, so the marker goes.
+func TestCloneDropsMovedRecoverySignalMarker(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	if err := os.WriteFile(mechanism.MovedRecoverySignalPath(a.cfg.PGDATA), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.dropRestoreRecord("test: cloned")
+	if _, err := os.Stat(mechanism.MovedRecoverySignalPath(a.cfg.PGDATA)); !os.IsNotExist(err) {
+		t.Fatalf("stat: %v", err)
 	}
 }
 
