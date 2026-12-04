@@ -91,3 +91,52 @@ func TestRemoveRecoveryTargetsKeepsFileMode(t *testing.T) {
 		t.Fatalf("mode = %o, want 640", fi.Mode().Perm())
 	}
 }
+
+func TestRecoveryTargetsReadOnly(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "postgresql.auto.conf")
+	body := "restore_command = 'x'\nrecovery_target_action = 'promote'\nRECOVERY_TARGET_TIME = '2026-12-04'\n"
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	names, err := RecoveryTargets(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 2 || !HasStopTarget(names) {
+		t.Fatalf("names = %v", names)
+	}
+	if got, _ := os.ReadFile(p); string(got) != body {
+		t.Fatal("RecoveryTargets must not change the file")
+	}
+	if HasStopTarget([]string{"recovery_target_action", "recovery_target_timeline", "recovery_target_inclusive"}) {
+		t.Fatal("action, timeline and inclusive do not stop recovery")
+	}
+	if names, err := RecoveryTargets(filepath.Join(t.TempDir(), "missing")); err != nil || names != nil {
+		t.Fatalf("missing file: %v %v", names, err)
+	}
+}
+
+func TestPauseRecoveryTargetAction(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "postgresql.auto.conf")
+	if err := os.WriteFile(p, []byte("recovery_target_time = 't'\nrecovery_target_action = 'promote'\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := PauseRecoveryTargetAction(p)
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	got, _ := os.ReadFile(p)
+	if string(got) != "recovery_target_time = 't'\nrecovery_target_action = 'pause'\n" {
+		t.Fatalf("got %q", got)
+	}
+	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o640 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
+	}
+	if changed, err := PauseRecoveryTargetAction(p); err != nil || changed {
+		t.Fatalf("second call: changed=%v err=%v", changed, err)
+	}
+	if changed, err := PauseRecoveryTargetAction(filepath.Join(dir, "missing")); err != nil || changed {
+		t.Fatalf("missing: changed=%v err=%v", changed, err)
+	}
+}

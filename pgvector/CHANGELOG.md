@@ -17,13 +17,22 @@
   of a restore staged with another tool). A restore staged from a plain `pg_basebackup` backup
   carries the same label as a clone made by an earlier agent, so that start is refused with a
   message naming both fixes: create `pg-ha-staged-restore` beside PGDATA to keep the target, or
-  remove `recovery.signal` to clear it. A clone or rewind drops the claim, and a
-  `recovery.signal` left behind by a restore that promoted in standby mode is removed once the
-  node serves as primary, so clones taken from it no longer copy it. Nothing is edited while
-  PostgreSQL is running, so a standby already running with an inherited target keeps it until
-  its next start. Each removal is logged. `restore_command` stays; `recovery_target_timeline`
-  is removed with the rest. Takes effect with the pg-ha image that carries the fix;
-  `ha.image.tag` moves to it in the image release.
+  remove `recovery.signal` to clear it. The same refusal and the same two fixes apply to
+  `recovery.signal` and a target on data `pg_control` says was a primary, with no label and no
+  restore record: a restore staged from a cold copy or storage snapshot looks exactly like the
+  leftover of a restore that promoted. A restore staged in standby mode (`standby.signal` and a
+  target, no `recovery.signal`) is classified the same way. A restore in flight on a pod that
+  does not hold the leader lease keeps its target with `recovery_target_action` set to `pause`,
+  so reaching the target cannot promote a second writer; it is promoted if it wins the lease. A
+  clone or rewind drops the claim, and a `recovery.signal` left behind by a restore that
+  promoted in standby mode is removed once the node serves as primary, so clones taken from it
+  no longer copy it; a rewind killed mid-way puts back the `recovery.signal` it moved aside.
+  Nothing is edited while PostgreSQL is running, so a standby already running with an inherited
+  target keeps it until its next start. A start refused over these files is retried by the
+  agent's reconcile loop with the same message instead of crash-looping the container. Each
+  removal is logged. `restore_command` stays; `recovery_target_timeline` is removed with the
+  rest. Targets set in `postgresql.conf` or `conf.d` are not touched. Takes effect with the pg-ha
+  image that carries the fix; `ha.image.tag` moves to it in the image release.
 
 ## 2.9.0 - 2026-11-29
 

@@ -152,6 +152,34 @@ func TestNativeRejoinForceRewindRestoresRecoverySignalOnFailure(t *testing.T) {
 	if _, err := os.Stat(sig); err != nil {
 		t.Errorf("recovery.signal not restored after a failed rewind: %v", err)
 	}
+	if _, err := os.Stat(MovedRecoverySignalPath(dataDir)); !os.IsNotExist(err) {
+		t.Errorf("the moved-aside marker must go once the file is back, stat: %v", err)
+	}
+}
+
+// #406 review: a kill mid-rewind skips the in-process defer, so the marker written before the
+// move is what puts recovery.signal back on the next start.
+func TestRestoreMovedRecoverySignalAfterKilledRewind(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "pgdata")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := RestoreMovedRecoverySignal(dataDir); err != nil || done {
+		t.Fatalf("no marker: done=%v err=%v", done, err)
+	}
+	if err := os.WriteFile(MovedRecoverySignalPath(dataDir), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done, err := RestoreMovedRecoverySignal(dataDir)
+	if err != nil || !done {
+		t.Fatalf("done=%v err=%v", done, err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "recovery.signal")); err != nil {
+		t.Fatalf("recovery.signal not restored: %v", err)
+	}
+	if _, err := os.Stat(MovedRecoverySignalPath(dataDir)); !os.IsNotExist(err) {
+		t.Fatalf("marker must be dropped, stat: %v", err)
+	}
 }
 
 // #406 review: pg_rewind's single-user crash recovery honours recovery.signal, so a leftover one
@@ -170,6 +198,9 @@ func TestNativeRejoinForceRewindDropsRecoverySignalBeforeRewind(t *testing.T) {
 			if _, err := os.Stat(sig); !os.IsNotExist(err) {
 				t.Errorf("recovery.signal present while pg_rewind runs, stat: %v", err)
 			}
+			if _, err := os.Stat(MovedRecoverySignalPath(dataDir)); err != nil {
+				t.Errorf("the move must be recorded before pg_rewind runs: %v", err)
+			}
 		}
 	}
 	if err := n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"}); err != nil {
@@ -177,6 +208,9 @@ func TestNativeRejoinForceRewindDropsRecoverySignalBeforeRewind(t *testing.T) {
 	}
 	if !seen {
 		t.Fatal("pg_rewind was not run")
+	}
+	if _, err := os.Stat(MovedRecoverySignalPath(dataDir)); !os.IsNotExist(err) {
+		t.Errorf("a successful rewind must drop the marker, stat: %v", err)
 	}
 }
 

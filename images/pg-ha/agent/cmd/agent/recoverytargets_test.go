@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -31,8 +32,17 @@ func writePGDATAFiles(t *testing.T, a *agent, names ...string) {
 
 func fakeControlData(t *testing.T, a *agent, state string) {
 	t.Helper()
+	fakeControlDataTL(t, a, state, 0)
+}
+
+// fakeControlDataTL also reports a checkpoint timeline when tl > 0.
+func fakeControlDataTL(t *testing.T, a *agent, state string, tl int) {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "pg_controldata")
 	script := "#!/bin/sh\necho \"Database cluster state:               " + state + "\"\n"
+	if tl > 0 {
+		script += "echo \"Latest checkpoint's TimeLineID:       " + strconv.Itoa(tl) + "\"\n"
+	}
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -157,36 +167,206 @@ func TestPrimaryStartClearsDeadRecoveryTargets(t *testing.T) {
 
 // A restore started in standby mode (standby.signal beside recovery.signal) promotes with only
 // standby.signal unlinked. Demoted later, the node restarts as a standby carrying recovery.signal
-// and the target; pg_control says the data was a primary, so neither is a restore in flight.
-func TestDemotedPromotedRestoreClearsLeftoverRecoverySignal(t *testing.T) {
-	pm := &fakePostmaster{}
-	a := newTestAgent(t, pm, &fakeDCS{})
-	writePGDATAFiles(t, a, "recovery.signal", "standby.signal")
-	fakeControlData(t, a, "shut down")
-	obs := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
-	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
-		t.Fatalf("act: %v", err)
-	}
-	if !pm.started {
-		t.Fatal("the standby must start")
-	}
-	if exists(t, a, "recovery.signal") || autoConfHasTargets(t, a) {
-		t.Fatal("a leftover recovery.signal and its target must be removed")
+// and the target; restarted as the holder it would re-enter targeted recovery. pg_control says
+// the data was a primary, and the adopted restore record proves the restore promoted, so neither
+// is a restore in flight.
+func TestPromotedRestoreClearsLeftoverRecoverySignal(t *testing.T) {
+	for name, tc := range map[string]struct {
+		state  string
+		holder bool
+		files  []string
+	}{
+		"demoted standby":   {"shut down", false, []string{"recovery.signal", "standby.signal"}},
+		"holder read-write": {"in production", true, []string{"recovery.signal"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{leader: tc.holder})
+			writePGDATAFiles(t, a, tc.files...)
+			fakeControlData(t, a, tc.state)
+			writeRestoreRecord(t, a, unadoptedRestore+"adoptedAt=2026-12-04T09:40:00Z\n")
+			obs := reconcile.Observation{HoldLease: tc.holder, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: !tc.holder}}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("act: %v", err)
+			}
+			if !pm.started {
+				t.Fatal("the node must start")
+			}
+			if exists(t, a, "recovery.signal") || autoConfHasTargets(t, a) {
+				t.Fatal("a leftover recovery.signal and its target must be removed")
+			}
+		})
 	}
 }
 
-// The same leftover on the holder restarting read-write would re-enter targeted recovery.
-func TestPrimaryStartClearsLeftoverRecoverySignal(t *testing.T) {
+// #406 review: recovery.signal and a target on primary-state data with no label and no record is
+// either a restore staged from a cold copy, a storage snapshot or an offline backup, or the
+// leftover of a restore that promoted. Stripping the first lands the restore at the wrong point;
+// keeping the second re-enters a stale target. The start is refused naming both fixes, and the
+// marker fix resolves it.
+func TestUnprovenPrimaryStateRecoverySignalRefusesUntilResolved(t *testing.T) {
+	for _, state := range []string{"shut down", "in production"} {
+		t.Run(state, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{leader: true})
+			writePGDATAFiles(t, a, "recovery.signal")
+			fakeControlData(t, a, state)
+			obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
+			err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs)
+			if !errors.Is(err, errRecoveryFilesUnresolved) || !strings.Contains(err.Error(), a.cfg.StagedRestorePath()) {
+				t.Fatalf("want a refusal naming the marker, got %v", err)
+			}
+			if pm.started || !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+				t.Fatal("nothing may start or change")
+			}
+			if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("operator\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("act after marking: %v", err)
+			}
+			if !pm.started || !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+				t.Fatal("a restore the operator marked must start with its target")
+			}
+		})
+	}
+}
+
+// recovery.signal without a stop target on primary-state data has nothing to strip; removing it
+// could cut an end-of-archive restore short, so it stays.
+func TestPrimaryStateRecoverySignalWithoutTargetIsKept(t *testing.T) {
 	pm := &fakePostmaster{}
 	a := newTestAgent(t, pm, &fakeDCS{leader: true})
-	writePGDATAFiles(t, a, "recovery.signal")
-	fakeControlData(t, a, "in production")
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte("restore_command = 'x'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "recovery.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeControlData(t, a, "shut down")
 	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
 		t.Fatalf("act: %v", err)
 	}
-	if exists(t, a, "recovery.signal") || autoConfHasTargets(t, a) {
-		t.Fatal("a leftover recovery.signal and its target must be removed")
+	if !pm.started || !exists(t, a, "recovery.signal") {
+		t.Fatal("recovery.signal without a target must be kept")
+	}
+}
+
+// #406 review: a restore staged in standby mode (standby.signal and a target, no recovery.signal)
+// is classified too. Restarted mid-replay, its restore record keeps the target; without any
+// claim, the same shape is a standby that inherited the target, which goes.
+func TestStandbyModeRestoreKeepsTargetOnlyWithClaim(t *testing.T) {
+	for name, claimed := range map[string]bool{"restore record": true, "no claim": false} {
+		t.Run(name, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{leader: true})
+			writePGDATAFiles(t, a, "standby.signal")
+			fakeControlData(t, a, "shut down in recovery")
+			if claimed {
+				writeRestoreRecord(t, a, unadoptedRestore)
+			}
+			obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("act: %v", err)
+			}
+			if autoConfHasTargets(t, a) != claimed {
+				t.Fatalf("target kept = %v, want %v", !claimed, claimed)
+			}
+		})
+	}
+}
+
+// #406 review: a restore in flight on a node that does not hold the lease keeps its target, but
+// reaching it must not promote a second writer, so the action becomes 'pause'. The holder's is
+// left as the restore wrote it.
+func TestNonHolderRestoreInFlightPausesAtTarget(t *testing.T) {
+	for name, holder := range map[string]bool{"non-holder": false, "holder": true} {
+		t.Run(name, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{leader: holder})
+			writePGDATAFiles(t, a, "recovery.signal", "standby.signal")
+			fakeControlData(t, a, "shut down in recovery")
+			writeRestoreRecord(t, a, unadoptedRestore)
+			obs := reconcile.Observation{HoldLease: holder, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("act: %v", err)
+			}
+			if !autoConfHasTargets(t, a) {
+				t.Fatal("a restore in flight keeps its target")
+			}
+			b, err := os.ReadFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			paused := strings.Contains(string(b), "recovery_target_action = 'pause'")
+			if paused == holder {
+				t.Fatalf("paused = %v on holder = %v", paused, holder)
+			}
+		})
+	}
+}
+
+// #406 review: a kill mid-rewind leaves recovery.signal moved aside; the next start puts it back
+// before classifying, so the rewind's position never decides a restore's fate.
+func TestStartRestoresRecoverySignalMovedByKilledRewind(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{leader: true})
+	writePGDATAFiles(t, a, "standby.signal")
+	fakeControlData(t, a, "shut down in recovery")
+	writeRestoreRecord(t, a, unadoptedRestore)
+	if err := os.WriteFile(mechanism.MovedRecoverySignalPath(a.cfg.PGDATA), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if !exists(t, a, "recovery.signal") || !autoConfHasTargets(t, a) {
+		t.Fatal("the moved recovery.signal must be back, and the restore keeps its target")
+	}
+	if _, err := os.Stat(mechanism.MovedRecoverySignalPath(a.cfg.PGDATA)); !os.IsNotExist(err) {
+		t.Fatalf("the marker must be dropped, stat: %v", err)
+	}
+}
+
+// The staging start records pg_control's timeline in the marker; on that same timeline a
+// primary-state directory has not promoted yet, so the restore keeps its target.
+func TestStagedRestoreRecordsTimelineAndKeepsTargetOnSameTimeline(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{leader: true})
+	writePGDATAFiles(t, a, "recovery.signal")
+	writeLabel(t, a, "START WAL LOCATION: 0/2000028 (file 000000030000000000000002)\nLABEL: Barman backup main 20261204T090000\n")
+	fakeControlDataTL(t, a, "shut down", 3)
+	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	b, err := os.ReadFile(a.cfg.StagedRestorePath())
+	if err != nil || !strings.Contains(string(b), "timeline=3\n") {
+		t.Fatalf("marker must record timeline 3: %q %v", b, err)
+	}
+	if err := os.Remove(filepath.Join(a.cfg.PGDATA, "backup_label")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("second start: %v", err)
+	}
+	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
+		t.Fatal("a staged restore on its staging timeline must keep its target")
+	}
+}
+
+// #406 review: every failure resolving the recovery files refuses the start with
+// errRecoveryFilesUnresolved, which boot defers instead of exiting.
+func TestRecoveryFileErrorsAreUnresolvedNotFatal(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	if err := os.Mkdir(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.clearStaleRecoveryTargets(context.Background()); !errors.Is(err, errRecoveryFilesUnresolved) {
+		t.Fatalf("want errRecoveryFilesUnresolved, got %v", err)
 	}
 }
 
@@ -415,13 +595,14 @@ func TestServingPrimaryDropsLeftoverRecoverySignal(t *testing.T) {
 	}
 }
 
-// Once the staged restore promoted, the marker goes with the leftover recovery.signal.
+// Once the staged restore promoted, the marker goes with the leftover recovery.signal: the
+// timeline recorded at staging is behind pg_control's, and every promotion starts a new one.
 func TestFinishedStagedRestoreDropsMarker(t *testing.T) {
 	pm := &fakePostmaster{}
 	a := newTestAgent(t, pm, &fakeDCS{leader: true})
 	writePGDATAFiles(t, a, "recovery.signal")
-	fakeControlData(t, a, "in production")
-	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("x\n"), 0o600); err != nil {
+	fakeControlDataTL(t, a, "in production", 4)
+	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("stagedAt=x\ntimeline=3\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}

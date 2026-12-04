@@ -533,6 +533,34 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 // PITR restore from a plain pg_basebackup tarball carries it too.
 const CloneLabel = "pg-ha-agent clone"
 
+// MovedRecoverySignalPath is the marker RejoinForceRewind leaves while recovery.signal is out of
+// PGDATA for pg_rewind (#406 review). Beside PGDATA, so neither pg_rewind nor a clone touches it.
+func MovedRecoverySignalPath(dataDir string) string {
+	return filepath.Join(filepath.Dir(dataDir), "pg-ha-rewind-moved-recovery-signal")
+}
+
+// RestoreMovedRecoverySignal puts back a recovery.signal a rewind moved aside and could not
+// restore because the process died mid-rewind, then drops the marker. It reports whether it did.
+// A rewind that had finished leaves pg_rewind's backup_label, under which the start path removes
+// the file again, so restoring is right either way: what decides a restore's fate is the start
+// path's classification, never where a rewind was killed.
+func RestoreMovedRecoverySignal(dataDir string) (bool, error) {
+	moved := MovedRecoverySignalPath(dataDir)
+	if _, err := os.Stat(moved); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat %s: %w", moved, err)
+	}
+	if err := atomicfile.WriteString(filepath.Join(dataDir, "recovery.signal"), "", 0o600); err != nil {
+		return false, fmt.Errorf("restore recovery.signal recorded by %s: %w", moved, err)
+	}
+	if err := os.Remove(moved); err != nil {
+		return false, fmt.Errorf("remove %s: %w", moved, err)
+	}
+	return true, nil
+}
+
 // slotEnsureTimeout is the total budget for the slot-create query, generous enough that a
 // merely slow upstream is not failed (the connect bound is the tighter one at 10s) but far
 // inside the ~115s in which the liveness probe would kill the agent.
@@ -706,20 +734,39 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	// diverge. Put back on failure so a transient rewind failure never decides a restore's fate;
 	// after a successful rewind the directory is the leader's history, and the start path removes
 	// any recovery.signal under pg_rewind's backup_label.
+	//
+	// The in-process defer cannot cover a kill mid-rewind (pg_rewind runs for minutes), so a
+	// marker beside PGDATA records the move first, and boot puts the file back from it
+	// (RestoreMovedRecoverySignal). Written before the removal: a kill between the two leaves
+	// both, which the restore handles as a no-op recreate.
 	recSig := filepath.Join(n.DataDir, "recovery.signal")
+	moved := MovedRecoverySignalPath(n.DataDir)
+	if _, err := RestoreMovedRecoverySignal(n.DataDir); err != nil {
+		return fmt.Errorf("native: rewind: a previous rewind's recovery.signal: %w", err)
+	}
 	hadRecSig := false
 	if _, serr := os.Stat(recSig); serr == nil {
+		if err := atomicfile.WriteString(moved, "", 0o600); err != nil {
+			return fmt.Errorf("native: rewind: could not record that recovery.signal is moved aside: %w", err)
+		}
 		if err := os.Remove(recSig); err != nil {
+			_ = os.Remove(moved)
 			return fmt.Errorf("native: rewind: could not move recovery.signal aside for pg_rewind's crash-recovery step: %w", err)
 		}
 		hadRecSig = true
 	}
 	defer func() {
-		if rerr == nil || !hadRecSig {
+		if !hadRecSig {
 			return
 		}
-		if werr := atomicfile.WriteString(recSig, "", 0o600); werr != nil {
-			rerr = fmt.Errorf("%w (and could not restore recovery.signal: %v)", rerr, werr)
+		if rerr != nil {
+			if werr := atomicfile.WriteString(recSig, "", 0o600); werr != nil {
+				rerr = fmt.Errorf("%w (and could not restore recovery.signal: %v; the agent restores it from %s on its next start)", rerr, werr, moved)
+				return
+			}
+		}
+		if err := os.Remove(moved); err != nil && !os.IsNotExist(err) && rerr == nil {
+			rerr = fmt.Errorf("native: rewind: remove %s: %w", moved, err)
 		}
 	}()
 	// standby.signal has to come OUT before pg_rewind runs, or the cheap rewind path is dead

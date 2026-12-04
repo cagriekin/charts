@@ -62,3 +62,76 @@ func RemoveRecoveryTargets(confPath string) ([]string, error) {
 	}
 	return removed, nil
 }
+
+// RecoveryTargets returns the recovery_target* settings postgresql.auto.conf carries, lowercased,
+// once each, without changing the file (#406 review). A missing file carries none.
+func RecoveryTargets(confPath string) ([]string, error) {
+	data, err := os.ReadFile(confPath)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", confPath, err)
+	}
+	var names []string
+	for _, ln := range strings.Split(string(data), "\n") {
+		if m := recoveryTargetRe.FindStringSubmatch(ln); m != nil {
+			name := strings.ToLower(m[1])
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	return names, nil
+}
+
+// HasStopTarget reports whether names (from RecoveryTargets) include a setting that stops
+// recovery at a point. recovery_target_action, _inclusive and _timeline only qualify one.
+func HasStopTarget(names []string) bool {
+	for _, n := range names {
+		switch n {
+		case "recovery_target", "recovery_target_lsn", "recovery_target_name", "recovery_target_time", "recovery_target_xid":
+			return true
+		}
+	}
+	return false
+}
+
+var recoveryTargetActionRe = regexp.MustCompile(`(?i)^[ \t]*recovery_target_action(?:[ \t]*=|[ \t]+)[ \t]*'?([a-z]*)`)
+
+// PauseRecoveryTargetAction rewrites an explicit recovery_target_action other than 'pause' to
+// 'pause' and reports whether it changed the file (#406 review). A node that keeps a restore's
+// target but does not hold the leader lease must not end recovery on its own at the target: with
+// 'promote' it comes up as a second writer. Paused there it stays read-only, and pg_ctl promote
+// ends the recovery if it later wins the lease. An absent setting already means 'pause'. Same
+// rules as RemoveRecoveryTargets: postmaster stopped, file mode kept.
+func PauseRecoveryTargetAction(confPath string) (bool, error) {
+	fi, err := os.Stat(confPath)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat %s: %w", confPath, err)
+	}
+	data, err := os.ReadFile(confPath)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", confPath, err)
+	}
+	lines := strings.Split(string(data), "\n")
+	changed := false
+	for i, ln := range lines {
+		m := recoveryTargetActionRe.FindStringSubmatch(ln)
+		if m == nil || strings.EqualFold(m[1], "pause") {
+			continue
+		}
+		lines[i] = "recovery_target_action = 'pause'"
+		changed = true
+	}
+	if !changed {
+		return false, nil
+	}
+	if err := atomicfile.Write(confPath, []byte(strings.Join(lines, "\n")), fi.Mode().Perm()); err != nil {
+		return false, fmt.Errorf("write %s: %w", confPath, err)
+	}
+	return true, nil
+}
