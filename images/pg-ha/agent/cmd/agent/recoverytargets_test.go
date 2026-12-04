@@ -373,6 +373,25 @@ func TestUnrecordedRestoreRestartedMidReplayKeepsRecoveryTargets(t *testing.T) {
 	}
 }
 
+// #406 review: a restore that promoted in standby mode keeps recovery.signal while it serves, and
+// every clone or re-seed taken from it would copy the file. The serving primary drops it, and the
+// staged-restore marker with it.
+func TestServingPrimaryDropsLeftoverRecoverySignal(t *testing.T) {
+	pm := &fakePostmaster{running: true}
+	a := newTestAgent(t, pm, &fakeDCS{leader: true})
+	writePGDATAFiles(t, a, "recovery.signal")
+	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.adoptRestoreIfServing(reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}})
+	if exists(t, a, "recovery.signal") {
+		t.Fatal("the serving primary must drop its leftover recovery.signal")
+	}
+	if _, err := os.Stat(a.cfg.StagedRestorePath()); !os.IsNotExist(err) {
+		t.Fatalf("the serving primary must drop the staged-restore marker, stat: %v", err)
+	}
+}
+
 // Once the staged restore promoted, the marker goes with the leftover recovery.signal.
 func TestFinishedStagedRestoreDropsMarker(t *testing.T) {
 	pm := &fakePostmaster{}

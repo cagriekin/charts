@@ -3924,7 +3924,7 @@ func (a *agent) restoreInFlight(ctx context.Context) (bool, string, error) {
 	}
 	rec, err := a.pgbr.LastRestore()
 	if err != nil {
-		return false, "", fmt.Errorf("read the restore record to classify recovery.signal: %w", err)
+		return false, "", fmt.Errorf("read the restore record %s to classify recovery.signal: %w; repair the file, or remove it if no pgBackRest restore is in flight on this volume", a.cfg.RestoreStatusPath(), err)
 	}
 	if restoreClaim(rec) != "" {
 		return true, "pg_control says " + ci.State + " and the restore record is not adopted yet", nil

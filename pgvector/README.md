@@ -1192,8 +1192,8 @@ streaming.
 
 In agent mode a restore's `recovery_target_*` settings stay in the restored primary's
 `postgresql.auto.conf`, and a clone copies that file. The agent removes them, and a leftover
-`recovery.signal`, before every start that is not the restore itself, so a standby cloned from the restored primary streams instead
-of stopping and promoting at the old target (#406).
+`recovery.signal`, before every start that is not the restore itself, so a standby cloned
+from the restored primary streams instead of stopping and promoting at the old target (#406).
 
 Only if a standby *does* get stuck on the old timeline, force a fresh clone by hand. Scale it
 away **before** deleting its PVC: deleting the PVC while its pod still exists leaves it

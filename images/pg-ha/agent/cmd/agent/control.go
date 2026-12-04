@@ -342,10 +342,30 @@ func (a *agent) dropRestoreRecord(why string) {
 // following another primary is still WAITING for the handoff the claim wins, and expiring it
 // there loses the restore (see the Promote path).
 func (a *agent) adoptRestoreIfServing(obs reconcile.Observation) {
+	a.dropServingRecoverySignal()
 	if obs.Local.RestoredAt == "" {
 		return
 	}
 	a.markRestoreAdopted()
+}
+
+// dropServingRecoverySignal removes a recovery.signal from a node serving as primary (#406
+// review). A restore that promoted in standby mode keeps it (PostgreSQL unlinks only
+// standby.signal), and every pg_basebackup or pg_rewind taken from this node copies it -- an
+// operator's re-seed with plain pg_basebackup included, whose label cannot be told from a staged
+// restore. PostgreSQL reads recovery.signal only at startup, so removing it under a running
+// primary changes nothing for this node. The restore is over here, so the staged-restore marker
+// goes too. Best effort: the next start's clearStaleRecoveryTargets removes both anyway.
+func (a *agent) dropServingRecoverySignal() {
+	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
+	if err := os.Remove(p); err != nil {
+		if !os.IsNotExist(err) {
+			a.log.Warn("could not remove a leftover recovery.signal from the serving primary; clones taken from it copy the file", "path", p, "err", err)
+		}
+	} else {
+		a.log.Warn("removed a leftover recovery.signal from the serving primary: the restore that left it is over", "path", p)
+	}
+	a.dropStagedRestore("this node serves as primary")
 }
 
 // markRestoreAdopted expires the restore record's ELECTION claim while keeping the record

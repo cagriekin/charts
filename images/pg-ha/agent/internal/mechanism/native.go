@@ -540,8 +540,9 @@ const CloneLabel = "pg-ha-agent clone"
 // dropCopiedRecoverySignal removes a recovery.signal pg_basebackup or pg_rewind just copied from
 // its source (#406). A source that promoted out of a standby-mode restore keeps its
 // recovery.signal (PostgreSQL unlinks only standby.signal), and a copy of it is never a restore
-// of this node. Only here, right after the copy -- not in Follow, which also repoints a running
-// node that may be a restore still replaying toward its target, where the signal must stay.
+// of this node. Only around a copy (and before a rewind, see RejoinForceRewind) -- not in Follow,
+// which also repoints a running node that may be a restore still replaying toward its target,
+// where the signal must stay.
 func (n *Native) dropCopiedRecoverySignal() error {
 	if err := os.Remove(filepath.Join(n.DataDir, "recovery.signal")); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("native: remove copied recovery.signal: %w", err)
@@ -713,6 +714,14 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	// the namespace scan proves stale. The scan's keep conditions (any live postgres in
 	// the namespace) are unchanged here; the caller has already demoted this node.
 	if err := process.ClearStalePostmasterPid(n.DataDir); err != nil {
+		return fmt.Errorf("native: rewind: %w", err)
+	}
+	// A leftover recovery.signal goes before pg_rewind too (#406 review): its single-user crash
+	// recovery refuses standby.signal but honours recovery.signal, so a node that promoted out of
+	// a standby-mode restore would run targeted archive recovery to the stale target and end it
+	// on a new timeline, and the rewind would then diverge. A node being rewound onto the leader
+	// is never a restore in flight.
+	if err := n.dropCopiedRecoverySignal(); err != nil {
 		return fmt.Errorf("native: rewind: %w", err)
 	}
 	// standby.signal has to come OUT before pg_rewind runs, or the cheap rewind path is dead

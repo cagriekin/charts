@@ -172,6 +172,32 @@ func TestNativeCloneAndRewindDropCopiedRecoverySignal(t *testing.T) {
 	}
 }
 
+// #406 review: pg_rewind's single-user crash recovery honours recovery.signal, so a leftover one
+// must be gone before pg_rewind runs, not only after.
+func TestNativeRejoinForceRewindDropsRecoverySignalBeforeRewind(t *testing.T) {
+	fr := &fakeRunner{}
+	n, dataDir := newTestNative(t, fr)
+	sig := filepath.Join(dataDir, "recovery.signal")
+	if err := os.WriteFile(sig, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seen := false
+	fr.onCall = func(name string, _ []string) {
+		if strings.HasSuffix(name, "pg_rewind") {
+			seen = true
+			if _, err := os.Stat(sig); !os.IsNotExist(err) {
+				t.Errorf("recovery.signal present while pg_rewind runs, stat: %v", err)
+			}
+		}
+	}
+	if err := n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"}); err != nil {
+		t.Fatal(err)
+	}
+	if !seen {
+		t.Fatal("pg_rewind was not run")
+	}
+}
+
 func TestNativeCloneRequiresHost(t *testing.T) {
 	n, _ := newTestNative(t, &fakeRunner{})
 	if err := n.Clone(context.Background(), Conn{}); err == nil {
