@@ -569,11 +569,11 @@ func TestMoreAdvancedPeerGossipOnlyPeerDoesNotMaskReachableAheadPeer(t *testing.
 func TestEveryActionRendersItsOwnName(t *testing.T) {
 	want := []string{"NoOp", "Wait", "BootstrapInitdb", "BootstrapClone", "Promote",
 		"StayPrimary", "Follow", "DemoteFence", "RejoinForward", "ReleaseLease",
-		"StartLocal", "RestartLocal", "StartRecovery", "Switchover", "RecloneLocal"}
-	// RecloneLocal is the last declared action; anything added after it must extend the
+		"StartLocal", "RestartLocal", "StartRecovery", "Switchover"}
+	// Switchover is the last declared action; anything added after it must extend the
 	// table above and the one in String().
-	if int(RecloneLocal) != len(want)-1 {
-		t.Fatalf("RecloneLocal = %d but the name table holds %d entries: String() will panic on the new action", RecloneLocal, len(want))
+	if int(Switchover) != len(want)-1 {
+		t.Fatalf("Switchover = %d but the name table holds %d entries: String() will panic on the new action", Switchover, len(want))
 	}
 	seen := map[string]bool{}
 	for i, w := range want {
@@ -826,74 +826,31 @@ func TestDecideNoFailover(t *testing.T) {
 	}
 }
 
-// A standby whose history diverged on the SAME timeline number -- two nodes promoted from one
-// timeline at one LSN, so both wrote "timeline 3" -- cannot start: archive recovery restores the
-// primary's copy of a segment, finds no checkpoint record where the local control file points,
-// and the startup process PANICs. Nothing else catches it: newestPrimaryAbove sees no newer
-// timeline, StandbyStalled needs a RUNNING standby, and pg_rewind sees one timeline and reports
-// nothing to rewind. StartLocal on every tick was a crash loop with no exit. Observed live: a
-// standby restarted for two days with "could not locate a valid checkpoint record".
+// #404: a standby whose history diverged on the SAME timeline number cannot start: archive
+// recovery finds no checkpoint record where the local control file points and PANICs. Nothing
+// else converges it, so once its starts keep failing it is re-cloned from the lease holder --
+// ahead of the older-timeline rejoin, whose pg_rewind would find nothing to rewind.
 func TestDecideReclonesAStandbyThatKeepsFailingToStart(t *testing.T) {
-	o := Observation{
-		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 0, Lo: 0x5000000}, LSNOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 0, Lo: 0x9000000}, LSNOK: true}},
-		StandbyUnstartable: true,
-	}
-	d := Decide(o)
-	if d.Action != RecloneLocal || d.Target != "pg-0" {
-		t.Fatalf("got %v %q (%s), want RecloneLocal pg-0", d.Action, d.Target, d.Reason)
-	}
-}
-
-// #404 review: after a dual promotion the losing standby's control file can still read the OLD
-// timeline while the leader is on the new one, so it has a newer peer. Rejoining it rewinds
-// nothing and the start PANICs again; once its starts keep failing, the re-clone must win over
-// the older-timeline rejoin. With the re-clone spent, the rejoin runs as before.
-func TestDecideReclonesAnUnstartableStandbyAheadOfTheOlderTimelineRejoin(t *testing.T) {
-	o := Observation{
-		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Hi: 0, Lo: 0x5000000}, LSNOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 4, TimelineOK: true, LSN: pg.LSN{Hi: 0, Lo: 0x9000000}, LSNOK: true}},
-		StandbyUnstartable: true,
-		LocalWALTimeline:   4,
-	}
-	// #404 review: a newer-timeline peer gets one rejoin first; pg_rewind repairs a fork in
-	// seconds where a re-clone costs a base backup and the one attempt.
-	if d := Decide(o); d.Action != RejoinForward || d.Target != "pg-0" {
-		t.Fatalf("got %v %q (%s), want RejoinForward pg-0 before any re-clone", d.Action, d.Target, d.Reason)
-	}
-	o.UnstartableRejoinTried = true
-	if d := Decide(o); d.Action != RecloneLocal || d.Target != "pg-0" {
-		t.Fatalf("got %v %q (%s), want RecloneLocal pg-0 once the rejoin did not converge", d.Action, d.Target, d.Reason)
-	}
-	o.UnstartableRecloneSpent = true
-	if d := Decide(o); d.Action != RejoinForward {
-		t.Fatalf("got %v (%s), want RejoinForward once the re-clone is spent", d.Action, d.Reason)
-	}
-	o.UnstartableRecloneSpent, o.StandbyUnstartable = false, false
-	if d := Decide(o); d.Action != RejoinForward {
-		t.Fatalf("got %v (%s), want RejoinForward without repeated failed starts", d.Action, d.Reason)
+	for _, leaderTL := range []pg.Timeline{3, 4} {
+		o := Observation{
+			LeaderIdentity:     "pg-0",
+			Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
+			Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: leaderTL, TimelineOK: true}},
+			StandbyUnstartable: true,
+		}
+		if d := Decide(o); d.Action != RecloneLocal || d.Target != "pg-0" {
+			t.Fatalf("leader TL %d: got %v %q (%s), want RecloneLocal pg-0", leaderTL, d.Action, d.Target, d.Reason)
+		}
+		o.StandbyUnstartable = false
+		if d := Decide(o); d.Action == RecloneLocal {
+			t.Fatalf("leader TL %d: re-cloned without repeated failed starts (%s)", leaderTL, d.Reason)
+		}
 	}
 }
 
-// Without the repeated failure the ordinary start stands: one failed start is a crash, a restart,
-// a full disk -- not evidence that the data directory is beyond use.
-func TestDecideStartsAStoppedStandbyThatIsNotKnownUnstartable(t *testing.T) {
-	o := Observation{
-		LeaderIdentity: "pg-0",
-		Local:          LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
-		Peers:          []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
-	}
-	if d := Decide(o); d.Action != StartLocal {
-		t.Fatalf("got %v (%s), want StartLocal", d.Action, d.Reason)
-	}
-}
-
-// The re-clone runs once. A start that still fails on a fresh clone has a cause a re-clone cannot
-// fix (configuration, disk, the image), and each re-clone is a full base backup, so repeating it
-// would only load the primary and the network for nothing.
-func TestDecideDoesNotRecloneAgainOnceTheRecloneIsSpent(t *testing.T) {
+// #404: a copy kept by an earlier re-clone is the budget. While it is beside PGDATA, a fresh
+// clone that fails the same way starts again (and pages) rather than re-cloning in a loop.
+func TestDecideDoesNotRecloneWhileAKeptCopyExists(t *testing.T) {
 	o := Observation{
 		LeaderIdentity:          "pg-0",
 		Local:                   LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
@@ -901,153 +858,36 @@ func TestDecideDoesNotRecloneAgainOnceTheRecloneIsSpent(t *testing.T) {
 		StandbyUnstartable:      true,
 		UnstartableRecloneSpent: true,
 	}
-	if d := Decide(o); d.Action != StartLocal {
-		t.Fatalf("got %v (%s), want StartLocal (re-clone already spent)", d.Action, d.Reason)
+	if d := Decide(o); d.Action != StartLocal || !strings.Contains(d.Reason, "operator action needed") {
+		t.Fatalf("got %v (%s), want StartLocal naming operator action", d.Action, d.Reason)
 	}
 }
 
-// Clone only from the lease holder serving as primary, for the reason BootstrapClone gives: a
-// read-write node that is not the leader is an old primary about to be fenced.
-func TestDecideDoesNotRecloneFromANonLeaderPrimary(t *testing.T) {
-	o := Observation{
-		LeaderIdentity:     "pg-2",
-		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
-		StandbyUnstartable: true,
-	}
-	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned from %q, which does not hold the lease: %s", d.Target, d.Reason)
-	}
-}
-
-// #404 review: primary-state data is never re-cloned by this path, even behind the leader by its
-// checkpoint: WAL past that checkpoint can hold acknowledged commits the comparison cannot see,
-// and a successful re-clone deletes the only copy. Its failed starts page instead.
-func TestDecideNeverReclonesPrimaryStateData(t *testing.T) {
-	o := Observation{
-		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: false, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x5000000}, LSNOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
-		StandbyUnstartable: true,
-	}
-	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned primary-state data: %s", d.Reason)
-	}
-}
-
-// #404 review: an old primary's StartRecovery start writes "in archive recovery" to pg_control
-// once it finds its checkpoint, so a later PANIC in redo leaves it reading as standby-state.
-// The agent's record that the volume carried primary history keeps it out of RecloneLocal.
-func TestDecideNeverReclonesAVolumeWithPrimaryHistory(t *testing.T) {
-	o := Observation{
-		LeaderIdentity:       "pg-0",
-		Local:                LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x5000000}, LSNOK: true},
-		Peers:                []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
-		StandbyUnstartable:   true,
-		LocalStandbyUnproven: true,
-	}
-	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned a volume with primary history: %s", d.Reason)
-	}
-}
-
-// Primary-state data ahead of the leader may be the only copy of committed writes: never re-cloned
-// by this path, whatever its starts do.
-func TestDecideNeverReclonesPrimaryStateDataAheadOfTheLeader(t *testing.T) {
-	o := Observation{
-		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: false, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000001}, LSNOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
-		StandbyUnstartable: true,
-	}
-	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned primary-state data ahead of the leader: %s", d.Reason)
-	}
-}
-
-// An ex-primary started read-only by StartRecovery on a NEWER timeline than the leader reads
-// InRecovery once archive recovery began. Re-cloning it would delete history no other node has.
-func TestDecideDoesNotRecloneDataOnANewerTimelineThanTheLeader(t *testing.T) {
-	o := Observation{
-		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 4, TimelineOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
-		StandbyUnstartable: true,
-	}
-	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned TL4 data from a TL3 leader: %s", d.Reason)
-	}
-}
-
-// An unknown local timeline cannot prove the leader is not behind: no re-clone.
-func TestDecideDoesNotRecloneWhenTheLocalTimelineIsUnknown(t *testing.T) {
-	o := Observation{
-		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
-		StandbyUnstartable: true,
-	}
-	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned with an unknown local timeline: %s", d.Reason)
-	}
-}
-
-// The control file can still read the old checkpoint timeline after a promotion; a newer
-// timeline in the local pg_wal blocks the re-clone just the same.
-func TestDecideDoesNotRecloneWhenLocalWALIsOnANewerTimeline(t *testing.T) {
-	o := Observation{
-		LeaderIdentity:     "pg-0",
-		Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
-		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
-		StandbyUnstartable: true,
-		LocalWALTimeline:   4,
-	}
-	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned with TL4 WAL locally and a TL3 leader: %s", d.Reason)
-	}
-}
-
-// #404 review: the re-clone deletes the old copy once the clone succeeds, so it must never
-// discard history the leader does not have. Each case starts from a re-cloneable observation and
-// changes one fact.
-func TestDecideDoesNotRecloneHistoryTheLeaderLacks(t *testing.T) {
+// #404: primary-state data is never re-cloned automatically (its WAL past the checkpoint can hold
+// commits acknowledged to clients), and nothing is cloned from a primary that does not hold the
+// lease (an old primary about to be fenced) or with no reachable holder.
+func TestDecideNeverReclonesPrimaryStateDataOrFromANonHolder(t *testing.T) {
 	base := func() Observation {
 		return Observation{
 			LeaderIdentity:     "pg-0",
-			Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x5000000}, LSNOK: true},
-			Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
+			Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
+			Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
 			StandbyUnstartable: true,
 		}
 	}
-	if d := Decide(base()); d.Action != RecloneLocal {
-		t.Fatalf("base: got %v (%s), want RecloneLocal", d.Action, d.Reason)
-	}
-	cases := map[string]func(*Observation){
-		// An ex-primary with WAL the leader never received, on the same timeline.
-		"local checkpoint ahead of the leader": func(o *Observation) { o.Local.LSN = pg.LSN{Lo: 0xA000000} },
-		"local LSN unknown":                    func(o *Observation) { o.Local.LSNOK = false },
-		"leader LSN unknown":                   func(o *Observation) { o.Peers[0].LSNOK = false },
-		// A fresh PITR restore is the history the operator asked for (#288).
-		"local restored after the leader": func(o *Observation) {
-			o.Local.RestoredAt = "2026-12-04T10:00:00Z"
-			o.Peers[0].RestoredAt = "2026-12-01T10:00:00Z"
-		},
-		"local restored, leader never": func(o *Observation) { o.Local.RestoredAt = "2026-12-04T10:00:00Z" },
-	}
-	for name, mutate := range cases {
-		t.Run(name, func(t *testing.T) {
-			o := base()
-			mutate(&o)
-			if d := Decide(o); d.Action == RecloneLocal {
-				t.Fatalf("re-cloned: %s", d.Reason)
-			}
-		})
-	}
-	// Equal positions, and a leader restored at the same time as this volume, still re-clone.
 	o := base()
-	o.Local.LSN = o.Peers[0].LSN
-	o.Local.RestoredAt, o.Peers[0].RestoredAt = "2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z"
-	if d := Decide(o); d.Action != RecloneLocal {
-		t.Fatalf("equal LSN and restore: got %v (%s), want RecloneLocal", d.Action, d.Reason)
+	o.Local.InRecovery = false
+	if d := Decide(o); d.Action == RecloneLocal {
+		t.Fatalf("re-cloned primary-state data (%s)", d.Reason)
+	}
+	o = base()
+	o.LeaderIdentity = "pg-2"
+	if d := Decide(o); d.Action == RecloneLocal {
+		t.Fatalf("re-cloned from a primary that does not hold the lease (%s)", d.Reason)
+	}
+	o = base()
+	o.Peers[0].Reachable = false
+	if d := Decide(o); d.Action == RecloneLocal {
+		t.Fatalf("re-cloned with no reachable holder (%s)", d.Reason)
 	}
 }

@@ -74,10 +74,10 @@ spec:
           annotations:
             summary: "pg-ha-agent fencing repeatedly ({{ include "pg.fullname" . }})"
             description: "More than 2 fences in 15m suggests instability (intermittent apiserver/node slowness or a flapping primary)."
-        {{- /* #404: a node whose starts in recovery keep PANICking on its data is re-cloned once
-               automatically. If the fresh copy fails the same way the cause is not the data
-               directory, the agent escalates no further and keeps retrying the start, and the
-               cluster runs a replica short. The gauge is the only signal. */}}
+        {{- /* #404: a standby whose starts in recovery keep PANICking on its data is re-cloned
+               once automatically, keeping the old copy beside PGDATA. Past that (a kept copy
+               still there, primary-state data, a failed re-clone) the agent keeps retrying the
+               start and the cluster runs a replica short. The gauge is the only signal. */}}
         - alert: PGHAStandbyUnstartable
           expr: max by (pod) (pg_ha_agent_standby_unstartable{ {{ $m }} }) > 0
           for: 5m
@@ -85,7 +85,7 @@ spec:
             severity: warning
           annotations:
             summary: "pg-ha node {{ "{{" }} $labels.pod {{ "}}" }} keeps failing to start in recovery and is not being re-cloned ({{ include "pg.fullname" . }})"
-            description: "A node's starts in recovery keep failing on its data (a PANIC such as 'could not locate a valid checkpoint record') and no automatic re-clone (#404) is running: its one re-clone is spent, or the agent refused one because the data may hold history the leader lacks (an old primary's data, a checkpoint ahead of the leader, a restore newer than the leader's), no leader is reachable, or the attempt could not be recorded. The agent's log says which. Before deleting anything, confirm the leader has everything this volume holds: an old primary's WAL past its last checkpoint can hold commits acknowledged to clients. Then re-clone it by hand (delete its PVC and pod), or fix the cause and the node recovers on its next start."
+            description: "A node's starts in recovery keep failing on its data (a PANIC such as 'could not locate a valid checkpoint record') and no automatic re-clone (#404) is running: it is primary-state data (never re-cloned automatically), a copy kept by an earlier re-clone is still beside PGDATA, a re-clone failed, or no leader is reachable. The agent's log says which. Before deleting anything, confirm the leader has everything this volume holds, including any kept <PGDATA>.unstartable-* copy: an old primary's WAL past its last checkpoint can hold commits acknowledged to clients. Then remove the kept copy, or re-clone by hand (delete its PVC and pod), or fix the cause and the node recovers on its next start."
         {{- /* #273: the lag gate refused an automatic promotion. The counter advances once per
                refusal (each lease acquisition a lagging standby ends by releasing) and stops
                when a candidate within the limit promotes, the primary returns, or an operator

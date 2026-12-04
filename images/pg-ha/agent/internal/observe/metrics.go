@@ -47,9 +47,8 @@ type Metrics struct {
 	// on it, and a lease-holding standby briefly waits before promoting past it.
 	localSaturated atomic.Int64
 	peersSaturated atomic.Int64
-	// standbyUnstartable is 1 while starts in recovery keep failing on the data and no re-clone
-	// (#404) started: spent, refused (data not proven a standby, history ahead of the leader, a newer
-	// restore, no reachable leader, unreadable pg_wal, an unwritable marker), or paused.
+	// standbyUnstartable is 1 while starts in recovery keep failing on the data and nothing
+	// automatic is converging the node (#404).
 	standbyUnstartable atomic.Int64
 	// Control API (#276). Counted here so the control plane is observable from the
 	// SAME read-only surface Prometheus already scrapes -- a denied or failing control
@@ -326,7 +325,7 @@ func (m *Metrics) write(w io.Writer) {
 		{"pg_ha_agent_marker_tamper_suspected_total", "Ticks on which the primary marker looked forged or corrupt (implausible/unparseable highwater); a non-zero rate means automatic promotion may be frozen.", "counter", m.markerTamper.Load()},
 		{"pg_ha_agent_tls_inactive", "1 while postgresql.tls.enabled is set and the running postmaster reports `ssl = off` -- clients are being served in plaintext. Always 0 when TLS was never requested.", "gauge", m.tlsInactive.Load()},
 		{"pg_ha_agent_local_saturated", "1 while the local postgres refuses the agent's connections with too_many_connections (max_connections exhausted). The node is alive but the agent cannot observe it; self-health step-down is suppressed for up to ha.agent.saturationGrace from the start of the episode.", "gauge", m.localSaturated.Load()},
-		{"pg_ha_agent_standby_unstartable", "1 while this node's starts in recovery keep failing on its data (a PANIC on unusable data) and no automatic re-clone (#404) is running: the one re-clone is spent, or it was refused because the data may hold history the leader lacks (data not yet proven a standby of the cluster history, a checkpoint ahead of the leader, a newer restore), no leader is reachable, the agent is paused, or the attempt could not be recorded. It drops to 0 once the node serves again. The agent keeps retrying the start; operator action is needed.", "gauge", m.standbyUnstartable.Load()},
+		{"pg_ha_agent_standby_unstartable", "1 while this node's starts in recovery keep failing on its data (a recovery PANIC) and no automatic re-clone (#404) is running: primary-state data (never re-cloned automatically), a copy kept by an earlier re-clone still beside PGDATA, no reachable lease holder, a re-clone that failed, or the agent is paused. It drops to 0 while the node serves or a re-clone runs. The agent keeps retrying the start; operator action is needed.", "gauge", m.standbyUnstartable.Load()},
 		{"pg_ha_agent_peers_saturated", "Peers currently refusing this agent's connections with too_many_connections (max_connections exhausted).", "gauge", m.peersSaturated.Load()},
 		{"pg_ha_agent_control_requests_total", "Authenticated control-API requests.", "counter", m.controlRequests.Load()},
 		{"pg_ha_agent_control_rejected_total", "Control-API requests refused by authentication or authorization.", "counter", m.controlRejected.Load()},

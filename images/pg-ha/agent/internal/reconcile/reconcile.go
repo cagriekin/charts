@@ -34,7 +34,7 @@ const (
 	RestartLocal           // stuck single-node primary: force-restart postgres in place (no peer to fail over to)
 	StartRecovery          // non-holder primary-state data: start READ-ONLY (standby.signal) so its true position is observable
 	Switchover             // operator-requested handoff: a caught-up target standby exists; clear the request + step down so it promotes
-	RecloneLocal           // standby-state data that keeps failing to start: re-clone from Target, preserving the old copy
+	RecloneLocal           // standby-state data that keeps failing to start: re-clone from Target, keeping the old copy beside PGDATA (#404)
 )
 
 func (a Action) String() string {
@@ -181,40 +181,19 @@ type Observation struct {
 	// absent walreceiver is what separates "lagging, will converge" from "stalled, cannot".
 	// The agent requires it to persist so a routine reconnect blip does not trip it.
 	StandbyStalled bool
-	// StandbyUnstartable is set by the agent (stateful, like StandbyStalled) when standby-state
-	// data has been started repeatedly and each start failed with a recovery-specific error before
-	// it had served for the agent's proof window.
-	//
-	// It catches a standby whose history diverged on the SAME timeline number: two nodes promoted
-	// from one timeline at one LSN, so both wrote the same next timeline. Archive recovery then
-	// restores the primary's copy of a segment, finds no checkpoint record where the local control
-	// file points, and the startup process PANICs. Nothing else sees it: there is no newer-timeline
-	// peer, StandbyStalled needs a running standby, and pg_rewind compares timelines and reports
-	// nothing to rewind. Only a re-clone converges.
+	// StandbyUnstartable is set by the agent (stateful, like StandbyStalled) when the local data
+	// has been started in recovery repeatedly and every start died on a recovery-specific PANIC
+	// before it served (#404). It catches a standby whose history diverged on the SAME timeline
+	// number: two nodes promoted from one timeline at one LSN, so both wrote the same next
+	// timeline, and archive recovery finds no checkpoint record where the local control file
+	// points. Nothing else sees it: there is no newer-timeline peer, StandbyStalled needs a
+	// running standby, and pg_rewind compares timelines and reports nothing to rewind.
 	StandbyUnstartable bool
-	// UnstartableRecloneSpent: this volume was already re-cloned for StandbyUnstartable and the
-	// node has not served since. A start that fails on a fresh clone has a cause a re-clone cannot
-	// fix, and every re-clone is a full base backup (a failed one also leaves a .diverged.<ts> copy
-	// on the PVC), so the re-clone runs once.
+	// UnstartableRecloneSpent: a copy kept by an earlier automatic re-clone is still beside
+	// PGDATA (or that could not be checked). The re-clone keeps the old data rather than deleting
+	// it, so one kept copy is the budget: another waits until an operator has looked at it and
+	// removed it, and a fresh clone that fails the same way pages instead of re-cloning in a loop.
 	UnstartableRecloneSpent bool
-	// UnstartableRejoinTried: a rejoin already ran while StandbyUnstartable held, so a newer-
-	// timeline peer no longer defers the re-clone (#404 review).
-	UnstartableRejoinTried bool
-	// LocalStandbyUnproven: this volume has no proof that its data is a standby of the cluster's
-	// history: the agent records that proof only for a completed clone from the lease holder, and
-	// drops it whenever the data is replaced, started read-only as primary-state data, rejoined or
-	// rewound onto a non-holder, or promoted (#404 review). Serving and streaming never prove it.
-	// An old primary's control file can read "in archive recovery" once such a start found its
-	// checkpoint, so InRecovery alone does not tell it from a standby; RecloneLocal refuses it.
-	// Unproven is the default, so a volume cloned or demoted by an earlier agent version is never
-	// re-cloned automatically.
-	LocalStandbyUnproven bool
-	// LocalWALTimeline is the highest timeline named by a file in the local pg_wal (a .history
-	// file or a segment), read only for a stopped standby the agent flags StandbyUnstartable. The
-	// control file's checkpoint timeline lags a promotion until the post-promotion checkpoint
-	// completes, but the promotion writes its .history file at once, so this is the floor of
-	// what the data directory may hold.
-	LocalWALTimeline pg.Timeline
 	// PeersPending is set by the agent only during the cold-boot window (shortly
 	// after agent start) while some peer is not yet SQL-reachable. The holder waits
 	// rather than promoting/resuming, so the most-advanced election runs against
@@ -574,32 +553,19 @@ func Decide(o Observation) Decision {
 		return d(Wait, "", "empty data, no reachable primary to clone from yet; wait (never initdb as a non-holder)")
 
 	default: // has data, not running
-		// Ahead of the older-timeline rejoin (#404 review). Data that diverged on the same timeline
-		// number can still read an OLDER checkpoint timeline than the leader (the control file
-		// lags its own promotion), so it lands in RejoinForward; pg_rewind finds nothing to rewind,
-		// succeeds, and the start PANICs again -- every tick, forever, since a successful rewind
-		// also clears the rewind-failure escalation. Repeated failed starts are the evidence that
-		// rejoining does not converge. Once the re-clone is spent, the older-timeline rejoin runs
-		// as before.
+		// Ahead of the older-timeline rejoin (#404): data that diverged on the same timeline number
+		// can still read an older checkpoint timeline than the leader (the control file lags its
+		// own promotion), so it would land in RejoinForward, where pg_rewind finds nothing to
+		// rewind, succeeds, and the start PANICs again on every tick.
 		//
+		// Standby-state data only: an old primary's control file still reads "shut down" after a
+		// failed StartRecovery, and its WAL past the checkpoint can hold commits acknowledged to
+		// clients, so it is never re-cloned automatically; its failed starts are counted and page.
 		// The lease holder only, for BootstrapClone's reason: a read-write node that is not the
-		// leader is an old primary about to be fenced. And only when nothing local is ahead of
-		// the leader (recloneKeepsNoNewerHistory), because a successful re-clone deletes the old
-		// copy.
-		//
-		// Standby-state data only (#404 review). An old primary that diverged on the same
-		// timeline also PANICs in its StartRecovery starts, but its WAL past the last checkpoint
-		// can hold commits acknowledged to clients, which the checkpoint comparison cannot see,
-		// and a successful re-clone deletes the only copy. Those starts are still counted, so
-		// pg_ha_agent_standby_unstartable pages and an operator decides.
-		//
-		// A newer-timeline peer gets one rejoin first (#404 review): a standby past the new
-		// timeline's fork point also fails its starts, and pg_rewind repairs that in seconds where
-		// a re-clone costs a base backup and the one attempt. The rejoin keeps the count, so if it
-		// does not converge the next unstartable verdict re-clones.
-		if o.StandbyUnstartable && o.Local.InRecovery && !o.LocalStandbyUnproven && !o.UnstartableRecloneSpent && (newer == nil || o.UnstartableRejoinTried) {
-			if p := primaryNamed(o, o.LeaderIdentity); p != nil && recloneKeepsNoNewerHistory(o, p) {
-				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline); re-clone from the lease holder (the old copy is kept only if the clone fails)")
+		// leader is an old primary about to be fenced.
+		if o.StandbyUnstartable && o.Local.InRecovery && !o.UnstartableRecloneSpent {
+			if p := primaryNamed(o, o.LeaderIdentity); p != nil {
+				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline); re-clone from the lease holder, keeping the old copy beside PGDATA")
 			}
 		}
 		if newer != nil {
@@ -629,8 +595,8 @@ func Decide(o Observation) Decision {
 			}
 			return d(Wait, "", "stopped primary-state data, no leader yet; wait to acquire the lease (with no holder there is no election to be observable for, and starting read-only would only delay resuming read-write)")
 		}
-		if o.StandbyUnstartable && o.UnstartableRecloneSpent {
-			return d(StartLocal, "", "standby-state data keeps failing to start and was already re-cloned once for it; starting again -- the cause is not the data directory, operator action needed")
+		if o.StandbyUnstartable {
+			return d(StartLocal, "", "standby-state data keeps failing to start and is not being re-cloned (a kept copy from an earlier re-clone is still beside PGDATA, or no leader is reachable); starting again -- operator action needed")
 		}
 		return d(StartLocal, "", "standby-state data, stopped: start as a standby")
 	}
@@ -812,31 +778,6 @@ func primaryNamed(o Observation, name string) *PeerState {
 // RFC3339 timestamps or "", so lexical order is chronological and "" is oldest -- a node that
 // was never restored is never newer than one that was.
 func restoredAfter(a, b string) bool { return a != "" && a > b }
-
-// recloneKeepsNoNewerHistory reports whether re-cloning the local data from leader p can only
-// discard history the leader already supersedes (#404 review). Every position must be known,
-// and none may be ahead of the leader:
-//   - the control-file timeline and the highest timeline in local pg_wal are at or below the
-//     leader's;
-//   - on the leader's timeline, the local checkpoint LSN is at or below the leader's LSN. For
-//     stopped data this is the pg_controldata checkpoint, not the end of local WAL, so it keeps
-//     a node whose last CHECKPOINT is ahead but not one with only WAL past its checkpoint. That
-//     WAL tail is not protected here: on the same timeline as the leader it is a diverged
-//     history (#404 shape), which a rewind onto the leader would discard just the same;
-//   - this volume was not restored more recently than the leader's (#288): a fresh PITR restore
-//     is the history the operator asked for, whatever the positions say.
-func recloneKeepsNoNewerHistory(o Observation, p *PeerState) bool {
-	if !o.Local.TimelineOK || !p.TimelineOK || !o.Local.LSNOK || !p.LSNOK {
-		return false
-	}
-	if o.Local.Timeline > p.Timeline || o.LocalWALTimeline > p.Timeline {
-		return false
-	}
-	if o.Local.Timeline == p.Timeline && o.Local.LSN.Greater(p.LSN) {
-		return false
-	}
-	return !restoredAfter(o.Local.RestoredAt, p.RestoredAt)
-}
 
 // moreAdvancedPeer returns the name of the peer strictly ahead of the local node
 // (higher timeline, or same timeline + higher LSN), or "", and whether that peer is

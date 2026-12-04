@@ -7,19 +7,16 @@
 - **A standby whose starts keep failing on its data is re-cloned once (#404).** Data that
   diverged on the same timeline number (two nodes promoted from one timeline) cannot start:
   recovery PANICs with `could not locate a valid checkpoint record`, and pg_rewind finds nothing
-  to rewind, so the node crash-looped forever. After three starts in recovery fail with a
-  recovery-specific message in the postmaster's stderr, and only when nothing local is ahead of
-  the lease holder, the agent re-clones a standby from the holder (the old copy is kept if the
-  clone fails). An old primary's data is never re-cloned automatically, since its WAL past the
-  last checkpoint can hold acknowledged commits: only data proven to be a standby (a completed
-  clone from the lease holder by this agent version) is eligible. A volume cloned or demoted by an
-  earlier agent version is never re-cloned automatically; it pages instead. A
-  pg_rewind-repairable fork gets one rejoin first. A
-  bad setting, an OOM kill, a full or failing volume, or a start while the agent is paused never
-  counts. The count and the one-shot record live on the volume. Whenever such a node is not
-  being re-cloned (the re-clone is spent or was refused), the agent sets
-  `pg_ha_agent_standby_unstartable`, which the new `PGHAStandbyUnstartable` rule pages on. Needs
-  a pg-ha image with the fix.
+  to rewind, so the node crash-looped forever. After three starts in recovery die with a
+  recovery-specific PANIC in the postmaster's stderr, the agent moves the standby's data
+  directory aside to `<PGDATA>.unstartable-<timestamp>` and re-clones from the lease holder. The
+  old copy is **kept**, whether or not the clone succeeds: it may hold WAL the leader never had,
+  so check it and remove it by hand. It needs free space for a second copy on the volume, and
+  while it exists no further automatic re-clone runs. Primary-state data is never re-cloned
+  automatically. A bad setting, an OOM kill, a full or failing volume, or a start while the agent
+  is paused never counts. Whenever such a node keeps failing and is not being re-cloned, the
+  agent sets `pg_ha_agent_standby_unstartable`, which the new `PGHAStandbyUnstartable` rule pages
+  on. Needs a pg-ha image with the fix.
 
 ## 2.9.0 - 2026-11-29
 

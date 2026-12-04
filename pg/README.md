@@ -1490,11 +1490,14 @@ ha:
 
 `PGHAStandbyUnstartable` (warning, 5m) fires when a node's starts in recovery keep failing on its
 data (a PANIC such as `could not locate a valid checkpoint record`) and no automatic re-clone (#404)
-is running: the one re-clone is spent, or the agent refused it because the data may hold history
-the leader lacks (an old primary's data, a checkpoint ahead of the leader, a restore newer than the
-leader's), no leader is reachable, or the attempt could not be recorded. The agent's log says
-which. Before deleting the PVC to re-clone by hand, confirm the leader has everything the volume
-holds: an old primary's WAL past its last checkpoint can hold commits acknowledged to clients.
+is running. The agent re-clones such a standby once from the lease holder, moving the old data
+directory aside to `<PGDATA>.unstartable-<timestamp>` on the same volume and keeping it; while that
+copy exists no further automatic re-clone runs, and primary-state data is never re-cloned
+automatically. So the rule fires for an old primary's data, a fresh clone that fails the same
+way, a re-clone that failed (for example for lack of space for the second copy), or no reachable
+lease holder. The agent's log says which. Before deleting anything, confirm the leader has
+everything the volume holds: an old primary's WAL past its last checkpoint, or the kept copy, can
+hold commits acknowledged to clients. Remove the kept copy once checked.
 Fed by `pg_ha_agent_standby_unstartable`.
 
 The bundled `PrometheusRule` covers leadership/fencing health only; row-level **replication lag** alerts come from the PostgreSQL exporter (`prometheusExporter.enabled`).

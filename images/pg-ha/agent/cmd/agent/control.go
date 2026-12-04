@@ -135,7 +135,7 @@ func (a *agent) runIntent(parent context.Context, req intentRequest) error {
 		if err := a.assertRestartRecoverySignal(parent); err != nil {
 			return err
 		}
-		// A start in recovery counts toward the #404 re-clone like any other (#404 review).
+		// A start in recovery counts toward the #404 re-clone like any other.
 		start := a.startPostgres
 		if process.HasRecoverySignal(a.cfg.PGDATA) {
 			start = a.startStandby
@@ -242,7 +242,6 @@ func (a *agent) runIntent(parent context.Context, req intentRequest) error {
 			return err
 		}
 		a.dropRestoreRecord("the data directory was discarded for a rebuild")
-		a.dropStandbyProof("the data directory was discarded for a rebuild")
 		a.log.Warn("control: discarded the data directory; the reconcile loop will re-clone from the lease holder",
 			"pgdata", a.cfg.PGDATA)
 		return nil
@@ -299,14 +298,6 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 	if _, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "recovery.signal")); serr == nil {
 		a.log.Warn("control restart: recovery.signal is present, so this data directory came from a restore -- adding standby.signal makes PostgreSQL take STANDBY mode and the restore's recovery target will NOT promote. Restart on the pod that holds the leader lease if you meant to bring the restored data up read-write",
 			"node", a.cfg.PodName, "pgdata", a.cfg.PGDATA)
-	}
-	// Primary-state (or unknown) data started read-only is the StartRecovery shape: revoke its
-	// standby proof first, or a fenced ex-primary restarted here would keep a pre-promotion proof
-	// and become eligible for the automatic re-clone (#404 review).
-	if err != nil || !cd.InRecovery {
-		if rerr := a.revokeStandbyProof(); rerr != nil {
-			return fmt.Errorf("control restart: %w", rerr)
-		}
 	}
 	if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 		return fmt.Errorf("control restart: assert standby.signal before starting: %w", err)

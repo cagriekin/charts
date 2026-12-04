@@ -673,10 +673,10 @@ func validSlotName(name string) error {
 // failing when the segment has already been recycled locally.
 func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error) {
 	if n.DataDir == "" {
-		return fmt.Errorf("%w: native: DataDir not set", ErrRewindNotRun)
+		return fmt.Errorf("native: DataDir not set")
 	}
 	if target.Host == "" {
-		return fmt.Errorf("%w: native: rewind needs target.Host", ErrRewindNotRun)
+		return fmt.Errorf("native: rewind needs target.Host")
 	}
 	// A provably stale postmaster.pid has to go BEFORE pg_rewind for the same reason
 	// ChildPostmaster.Start clears one (#346): pg_rewind finishes this node's crash
@@ -688,7 +688,7 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	// the namespace scan proves stale. The scan's keep conditions (any live postgres in
 	// the namespace) are unchanged here; the caller has already demoted this node.
 	if err := process.ClearStalePostmasterPid(n.DataDir); err != nil {
-		return fmt.Errorf("%w: native: rewind: %w", ErrRewindNotRun, err)
+		return fmt.Errorf("native: rewind: %w", err)
 	}
 	// standby.signal has to come OUT before pg_rewind runs, or the cheap rewind path is dead
 	// for every standby-originated rejoin (#298 review).
@@ -713,7 +713,7 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	hadSignal := false
 	if _, serr := os.Stat(sig); serr == nil {
 		if err := os.Remove(sig); err != nil {
-			return fmt.Errorf("%w: native: rewind: could not move standby.signal aside for pg_rewind's crash-recovery step: %w", ErrRewindNotRun, err)
+			return fmt.Errorf("native: rewind: could not move standby.signal aside for pg_rewind's crash-recovery step: %w", err)
 		}
 		hadSignal = true
 	}

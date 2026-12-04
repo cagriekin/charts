@@ -50,12 +50,6 @@ var ErrRewindDiverged = errors.New("mechanism: rewind diverged, reclone required
 // directory is exactly what resolves those.
 var ErrRewindUnreachable = errors.New("mechanism: rewind target unreachable, retry")
 
-// ErrRewindNotRun is returned by RejoinForceRewind when it failed before pg_rewind was invoked:
-// missing inputs, a postmaster.pid it could not clear, or standby.signal it could not move aside.
-// Nothing about the local history was examined, so the caller must not treat the attempt as
-// evidence that rewinding does not converge (#404 review).
-var ErrRewindNotRun = errors.New("mechanism: rewind did not run")
-
 // Conn is how to reach a peer PostgreSQL node for clone/follow/rejoin: the address parts a
 // mechanism needs to write primary_conninfo or point a pg_basebackup at an upstream.
 //
