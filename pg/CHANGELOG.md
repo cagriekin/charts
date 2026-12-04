@@ -28,19 +28,22 @@
   its target is removed; create `pg-ha-staged-restore` before its first start to keep it. A clone
   or rewind drops the claim. A `recovery.signal` left behind by a restore that promoted in
   standby mode is removed just before the agent promotes the node, and any node seen running out
-  of recovery drops it and the marker and resets the target with `ALTER SYSTEM RESET` (not while
-  the agent is paused), so a restart cannot re-enter the old target and copies taken from the
+  of recovery drops it and the marker and resets the target with `ALTER SYSTEM RESET` (also while
+  the agent is paused: none of it changes the running server), so a restart cannot re-enter the old target and copies taken from the
   primary, under any label, no longer inherit either; a rewind killed mid-way puts back the
   `recovery.signal` it moved aside.
   A `recovery.signal` with no stop target on primary data with no label and no restore record is
-  treated as such a leftover too. No file is edited while PostgreSQL is running, so a standby
+  treated as such a leftover too, once `postgres -C` shows no stop target in the effective
+  configuration; a target set in `postgresql.conf` or an included file refuses the start instead.
+  The pre-promote removal follows the signal files present when the agent last started
+  PostgreSQL, not the files on disk at promote time. No file is edited while PostgreSQL is running, so a standby
   already running with an inherited target keeps it until its next start.
   **Upgrade note:** a primary that already carries the leftover of a restore promoted in standby
   mode (`recovery.signal` and a stop target, no restore record) is refused on its first start with
   the new image, with the fix in the log; remove `recovery.signal` from it before the rollout. A start refused over these files is retried by the
   agent's reconcile loop with the same message instead of crash-looping the container. Each
   removal is logged. `restore_command` stays; `recovery_target_timeline` is removed with the
-  rest. Targets set in `postgresql.conf` or `conf.d` are not touched. Takes effect with the pg-ha
+  rest. Targets set in `postgresql.conf` or `conf.d` are never edited. Takes effect with the pg-ha
   image that carries the fix; `ha.image.tag` moves to it in the image release.
 
 ## 2.9.0 - 2026-11-29

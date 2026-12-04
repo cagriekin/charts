@@ -50,6 +50,24 @@ func fakeControlDataTL(t *testing.T, a *agent, state string, tl int) {
 	a.pgControlDataBin = bin
 }
 
+// fakePostgresC installs a postgres binary whose -C answers value for setting and "" for every
+// other one; fail makes every call exit non-zero.
+func fakePostgresC(t *testing.T, a *agent, setting, value string, fail bool) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\n"
+	if fail {
+		script += "exit 1\n"
+	} else {
+		script += "for x in \"$@\"; do last=\"$x\"; done\n" +
+			"if [ \"$last\" = \"" + setting + "\" ]; then echo \"" + value + "\"; else echo; fi\n"
+	}
+	if err := os.WriteFile(filepath.Join(dir, "postgres"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a.pgBindir = dir
+}
+
 func exists(t *testing.T, a *agent, name string) bool {
 	t.Helper()
 	_, err := os.Stat(filepath.Join(a.cfg.PGDATA, name))
@@ -246,6 +264,7 @@ func TestPrimaryStateRecoverySignalWithoutTargetIsALeftover(t *testing.T) {
 		t.Fatal(err)
 	}
 	fakeControlData(t, a, "shut down")
+	fakePostgresC(t, a, "", "", false)
 	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
 		t.Fatalf("act: %v", err)
@@ -254,6 +273,34 @@ func TestPrimaryStateRecoverySignalWithoutTargetIsALeftover(t *testing.T) {
 	// promoted in standby mode; kept, every restart would re-enter archive recovery.
 	if !pm.started || exists(t, a, "recovery.signal") {
 		t.Fatal("recovery.signal without a target or a claim on primary data must go")
+	}
+}
+
+// #406 review: a cold-copy restore may set its target in postgresql.conf or an included file,
+// which the agent does not edit. recovery.signal with no auto.conf target goes only when the
+// effective configuration proves no stop target is set; otherwise, or when it cannot be read, the
+// start is refused and the files stay.
+func TestStopLessSignalRefusedWhenTargetIsSetElsewhereOrUnreadable(t *testing.T) {
+	for name, fail := range map[string]bool{"target in postgresql.conf": false, "postgres -C fails": true} {
+		t.Run(name, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{leader: true})
+			if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte("restore_command = 'x'\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "recovery.signal"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			fakeControlData(t, a, "shut down")
+			fakePostgresC(t, a, "recovery_target_time", "2026-12-04 09:34:25+00", fail)
+			err := a.clearStaleRecoveryTargets(context.Background())
+			if !errors.Is(err, errRecoveryFilesUnresolved) {
+				t.Fatalf("want a refused start, got %v", err)
+			}
+			if !exists(t, a, "recovery.signal") {
+				t.Fatal("recovery.signal must stay until the operator resolves it")
+			}
+		})
 	}
 }
 
@@ -757,6 +804,7 @@ func TestPromoteDropsStandbyModeRecoverySignalFirst(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			a.standbyModeAtStart.Store(standby)
 			_ = a.act(context.Background(), reconcile.Decision{Action: reconcile.Promote},
 				reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: true}})
 			if !m.promoteInvoked {
@@ -854,14 +902,59 @@ func (e *sqlSpyExec) Run(_ context.Context, _ []string, _ string, args ...string
 }
 
 // #406 review: maintenance mode means the operator owns the server; the target is left for them.
-func TestPausedServerKeepsRecoveryTargetUntilResumed(t *testing.T) {
+// #406 review: a server out of recovery has finished its restore whether or not the agent is
+// paused, and none of the cleanup changes the running server. Gated on pause, a restore promoted
+// during maintenance kept its staged marker through a demote (and replayed to the old target
+// again), and a re-seed taken from it copied the target.
+func TestPausedServerStillDropsFinishedRestoreLeftovers(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{running: true}, &fakeDCS{leader: true})
 	ex := &sqlSpyExec{}
 	a.prober = execProber(ex)
 	writePGDATAFiles(t, a, "recovery.signal")
-	a.dropRestoreLeftoversIfOutOfRecovery(context.Background(), reconcile.Observation{Paused: true, HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}})
-	if len(ex.sql) != 0 || !exists(t, a, "recovery.signal") {
-		t.Fatalf("a paused server must not be altered, sql = %v", ex.sql)
+	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("timeline=3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.dropRestoreLeftoversIfOutOfRecovery(context.Background(), reconcile.Observation{Paused: true, MarkerUnreadable: true, Local: reconcile.LocalState{HasData: true, Running: true}})
+	if len(ex.sql) == 0 || exists(t, a, "recovery.signal") {
+		t.Fatalf("a paused server out of recovery must still drop the leftovers, sql = %v", ex.sql)
+	}
+	if _, err := os.Stat(a.cfg.StagedRestorePath()); !os.IsNotExist(err) {
+		t.Fatalf("staged-restore marker must go, stat err = %v", err)
+	}
+}
+
+// #406 review: Follow writes standby.signal under a running archive-mode recovery without a
+// restart. The pre-promote drop must follow the mode the postmaster started in, or PostgreSQL's
+// own unlink of recovery.signal at the end of archive recovery fails FATAL mid-promotion.
+func TestStartRecordsRecoveryModeForPromote(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{leader: true})
+	if err := a.startPostgres(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if a.standbyModeAtStart.Load() {
+		t.Fatal("started without standby.signal: archive mode")
+	}
+	// Follow's standby.signal on the running node does not change the recorded mode.
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "standby.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "recovery.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.dropStandbyModeRecoverySignalBeforePromote()
+	if !exists(t, a, "recovery.signal") {
+		t.Fatal("an archive-mode recovery's recovery.signal must stay for PostgreSQL to unlink")
+	}
+	pm.running = false
+	if err := os.Remove(filepath.Join(a.cfg.PGDATA, "recovery.signal")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.startPostgres(context.Background()); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if !a.standbyModeAtStart.Load() {
+		t.Fatal("started with standby.signal: standby mode")
 	}
 }
 
@@ -924,6 +1017,7 @@ func TestHalfFinishedCleanupTreatsSignalAsLeftover(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte("restore_command = 'x'\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	fakePostgresC(t, a, "", "", false)
 	if err := a.clearStaleRecoveryTargets(context.Background()); err != nil {
 		t.Fatalf("clear: %v", err)
 	}

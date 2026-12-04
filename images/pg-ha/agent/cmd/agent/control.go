@@ -365,11 +365,17 @@ func (a *agent) adoptRestoreIfServing(obs reconcile.Observation) {
 //
 // The recovery target goes too, through ALTER SYSTEM RESET (#406 review): left in auto.conf it is
 // copied by every pg_basebackup taken from this server, and a re-seed under a label the agent
-// does not recognise as its own keeps a copied target as a staged restore's. Not while paused or
-// with an unreadable marker, for the file drops too: maintenance mode means the operator owns the
-// server.
+// does not recognise as its own keeps a copied target as a staged restore's.
+//
+// Paused or not (#406 review). None of it changes the running server -- recovery.signal and
+// recovery_target_* are read only at startup -- and each step records a fact the running server
+// proves: it is out of recovery, so its restore is over. Gated on pause, a restore that promoted
+// during maintenance kept its staged-restore marker through DemoteFence's demote and replayed to
+// the old target again on the next start, and a re-seed taken from it during maintenance copied
+// the target under a label read as a staged restore's. The start path classifies the recovery
+// files the same way paused or not, so the two agree.
 func (a *agent) dropRestoreLeftoversIfOutOfRecovery(ctx context.Context, obs reconcile.Observation) {
-	if !obs.Local.Running || obs.Local.InRecovery || obs.Paused || obs.MarkerUnreadable {
+	if !obs.Local.Running || obs.Local.InRecovery {
 		return
 	}
 	a.dropServingRecoverySignal()
@@ -395,14 +401,16 @@ func (a *agent) dropRestoreLeftoversIfOutOfRecovery(ctx context.Context, obs rec
 }
 
 // dropStandbyModeRecoverySignalBeforePromote removes recovery.signal ahead of pg_ctl promote when
-// standby.signal sits beside it (#406 review). In standby mode PostgreSQL never reads
-// recovery.signal (standby.signal wins) and on promotion unlinks only standby.signal, so the file
-// would survive the promote; until the post-promote drop runs, a crash would restart promoted data
-// into the old targeted recovery. Never in archive mode: there PostgreSQL unlinks recovery.signal
-// itself at the end of recovery and fails FATAL if it is gone. Best effort: a failure leaves the
+// the running postmaster was started in standby mode (#406 review). In standby mode PostgreSQL
+// never reads recovery.signal (standby.signal wins) and on promotion unlinks only standby.signal,
+// so the file would survive the promote; until the post-promote drop runs, a crash would restart
+// promoted data into the old targeted recovery. Never in archive mode: there PostgreSQL unlinks
+// recovery.signal itself at the end of recovery and fails FATAL if it is gone. The mode comes from
+// the signal files at this agent's last start, not from disk now: Follow writes standby.signal
+// under a running archive-mode recovery without restarting it. Best effort: a failure leaves the
 // post-promote drop to remove it.
 func (a *agent) dropStandbyModeRecoverySignalBeforePromote() {
-	if _, err := os.Stat(filepath.Join(a.cfg.PGDATA, "standby.signal")); err != nil {
+	if !a.standbyModeAtStart.Load() {
 		return
 	}
 	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")

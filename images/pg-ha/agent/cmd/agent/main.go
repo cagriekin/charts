@@ -319,6 +319,11 @@ type agent struct {
 	// resetTargetsRetryAt throttles the ALTER SYSTEM RESET of a finished restore's recovery target
 	// after a failure (#406 review).
 	resetTargetsRetryAt time.Time
+	// standbyModeAtStart is whether standby.signal existed when this agent last started the
+	// postmaster (#406 review). Follow writes standby.signal under a running node without a
+	// restart, so the file on disk does not say which mode the running recovery is in; the
+	// pre-promote recovery.signal drop decides from this instead.
+	standbyModeAtStart atomic.Bool
 	// markerReadThisTick is whether this tick's observe() read the marker itself rather than
 	// reusing lastMarker; the promote handoff guard trusts a.handoff only then (#389).
 	markerReadThisTick bool
@@ -3844,6 +3849,10 @@ func (a *agent) startPostgres(ctx context.Context) error {
 	if err := a.clearStaleRecoveryTargets(ctx); err != nil {
 		return err
 	}
+	if !a.sup.Running() {
+		_, serr := os.Stat(filepath.Join(a.cfg.PGDATA, "standby.signal"))
+		a.standbyModeAtStart.Store(serr == nil)
+	}
 	a.tlsCheckedAt = time.Time{}
 	return a.sup.Start(ctx)
 }
@@ -4035,9 +4044,22 @@ func (a *agent) restoreInFlight(ctx context.Context, hasSig, hasStopTarget bool)
 		// Almost always the leftover of a restore that promoted in standby mode with only an
 		// action or timeline setting; kept, it would send this primary into archive recovery and
 		// onto a new timeline on every restart, or FATAL without restore_command (#406 review).
-		// Known limitation: a restore to the end of the archive staged from a primary's cold
-		// copy or snapshot with no label and no restore record needs the staged-restore marker.
-		return false, "pg_control says " + ci.State + " with recovery.signal, no recovery target and no restore claim: the leftover of a restore that promoted", nil
+		// Only when the server's effective configuration proves no stop target is set: a cold
+		// copy restored with its target in postgresql.conf or an included file, which the agent
+		// does not edit, must not lose its recovery.signal and come up read-write without
+		// replaying. Known limitation: a restore to the end of the archive staged from a
+		// primary's cold copy or snapshot with no label and no restore record needs the
+		// staged-restore marker.
+		eff, err := a.effectiveStopTargets(ctx)
+		if err != nil {
+			return false, "", fmt.Errorf("recovery.signal sits on data that pg_control says is %s with no recovery target in postgresql.auto.conf, and the server's effective configuration could not be read to prove no target is set elsewhere: %w. For a restore, create %s and the files are kept; for a leftover, remove %s",
+				ci.State, err, a.cfg.StagedRestorePath(), filepath.Join(a.cfg.PGDATA, "recovery.signal"))
+		}
+		if len(eff) > 0 {
+			return false, "", fmt.Errorf("recovery.signal sits on data that pg_control says is %s, and recovery target %v is set outside postgresql.auto.conf, where the agent does not clear it: either a restore staged from a cold copy or storage snapshot, or a leftover. For a restore, create %s and the files are kept; for a leftover, remove %s and the setting from the configuration file that holds it",
+				ci.State, eff, a.cfg.StagedRestorePath(), filepath.Join(a.cfg.PGDATA, "recovery.signal"))
+		}
+		return false, "pg_control says " + ci.State + " with recovery.signal, no recovery target in the effective configuration and no restore claim: the leftover of a restore that promoted", nil
 	}
 	return false, "", fmt.Errorf("recovery.signal and a recovery target sit on data that pg_control says is %s, with no backup_label and no restore record: either a restore staged from a cold copy or storage snapshot, or the leftover of a restore that already promoted; the agent cannot tell which. For a restore, create %s and the target is kept; for a leftover, remove %s and the target is cleared",
 		ci.State, a.cfg.StagedRestorePath(), filepath.Join(a.cfg.PGDATA, "recovery.signal"))
@@ -4419,6 +4441,13 @@ const controlDataTimeout = 10 * time.Second
 // /healthz went stale, and dcs.OnLost -- which needs opMu to demote -- could never fence the
 // node. That is the exact starvation shape every apiserver and psql call in this file is
 // already bounded against.
+// effectiveStopTargets reads the stop targets the server would start with (#406 review).
+func (a *agent) effectiveStopTargets(ctx context.Context) ([]string, error) {
+	cctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
+	defer cancel()
+	return pg.EffectiveStopTargets(cctx, pg.OSExec{}, a.pgBindir+"/postgres", a.cfg.PGDATA)
+}
+
 func (a *agent) readControlData(ctx context.Context) (pg.ControlInfo, error) {
 	cctx, cancel := context.WithTimeout(ctx, controlDataTimeout)
 	defer cancel()

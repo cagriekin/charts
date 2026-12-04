@@ -2888,8 +2888,8 @@ In agent mode a restore's `recovery_target_*` settings stay in the restored prim
 `postgresql.auto.conf`, and a clone copies that file. The agent removes them, and a leftover
 `recovery.signal`, before every start that is not the restore itself, so a standby cloned
 from the restored primary streams instead of stopping and promoting at the old target (#406).
-A running server out of recovery also resets them with `ALTER SYSTEM RESET` (not while the agent
-is paused), so later copies under any label start clean.
+A running server out of recovery also resets them with `ALTER SYSTEM RESET`, paused or not (none
+of it changes the running server), so later copies under any label start clean.
 
 The agent keeps a target only for a restore it can prove is still in flight: a `backup_label`
 that is not its own clone's or pg_rewind's, an unadopted restore record from the chart's restore
