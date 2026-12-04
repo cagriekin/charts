@@ -874,7 +874,6 @@ func (a *agent) tick(ctx context.Context) {
 	// uncertainty: hold the last known value until the probe answers again or the
 	// postmaster process is actually gone.
 	a.deriveServingRW(gen, obs)
-	a.dropRestoreLeftoversIfOutOfRecovery(ctx, obs)
 	// Verify server TLS from the postmaster itself while it is answering (#335). Gated on
 	// Running because `SHOW ssl` needs a connection: on a cloning or recovering node the probe
 	// would fail for a reason that has nothing to do with TLS, and the throttle would then
@@ -955,6 +954,7 @@ func (a *agent) tick(ctx context.Context) {
 		gcancel()
 	}
 	a.opMu.Lock()
+	a.dropRestoreLeftoversIfOutOfRecovery(ctx, obs)
 	err := a.act(ctx, dec, obs)
 	a.opMu.Unlock()
 	if err != nil {
@@ -3846,7 +3846,7 @@ func (a *agent) startPostgres(ctx context.Context) error {
 	if err := a.clearStaleRecoveryTargets(ctx); err != nil {
 		return err
 	}
-	if err := a.dropRecoverySignalBesideStandbySignal(); err != nil {
+	if err := a.dropRecoverySignalBesideStandbySignal(ctx); err != nil {
 		return fmt.Errorf("%w: %w", errRecoveryFilesUnresolved, err)
 	}
 	a.tlsCheckedAt = time.Time{}
@@ -3862,7 +3862,11 @@ func (a *agent) startPostgres(ctx context.Context) error {
 // rather than at promote time also keeps it right when Follow writes standby.signal under a
 // running archive-mode recovery: that recovery keeps its recovery.signal, which PostgreSQL itself
 // unlinks at the end and fails FATAL without. Never while a postmaster is alive.
-func (a *agent) dropRecoverySignalBesideStandbySignal() error {
+//
+// A recovery.signal still here after resolveRecoveryFiles belongs to a restore it kept in flight,
+// so the staged-restore marker is written first when there is none: the signal is part of that
+// restore's evidence on later starts, and the marker carries it instead (#406 review).
+func (a *agent) dropRecoverySignalBesideStandbySignal(ctx context.Context) error {
 	if a.sup.Running() {
 		return nil
 	}
@@ -3873,10 +3877,22 @@ func (a *agent) dropRecoverySignalBesideStandbySignal() error {
 		return fmt.Errorf("stat standby.signal: %w", err)
 	}
 	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
-	if err := os.Remove(p); err != nil {
+	if _, err := os.Stat(p); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
+		return fmt.Errorf("stat recovery.signal: %w", err)
+	}
+	staged, err := a.readStagedRestore()
+	if err != nil {
+		return err
+	}
+	if !staged.present {
+		if err := a.markStagedRestore(ctx, false); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(p); err != nil {
 		return fmt.Errorf("remove recovery.signal beside standby.signal: %w", err)
 	}
 	a.log.Info("removed recovery.signal before a standby-mode start: PostgreSQL ignores it beside standby.signal and would leave it behind on promotion", "path", p)
@@ -4043,6 +4059,9 @@ func (a *agent) restoreInFlight(ctx context.Context, hasSig, hasStopTarget bool)
 	if staged.present && staged.timelineOK && ci.TimelineOK && ci.Timeline > staged.timeline {
 		return false, fmt.Sprintf("pg_control says %s on timeline %d, past the staged restore's timeline %d: the restore promoted, so its recovery files are leftovers", ci.State, ci.Timeline, staged.timeline), nil
 	}
+	if staged.present && staged.labelled {
+		return false, "pg_control says " + ci.State + " and the staged restore's backup_label is gone: PostgreSQL consumed it in recovery and the restore has since promoted, so its recovery files are leftovers", nil
+	}
 	if staged.present && staged.state != "" && staged.state != "in production" && ci.State == "in production" {
 		// A fast promote leaves the checkpoint timeline behind until the next checkpoint, but
 		// moves the cluster state at once: staged from a stopped copy and now in production, the
@@ -4110,7 +4129,7 @@ func (a *agent) labelledRestoreInFlight(ctx context.Context, label string, hasSi
 			// Marked like any staged restore: the first start renames backup_label, and without
 			// the marker a restart mid-replay would find no label, no claim and recovery-state
 			// data, and drop recovery.signal (#406 review).
-			if err := a.markStagedRestore(ctx); err != nil {
+			if err := a.markStagedRestore(ctx, true); err != nil {
 				return false, "", err
 			}
 			return true, "pg_basebackup's default label with recovery.signal and no stop target: nothing to strip", nil
@@ -4125,7 +4144,7 @@ func (a *agent) labelledRestoreInFlight(ctx context.Context, label string, hasSi
 		}
 		return true, "backup_label of a pg_basebackup restore the operator marked as staged", nil
 	}
-	if err := a.markStagedRestore(ctx); err != nil {
+	if err := a.markStagedRestore(ctx, true); err != nil {
 		return false, "", err
 	}
 	return true, "backup_label of a restore that has not started", nil
@@ -4139,6 +4158,12 @@ type stagedRestore struct {
 	timelineOK bool
 	// state is pg_control's cluster state at staging, "" on an operator's marker.
 	state string
+	// labelled is whether a backup_label sat beside the data at staging. PostgreSQL renames it
+	// only after it has written an in-recovery state to pg_control, so a labelled restore whose
+	// label is gone and whose pg_control reads out of recovery has promoted, even when its
+	// recorded state was already "in production" (an online backup) and no checkpoint has moved
+	// the timeline yet (#406 review).
+	labelled bool
 }
 
 // markStagedRestore records that this node kept a staged restore's target (#406 review), with the
@@ -4146,7 +4171,7 @@ type stagedRestore struct {
 // it, which is how a later start tells a finished restore's leftover recovery.signal from a restore
 // that has not started. An unreadable pg_control or a missing timeline refuses the start, as does
 // failing to write the marker: without it, a restart mid-replay would strip the target.
-func (a *agent) markStagedRestore(ctx context.Context) error {
+func (a *agent) markStagedRestore(ctx context.Context, labelled bool) error {
 	ci, err := a.readControlData(ctx)
 	if err != nil {
 		return fmt.Errorf("read pg_control to record the staged restore's timeline: %w", err)
@@ -4155,6 +4180,9 @@ func (a *agent) markStagedRestore(ctx context.Context) error {
 		return fmt.Errorf("read pg_control to record the staged restore's timeline: no checkpoint timeline in pg_controldata output")
 	}
 	body := fmt.Sprintf("stagedAt=%s\ntimeline=%d\nstate=%s\n", time.Now().UTC().Format(time.RFC3339), ci.Timeline, ci.State)
+	if labelled {
+		body += "label=1\n"
+	}
 	if err := atomicfile.WriteString(a.cfg.StagedRestorePath(), body, 0o600); err != nil {
 		return fmt.Errorf("record the staged restore so a restart keeps its target: %w", err)
 	}
@@ -4174,6 +4202,10 @@ func (a *agent) readStagedRestore() (stagedRestore, error) {
 		ln = strings.TrimSpace(ln)
 		if v, ok := strings.CutPrefix(ln, "state="); ok {
 			s.state = v
+			continue
+		}
+		if ln == "label=1" {
+			s.labelled = true
 			continue
 		}
 		v, ok := strings.CutPrefix(ln, "timeline=")

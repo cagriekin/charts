@@ -33,7 +33,7 @@ func writePGDATAFiles(t *testing.T, a *agent, names ...string) {
 
 func fakeControlData(t *testing.T, a *agent, state string) {
 	t.Helper()
-	fakeControlDataTL(t, a, state, 0)
+	fakeControlDataTL(t, a, state, 1)
 }
 
 // fakeControlDataTL also reports a checkpoint timeline when tl > 0.
@@ -384,8 +384,10 @@ func TestStartRestoresRecoverySignalMovedByKilledRewind(t *testing.T) {
 	}
 }
 
-// The staging start records pg_control's timeline in the marker; on that same timeline a
-// primary-state directory has not promoted yet, so the restore keeps its target.
+// The staging start records pg_control's timeline in the marker. PostgreSQL consumes the label
+// only after writing an in-recovery state, so a restart mid-replay on that same timeline keeps the
+// target; once pg_control reads in production with the label gone, the restore promoted -- even
+// on the staging timeline (a fast promote has not checkpointed yet) -- and the target goes.
 func TestStagedRestoreRecordsTimelineAndKeepsTargetOnSameTimeline(t *testing.T) {
 	pm := &fakePostmaster{}
 	a := newTestAgent(t, pm, &fakeDCS{leader: true})
@@ -400,14 +402,34 @@ func TestStagedRestoreRecordsTimelineAndKeepsTargetOnSameTimeline(t *testing.T) 
 	if err != nil || !strings.Contains(string(b), "timeline=3\n") {
 		t.Fatalf("marker must record timeline 3: %q %v", b, err)
 	}
-	if err := os.Remove(filepath.Join(a.cfg.PGDATA, "backup_label")); err != nil {
+	if !strings.Contains(string(b), "label=1\n") {
+		t.Fatalf("marker must record the label: %q", b)
+	}
+	if err := os.Rename(filepath.Join(a.cfg.PGDATA, "backup_label"), filepath.Join(a.cfg.PGDATA, "backup_label.old")); err != nil {
 		t.Fatal(err)
 	}
+	fakeControlDataTL(t, a, "in archive recovery", 3)
+	obs.Local.InRecovery = true
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
 		t.Fatalf("second start: %v", err)
 	}
-	if !autoConfHasTargets(t, a) || !exists(t, a, "recovery.signal") {
-		t.Fatal("a staged restore on its staging timeline must keep its target")
+	if !autoConfHasTargets(t, a) || !recoveryRequested(t, a) {
+		t.Fatal("a staged restore restarted mid-replay on its staging timeline must keep its target")
+	}
+	// It promoted (and died before any tick saw it serving): pg_control in production, same
+	// timeline, label consumed.
+	for _, f := range []string{"standby.signal", "recovery.signal"} {
+		if err := os.Remove(filepath.Join(a.cfg.PGDATA, f)); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	fakeControlDataTL(t, a, "in production", 3)
+	obs.Local.InRecovery = false
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("third start: %v", err)
+	}
+	if autoConfHasTargets(t, a) {
+		t.Fatal("a staged restore that promoted must lose its target")
 	}
 }
 
@@ -891,10 +913,22 @@ func TestOutOfRecoveryNodeDropsStagedMarkerWithoutLease(t *testing.T) {
 }
 
 // sqlSpyExec records every SQL statement the prober sends and answers with empty output.
-type sqlSpyExec struct{ sql []string }
+type sqlSpyExec struct {
+	sql        []string
+	inRecovery bool
+}
 
+// Run records each statement except the re-probe, which it answers as a node out of recovery
+// unless inRecovery is set.
 func (e *sqlSpyExec) Run(_ context.Context, _ []string, _ string, args ...string) (string, error) {
-	e.sql = append(e.sql, args[len(args)-1])
+	q := args[len(args)-1]
+	if strings.Contains(q, "pg_is_in_recovery") {
+		if e.inRecovery {
+			return "t", nil
+		}
+		return "f", nil
+	}
+	e.sql = append(e.sql, q)
 	return "", nil
 }
 
@@ -945,7 +979,30 @@ func TestStandbyModeStartDropsRecoverySignal(t *testing.T) {
 			if !autoConfHasTargets(t, a) {
 				t.Fatal("the in-flight restore keeps its target")
 			}
+			// The removed signal was part of the restore's evidence; the marker carries it.
+			if _, err := os.Stat(a.cfg.StagedRestorePath()); (err == nil) != standby {
+				t.Fatalf("standby=%v: staged marker stat err = %v", standby, err)
+			}
 		})
+	}
+}
+
+// #406 review: the leftover drop runs under opMu and re-probes there; a node a concurrent restart
+// brought back up in recovery is left alone, whatever the tick observed before the lock.
+func TestLeftoverDropReprobesBeforeTouchingFiles(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{running: true}, &fakeDCS{leader: true})
+	ex := &sqlSpyExec{inRecovery: true}
+	a.prober = execProber(ex)
+	writePGDATAFiles(t, a, "recovery.signal")
+	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("timeline=3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.dropRestoreLeftoversIfOutOfRecovery(context.Background(), reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}})
+	if len(ex.sql) != 0 || !exists(t, a, "recovery.signal") {
+		t.Fatalf("a node back in recovery must be left alone, sql = %v", ex.sql)
+	}
+	if _, err := os.Stat(a.cfg.StagedRestorePath()); err != nil {
+		t.Fatalf("the staged marker must stay, stat: %v", err)
 	}
 }
 
@@ -1061,7 +1118,11 @@ func TestFailedTargetResetIsThrottled(t *testing.T) {
 
 type failingSQLExec struct{ calls int }
 
-func (e *failingSQLExec) Run(context.Context, []string, string, ...string) (string, error) {
+// Run answers the re-probe as a node out of recovery and fails every other statement.
+func (e *failingSQLExec) Run(_ context.Context, _ []string, _ string, args ...string) (string, error) {
+	if strings.Contains(args[len(args)-1], "pg_is_in_recovery") {
+		return "f", nil
+	}
 	e.calls++
 	return "", errors.New("ERROR:  ALTER SYSTEM is not allowed in this environment")
 }

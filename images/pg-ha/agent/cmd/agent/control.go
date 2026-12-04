@@ -374,8 +374,15 @@ func (a *agent) adoptRestoreIfServing(obs reconcile.Observation) {
 // the old target again on the next start, and a re-seed taken from it during maintenance copied
 // the target under a label read as a staged restore's. The start path classifies the recovery
 // files the same way paused or not, so the two agree.
+//
+// Under opMu, and re-probed there (#406 review): a control-API restart or the OnLost fence stops
+// and restarts the postmaster under opMu, and the start path rewrites these same files, so the
+// tick's observation may already be stale when the lock is taken.
 func (a *agent) dropRestoreLeftoversIfOutOfRecovery(ctx context.Context, obs reconcile.Observation) {
-	if !obs.Local.Running || obs.Local.InRecovery {
+	if !obs.Local.Running || obs.Local.InRecovery || !a.sup.Running() {
+		return
+	}
+	if inRec, reachable, err := a.prober.InRecovery(ctx, a.selfConn()); err != nil || !reachable || inRec {
 		return
 	}
 	a.dropServingRecoverySignal()
@@ -420,12 +427,12 @@ func (a *agent) dropServingRecoverySignal() {
 	p := filepath.Join(a.cfg.PGDATA, "recovery.signal")
 	if err := os.Remove(p); err != nil {
 		if !os.IsNotExist(err) {
-			a.log.Warn("could not remove a leftover recovery.signal from the serving primary; clones taken from it copy the file", "path", p, "err", err)
+			a.log.Warn("could not remove a leftover recovery.signal from a node running out of recovery; copies taken from it copy the file", "path", p, "err", err)
 		}
 	} else {
-		a.log.Warn("removed a leftover recovery.signal from the serving primary: the restore that left it is over", "path", p)
+		a.log.Warn("removed a leftover recovery.signal from a node running out of recovery: the restore that left it is over", "path", p)
 	}
-	a.dropStagedRestore("this node serves as primary")
+	a.dropStagedRestore("this node runs out of recovery")
 }
 
 // markRestoreAdopted expires the restore record's ELECTION claim while keeping the record

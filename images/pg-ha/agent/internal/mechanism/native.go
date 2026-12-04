@@ -2,6 +2,7 @@ package mechanism
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -539,18 +540,30 @@ func MovedRecoverySignalPath(dataDir string) string {
 	return filepath.Join(filepath.Dir(filepath.Clean(dataDir)), "pg-ha-rewind-moved-recovery-signal")
 }
 
+// rewindRanMarker is the moved-signal marker's content once pg_rewind has started (#406 review).
+const rewindRanMarker = "pg_rewind ran\n"
+
 // RestoreMovedRecoverySignal puts back a recovery.signal a rewind moved aside and could not
 // restore because the process died mid-rewind, then drops the marker. It reports whether it did.
-// A rewind that had finished leaves pg_rewind's backup_label, under which the start path removes
-// the file again, so restoring is right either way: what decides a restore's fate is the start
-// path's classification, never where a rewind was killed.
+// Only when the rewind died before pg_rewind ran: once it had started, the directory may be half
+// rewritten, so the marker (rewindRanMarker) is dropped and the signal stays out (#406 review).
 func RestoreMovedRecoverySignal(dataDir string) (bool, error) {
 	moved := MovedRecoverySignalPath(dataDir)
-	if _, err := os.Stat(moved); err != nil {
+	b, err := os.ReadFile(moved)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
 		}
-		return false, fmt.Errorf("stat %s: %w", moved, err)
+		return false, fmt.Errorf("read %s: %w", moved, err)
+	}
+	if string(b) == rewindRanMarker {
+		// pg_rewind was running when the rewind died: the directory may be half rewritten, and
+		// the signal would send it into targeted recovery on mixed contents instead of the
+		// re-clone backstop (#406 review). Dropped, not put back.
+		if err := os.Remove(moved); err != nil {
+			return false, fmt.Errorf("remove %s: %w", moved, err)
+		}
+		return false, nil
 	}
 	if err := atomicfile.WriteString(filepath.Join(dataDir, "recovery.signal"), "", 0o600); err != nil {
 		return false, fmt.Errorf("restore recovery.signal recorded by %s: %w", moved, err)
@@ -769,17 +782,25 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		if !hadRecSig {
 			return
 		}
-		if rerr != nil && !rewindRan {
+		// Put back unless pg_rewind may have touched the directory: it ran, and failed for a
+		// reason other than reaching the source. ErrRewindUnreachable (no connection, or the
+		// source refused the session) leaves the directory alone, like any failure before
+		// pg_rewind ran (#406 review).
+		if rerr != nil && (!rewindRan || errors.Is(rerr, ErrRewindUnreachable)) {
 			if werr := atomicfile.WriteString(recSig, "", 0o600); werr != nil {
 				rerr = fmt.Errorf("%w (and could not restore recovery.signal: %v; the agent restores it from %s on its next start)", rerr, werr, moved)
 				return
 			}
 		}
-		// A marker left behind after a successful rewind is harmless: the next start puts back a
-		// recovery.signal the pg_rewind label then classifies as a copy and removes, and retries the
-		// marker's removal. Failing the rewind for it would count a rewind that worked toward the
-		// re-clone backstop (#406 review).
-		_ = os.Remove(moved)
+		if err := os.Remove(moved); err != nil && !os.IsNotExist(err) {
+			if rerr != nil {
+				rerr = fmt.Errorf("%w (and could not remove %s: %v)", rerr, moved, err)
+				return
+			}
+			// After a successful rewind the marker already reads rewindRanMarker, which the
+			// next start drops without putting recovery.signal back, so it is inert. Failing a
+			// rewind that worked would count it toward the re-clone backstop (#406 review).
+		}
 	}()
 	// standby.signal has to come OUT before pg_rewind runs, or the cheap rewind path is dead
 	// for every standby-originated rejoin (#298 review).
@@ -823,6 +844,14 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	}
 	// --source-server carries connect_timeout already; PGCONNECT_TIMEOUT (via runConn) is
 	// belt-and-braces so every peer-addressed command in this file is bounded the same way.
+	if hadRecSig {
+		// Recorded before pg_rewind runs: a kill mid-copy skips the defer above, and the next
+		// start must then drop the moved signal instead of putting it back on a directory
+		// pg_rewind may have half rewritten (#406 review).
+		if err := atomicfile.WriteString(moved, rewindRanMarker, 0o600); err != nil {
+			return fmt.Errorf("native: rewind: could not record that pg_rewind is about to run: %w", err)
+		}
+	}
 	rewindRan = true
 	out, err := n.runConn(ctx, target, n.bin("pg_rewind"), append([]string{"--restore-target-wal"}, base...)...)
 	// --restore-target-wal is a REQUEST that pg_rewind refuses outright when the target has no

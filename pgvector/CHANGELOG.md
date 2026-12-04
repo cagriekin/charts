@@ -31,8 +31,9 @@
   running out of recovery drops it and the marker and resets the target with `ALTER SYSTEM RESET`
   (also while the agent is paused: none of it changes the running server), so a restart cannot
   re-enter the old target and copies taken from the primary, under any label, no longer inherit
-  either. A rewind killed mid-way, or one that failed before `pg_rewind` ran, puts back the
-  `recovery.signal` it moved aside; once `pg_rewind` has run, a failed rewind leaves it out.
+  either. A rewind that failed or was killed before `pg_rewind` ran, or that could not reach its
+  source, puts back the `recovery.signal` it moved aside; once `pg_rewind` may have touched the
+  directory, it stays out.
   A `recovery.signal` with no stop target on primary data with no label and no restore record is
   treated as such a leftover too, once `postgres -C` shows no stop target in the effective
   configuration; a target set in `postgresql.conf` or an included file refuses the start instead.

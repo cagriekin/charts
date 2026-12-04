@@ -158,6 +158,71 @@ func TestNativeRejoinForceRewindDropsRecoverySignalAfterPgRewindRan(t *testing.T
 	}
 }
 
+// #406 review: a pg_rewind that could not reach the source left the directory alone, so the
+// restore's recovery.signal goes back like any failure before pg_rewind ran.
+func TestNativeRejoinForceRewindRestoresRecoverySignalWhenUnreachable(t *testing.T) {
+	fr := &fakeRunner{failOn: "--target-pgdata", failOut: "pg_rewind: error: could not connect to server: Connection refused"}
+	n, dataDir := newTestNative(t, fr)
+	sig := filepath.Join(dataDir, "recovery.signal")
+	if err := os.WriteFile(sig, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"})
+	if !errors.Is(err, ErrRewindUnreachable) {
+		t.Fatalf("want ErrRewindUnreachable, got %v", err)
+	}
+	if _, err := os.Stat(sig); err != nil {
+		t.Errorf("recovery.signal not restored after an unreachable source: %v", err)
+	}
+	if _, err := os.Stat(MovedRecoverySignalPath(dataDir)); !os.IsNotExist(err) {
+		t.Errorf("the moved-aside marker must go once the file is back, stat: %v", err)
+	}
+}
+
+// #406 review: a kill while pg_rewind runs leaves the marker reading "ran"; the next start drops
+// it instead of putting recovery.signal back on a directory pg_rewind may have half rewritten.
+func TestRestoreMovedRecoverySignalDropsAfterPgRewindRan(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "pgdata")
+	if err := os.Mkdir(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(MovedRecoverySignalPath(dataDir), []byte(rewindRanMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done, err := RestoreMovedRecoverySignal(dataDir)
+	if err != nil || done {
+		t.Fatalf("done=%v err=%v", done, err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "recovery.signal")); !os.IsNotExist(err) {
+		t.Fatalf("recovery.signal must stay out, stat: %v", err)
+	}
+	if _, err := os.Stat(MovedRecoverySignalPath(dataDir)); !os.IsNotExist(err) {
+		t.Fatalf("the marker must go, stat: %v", err)
+	}
+}
+
+// #406 review: the marker reads "ran" by the time pg_rewind execs, so a kill mid-copy is covered.
+func TestNativeRejoinForceRewindMarksPgRewindRunning(t *testing.T) {
+	var markerAtRewind string
+	var dataDir string
+	fr := &fakeRunner{}
+	n, dd := newTestNative(t, fr)
+	dataDir = dd
+	fr.onCall = func(name string, args []string) {
+		if strings.Contains(strings.Join(args, " "), "--target-pgdata") && markerAtRewind == "" {
+			b, _ := os.ReadFile(MovedRecoverySignalPath(dataDir))
+			markerAtRewind = string(b)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "recovery.signal"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = n.RejoinForceRewind(context.Background(), Conn{Host: "pg-0.h", User: "repmgr", DB: "repmgr"})
+	if markerAtRewind != rewindRanMarker {
+		t.Fatalf("marker at pg_rewind = %q, want %q", markerAtRewind, rewindRanMarker)
+	}
+}
+
 // #406 review: a kill mid-rewind skips the in-process defer, so the marker written before the
 // move is what puts recovery.signal back on the next start.
 func TestRestoreMovedRecoverySignalAfterKilledRewind(t *testing.T) {
