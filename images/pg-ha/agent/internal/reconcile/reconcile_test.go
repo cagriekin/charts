@@ -914,23 +914,18 @@ func TestDecideDoesNotRecloneFromANonLeaderPrimary(t *testing.T) {
 	}
 }
 
-// #404 review: an old primary that diverged on the same timeline is started read-only by
-// StartRecovery, PANICs in recovery, and its control file stays in primary state. Gated on
-// InRecovery it was never re-cloned and looped forever; once its starts keep failing and nothing
-// local is ahead of the leader, it is re-cloned like a standby.
-func TestDecideReclonesPrimaryStateDataWhoseRecoveryStartsKeepFailing(t *testing.T) {
+// #404 review: primary-state data is never re-cloned by this path, even behind the leader by its
+// checkpoint: WAL past that checkpoint can hold acknowledged commits the comparison cannot see,
+// and a successful re-clone deletes the only copy. Its failed starts page instead.
+func TestDecideNeverReclonesPrimaryStateData(t *testing.T) {
 	o := Observation{
 		LeaderIdentity:     "pg-0",
 		Local:              LocalState{HasData: true, InRecovery: false, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x5000000}, LSNOK: true},
 		Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true, LSN: pg.LSN{Lo: 0x9000000}, LSNOK: true}},
 		StandbyUnstartable: true,
 	}
-	if d := Decide(o); d.Action != RecloneLocal || d.Target != "pg-0" {
-		t.Fatalf("got %v %q (%s), want RecloneLocal pg-0", d.Action, d.Target, d.Reason)
-	}
-	o.StandbyUnstartable = false
 	if d := Decide(o); d.Action == RecloneLocal {
-		t.Fatalf("re-cloned primary-state data without repeated failed starts: %s", d.Reason)
+		t.Fatalf("re-cloned primary-state data: %s", d.Reason)
 	}
 }
 

@@ -9,11 +9,13 @@
   recovery PANICs with `could not locate a valid checkpoint record`, and pg_rewind finds nothing
   to rewind, so the node crash-looped forever. After three starts in recovery fail with a
   recovery-specific message in the postmaster's stderr, and only when nothing local is ahead of
-  the lease holder, the agent re-clones the node from the holder (the old copy is kept if the
-  clone fails). A bad setting, an OOM kill, a full or failing volume, or a start while the agent
-  is paused never counts. The count and the one-shot record live on the volume. If the fresh copy
-  fails the same way, the agent stops escalating and sets `pg_ha_agent_standby_unstartable`,
-  which the new `PGHAStandbyUnstartable` rule pages on. Needs a pg-ha image with the fix.
+  the lease holder, the agent re-clones a standby from the holder (the old copy is kept if the
+  clone fails). An old primary's data is never re-cloned automatically, since its WAL past the
+  last checkpoint can hold acknowledged commits. A bad setting, an OOM kill, a full or failing
+  volume, or a start while the agent is paused never counts. The count and the one-shot record
+  live on the volume. Whenever such a node is not being re-cloned (the re-clone is spent or was
+  refused), the agent sets `pg_ha_agent_standby_unstartable`, which the new
+  `PGHAStandbyUnstartable` rule pages on. Needs a pg-ha image with the fix.
 
 ## 2.9.0 - 2026-11-29
 

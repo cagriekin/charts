@@ -5324,19 +5324,30 @@ func TestDataUnrecoverableEvidence(t *testing.T) {
 }
 
 // #404 review: pause-gated like the stall counter. While paused the operator may stop and start
-// postgres by hand (an in-place PITR restore), and on resume a count carried through the pause
-// re-cloned over the restored data on the first tick.
-func TestAPauseClearsTheStandbyStartFailures(t *testing.T) {
+// postgres by hand (an in-place PITR restore): no start is counted and no re-clone is offered,
+// but the existing count is kept so an alert on it does not resolve the moment someone pauses to
+// investigate. The first tick after the resume drops it, so a count carried through the pause
+// cannot re-clone over restored data.
+func TestAPauseKeepsTheStandbyStartFailuresAndAResumeClearsThem(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{outputTail: recoveryPanicTail}, &fakeDCS{})
 	if err := os.Mkdir(filepath.Join(a.cfg.PGDATA, "pg_wal"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	a.standbyStartPending, a.standbyStartFailures = true, standbyStartFailureLimit-1
+	a.standbyStartPending = true
+	a.setStandbyStartFailures(standbyStartFailureLimit)
 	o := reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
 	a.observeStandbyStartFailures(&o, true)
-	if o.StandbyUnstartable || a.standbyStartFailures != 0 || a.standbyStartPending {
-		t.Fatalf("a pause must clear the count and the pending start: unstartable=%v failures=%d pending=%v",
-			o.StandbyUnstartable, a.standbyStartFailures, a.standbyStartPending)
+	if o.StandbyUnstartable || a.standbyStartPending || a.standbyStartFailures != standbyStartFailureLimit {
+		t.Fatalf("paused: no re-clone, no counting, count kept: unstartable=%v pending=%v failures=%d",
+			o.StandbyUnstartable, a.standbyStartPending, a.standbyStartFailures)
+	}
+	o = reconcile.Observation{Local: reconcile.LocalState{HasData: true, InRecovery: true}}
+	a.observeStandbyStartFailures(&o, false)
+	if o.StandbyUnstartable || a.standbyStartFailures != 0 {
+		t.Fatalf("a resume must drop the count: unstartable=%v failures=%d", o.StandbyUnstartable, a.standbyStartFailures)
+	}
+	if _, err := os.Stat(a.standbyStartFailuresPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a resume must remove the persisted count, stat err = %v", err)
 	}
 }
 
@@ -5413,20 +5424,28 @@ func TestTheUnstartableGaugeFollowsTheDecision(t *testing.T) {
 		}
 		return ""
 	}
-	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{})
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
+	a.mech = &rewindStubMech{}
 	a.standbyStartFailures = standbyStartFailureLimit
-	a.publishStandbyUnstartable(reconcile.Decision{Action: reconcile.StartLocal})
+	a.publishStandbyUnstartable()
 	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 1" {
 		t.Fatalf("failing and not re-cloning must page, got %q", got)
 	}
-	a.publishStandbyUnstartable(reconcile.Decision{Action: reconcile.RecloneLocal})
-	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 0" {
-		t.Fatalf("a tick that re-clones is not stuck, got %q", got)
+	// A re-clone refused in act (the holder moved) leaves the count, so the page stays.
+	a.dcs = &fakeDCS{holder: "pg-2"}
+	_ = a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{})
+	a.publishStandbyUnstartable()
+	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 1" {
+		t.Fatalf("a re-clone refused in act must still page, got %q", got)
 	}
-	a.standbyStartFailures = standbyStartFailureLimit - 1
-	a.publishStandbyUnstartable(reconcile.Decision{Action: reconcile.StartLocal})
+	// A re-clone that starts resets the count, so the page clears.
+	a.dcs = &fakeDCS{holder: "pg-1"}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.RecloneLocal, Target: "pg-1"}, reconcile.Observation{}); err != nil {
+		t.Fatalf("re-clone: %v", err)
+	}
+	a.publishStandbyUnstartable()
 	if got := gauge(a); got != "pg_ha_agent_standby_unstartable 0" {
-		t.Fatalf("below the limit is not stuck, got %q", got)
+		t.Fatalf("a re-clone that started is not stuck, got %q", got)
 	}
 }
 

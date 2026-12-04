@@ -574,14 +574,14 @@ func Decide(o Observation) Decision {
 		// the leader (recloneKeepsNoNewerHistory), because a successful re-clone deletes the old
 		// copy.
 		//
-		// Primary-state data qualifies too (#404 review). An old primary that diverged on the
-		// same timeline is started read-only by StartRecovery, PANICs in recovery, and its control
-		// file never leaves primary state; gated on InRecovery it was never re-cloned and looped
-		// on StartRecovery forever. StandbyUnstartable only ever counts starts in recovery, so a
-		// node that has not failed there three times is unaffected.
-		if o.StandbyUnstartable && !o.UnstartableRecloneSpent {
+		// Standby-state data only (#404 review). An old primary that diverged on the same
+		// timeline also PANICs in its StartRecovery starts, but its WAL past the last checkpoint
+		// can hold commits acknowledged to clients, which the checkpoint comparison cannot see,
+		// and a successful re-clone deletes the only copy. Those starts are still counted, so
+		// pg_ha_agent_standby_unstartable pages and an operator decides.
+		if o.StandbyUnstartable && o.Local.InRecovery && !o.UnstartableRecloneSpent {
 			if p := primaryNamed(o, o.LeaderIdentity); p != nil && recloneKeepsNoNewerHistory(o, p) {
-				return d(RecloneLocal, p.Name, "data keeps failing to start in recovery (diverged on the same timeline); re-clone from the lease holder (the old copy is kept only if the clone fails)")
+				return d(RecloneLocal, p.Name, "standby-state data keeps failing to start (diverged on the same timeline); re-clone from the lease holder (the old copy is kept only if the clone fails)")
 			}
 		}
 		if newer != nil {

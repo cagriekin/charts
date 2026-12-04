@@ -250,6 +250,8 @@ type agent struct {
 	unstartableWALWarned    bool
 	unstartableMarkerWarned bool
 	unstartableCountWarned  bool
+	// unstartablePaused: the previous tick was paused, so this one is a resume.
+	unstartablePaused bool
 
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
@@ -902,7 +904,6 @@ func (a *agent) tick(ctx context.Context) {
 	a.publishStatus(ctx, obs.Local)
 	dec := reconcile.Decide(obs)
 	observe.Audit(a.log, obs.HoldLease, dec.Action.String(), dec.Target, dec.Reason)
-	a.publishStandbyUnstartable(dec)
 	// #273: a lag-refused promotion is the one ReleaseLease an operator has to hear about
 	// -- the cluster stays without a primary until a closer candidate appears, the primary
 	// returns, or they accept the loss. Counted per refusal (the alert's signal), logged at
@@ -966,6 +967,7 @@ func (a *agent) tick(ctx context.Context) {
 		a.metr.IncReconcileError()
 		a.log.Error("act", "action", dec.Action.String(), "err", err)
 	}
+	a.publishStandbyUnstartable()
 	// Converge md5 managed users to scram once this node is the serving primary (#199).
 	// Run it OUTSIDE opMu and the fence budget: it is a local-socket SQL maintenance task
 	// that touches no postmaster/mechanism state, so holding opMu (and competing with the
@@ -2519,8 +2521,9 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 				return err
 			}
 			// startStandby, not startPostgres (#404 review): an old primary that diverged on the
-			// same timeline PANICs here in recovery exactly like a standby, and its control file
-			// never leaves primary state, so only these starts can count toward its re-clone.
+			// same timeline PANICs here in recovery exactly like a standby. Its data is never
+			// re-cloned automatically (it may hold acknowledged commits past its checkpoint), but
+			// these starts must count, or pg_ha_agent_standby_unstartable never pages for it.
 			if err := a.startStandby(ctx); err != nil {
 				return err
 			}
@@ -4801,6 +4804,13 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 			a.unstartableMarkerCleared = true
 		}
 	case paused:
+		// Starts while paused are the operator's, not evidence: none is counted. The existing
+		// count is KEPT while paused, so an alert on it does not resolve the moment someone
+		// pauses to investigate; it is dropped on resume, below (#404 review).
+		a.standbyStartPending = false
+	case a.unstartablePaused:
+		// First tick after a resume. The operator may have changed the data by hand (an
+		// in-place PITR restore); a count carried through would re-clone over it at once.
 		a.standbyStartPending = false
 		a.setStandbyStartFailures(0)
 	case a.standbyStartPending && !o.LocalProcessAlive:
@@ -4815,7 +4825,8 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 			a.log.Info("standby start exited before serving with no sign of unrecoverable data; not counted toward a re-clone")
 		}
 	}
-	o.StandbyUnstartable = a.standbyStartFailures >= standbyStartFailureLimit
+	a.unstartablePaused = paused
+	o.StandbyUnstartable = !paused && a.standbyStartFailures >= standbyStartFailureLimit
 	if o.StandbyUnstartable {
 		tl, err := highestWALTimeline(filepath.Join(a.cfg.PGDATA, "pg_wal"))
 		if err != nil {
@@ -4844,12 +4855,14 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	}
 }
 
-// publishStandbyUnstartable sets the stuck gauge (#404 review): starts keep failing on the data
-// and this tick did not re-clone, whatever kept Decide from it -- the one re-clone already spent,
-// an unreadable pg_wal, no reachable leader, or local history the leader lacks. Read from the
-// decision rather than re-derived, so a new guard in Decide cannot silently disarm the page.
-func (a *agent) publishStandbyUnstartable(dec reconcile.Decision) {
-	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit && dec.Action != reconcile.RecloneLocal)
+// publishStandbyUnstartable sets the stuck gauge after act (#404 review): starts keep failing on
+// the data and no re-clone started this tick, whatever stopped it -- in Decide (the one re-clone
+// already spent, primary-state data, local history the leader lacks, a newer restore, no
+// reachable leader, unreadable pg_wal) or in act (a refused target, an unwritable marker). A
+// re-clone that starts resets the count in beginClone, so the count alone says it: nothing here
+// re-derives Decide's guards, and a new guard cannot silently disarm the page.
+func (a *agent) publishStandbyUnstartable() {
+	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit)
 }
 
 // standbyServeProof is how long a start must keep serving before it counts as good.
@@ -4884,6 +4897,14 @@ func (a *agent) setStandbyStartFailures(n int) {
 	a.unstartableCountWarned = false
 }
 
+// dropStandbyStartFailuresFile removes a count file that loaded as zero. Every later reset is a
+// no-op at zero, so a file kept here would come back at a later boot (#404 review).
+func (a *agent) dropStandbyStartFailuresFile() {
+	if err := os.Remove(a.standbyStartFailuresPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		a.log.Warn("remove the failed standby start count", "path", a.standbyStartFailuresPath(), "err", err)
+	}
+}
+
 // loadStandbyStartFailures restores the persisted count at boot. An unreadable or malformed file
 // counts as zero: the safe side, which only delays a re-clone.
 func (a *agent) loadStandbyStartFailures() {
@@ -4893,15 +4914,13 @@ func (a *agent) loadStandbyStartFailures() {
 	}
 	if err != nil {
 		a.log.Warn("read the failed standby start count; starting from zero", "path", a.standbyStartFailuresPath(), "err", err)
+		a.dropStandbyStartFailuresFile()
 		return
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || n < 0 {
-		// Removed, not kept: every later reset is a no-op at zero and would leave it behind.
 		a.log.Warn("malformed failed standby start count; starting from zero", "path", a.standbyStartFailuresPath(), "content", strings.TrimSpace(string(b)))
-		if rerr := os.Remove(a.standbyStartFailuresPath()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			a.log.Warn("remove the malformed failed standby start count", "path", a.standbyStartFailuresPath(), "err", rerr)
-		}
+		a.dropStandbyStartFailuresFile()
 		return
 	}
 	a.standbyStartFailures = n
@@ -5003,8 +5022,7 @@ func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
 	if !a.validPeerName(target) {
 		return fmt.Errorf("refusing to re-clone from %q: not a valid cluster pod name (possible tampering)", target)
 	}
-	// Decide routes only a stopped non-holder whose starts in recovery keep failing here (standby
-	// state, or an old primary StartRecovery started read-only); re-assert the two facts a
+	// Decide routes only a stopped, standby-state non-holder here; re-assert the two facts a
 	// re-clone must never get wrong, since both are samples from the top of the tick.
 	if a.dcs.IsLeader() {
 		return fmt.Errorf("refusing to re-clone %s: this node holds the leader lease", a.cfg.PGDATA)
