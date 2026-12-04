@@ -648,9 +648,17 @@ func TestServingPrimaryDropsLeftoverRecoverySignal(t *testing.T) {
 	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a.dropRestoreLeftoversIfOutOfRecovery(reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}})
+	ex := &sqlSpyExec{}
+	a.prober = execProber(ex)
+	a.dropRestoreLeftoversIfOutOfRecovery(context.Background(), reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}})
 	if exists(t, a, "recovery.signal") {
 		t.Fatal("the serving primary must drop its leftover recovery.signal")
+	}
+	// #406 review: the target goes too, through ALTER SYSTEM, so copies taken from this server
+	// (a re-seed under any label) no longer inherit it.
+	want := []string{"ALTER SYSTEM RESET recovery_target_time;", "ALTER SYSTEM RESET recovery_target_action;"}
+	if strings.Join(ex.sql, "|") != strings.Join(want, "|") {
+		t.Fatalf("sql = %v, want %v", ex.sql, want)
 	}
 	if _, err := os.Stat(a.cfg.StagedRestorePath()); !os.IsNotExist(err) {
 		t.Fatalf("the serving primary must drop the staged-restore marker, stat: %v", err)
@@ -820,16 +828,110 @@ func TestOutOfRecoveryNodeDropsStagedMarkerWithoutLease(t *testing.T) {
 	for name, inRecovery := range map[string]bool{"out of recovery": false, "in recovery": true} {
 		t.Run(name, func(t *testing.T) {
 			a := newTestAgent(t, &fakePostmaster{running: true}, &fakeDCS{})
+			a.prober = execProber(&sqlSpyExec{})
 			writePGDATAFiles(t, a, "recovery.signal")
 			if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("timeline=2\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			a.dropRestoreLeftoversIfOutOfRecovery(reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: inRecovery}})
+			a.dropRestoreLeftoversIfOutOfRecovery(context.Background(), reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: true, InRecovery: inRecovery}})
 			_, err := os.Stat(a.cfg.StagedRestorePath())
 			gone := os.IsNotExist(err)
 			if gone == inRecovery || exists(t, a, "recovery.signal") != inRecovery {
 				t.Fatalf("inRecovery=%v: marker gone=%v recovery.signal=%v", inRecovery, gone, exists(t, a, "recovery.signal"))
 			}
 		})
+	}
+}
+
+// sqlSpyExec records every SQL statement the prober sends and answers with empty output.
+type sqlSpyExec struct{ sql []string }
+
+func (e *sqlSpyExec) Run(_ context.Context, _ []string, _ string, args ...string) (string, error) {
+	e.sql = append(e.sql, args[len(args)-1])
+	return "", nil
+}
+
+// #406 review: maintenance mode means the operator owns the server; the target is left for them.
+func TestPausedServerKeepsRecoveryTargetUntilResumed(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{running: true}, &fakeDCS{leader: true})
+	ex := &sqlSpyExec{}
+	a.prober = execProber(ex)
+	writePGDATAFiles(t, a)
+	a.dropRestoreLeftoversIfOutOfRecovery(context.Background(), reconcile.Observation{Paused: true, HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}})
+	if len(ex.sql) != 0 {
+		t.Fatalf("a paused server must not be altered, sql = %v", ex.sql)
+	}
+}
+
+// #406 review: with the staged-restore marker, a restore staged in standby mode (standby.signal
+// and a target, no recovery.signal) keeps its target on data pg_control says was a primary; the
+// documented way to keep it has to work.
+func TestStandbyModeStagedRestoreKeepsTargetWithMarker(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	writePGDATAFiles(t, a, "standby.signal")
+	fakeControlDataTL(t, a, "shut down", 3)
+	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("operator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	obs := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if !autoConfHasTargets(t, a) {
+		t.Fatal("a marked standby-mode restore must keep its target")
+	}
+	if _, err := os.Stat(a.cfg.StagedRestorePath()); err != nil {
+		t.Fatalf("the marker must stay until the restore is over: %v", err)
+	}
+}
+
+// Known limitation (#406 review): a restore staged without a label from a standby's copy reads
+// exactly like a standby that inherited the files, so it keeps its target only with the
+// staged-restore marker.
+func TestStandbyDataRestoreKeepsTargetOnlyWithMarker(t *testing.T) {
+	for name, marked := range map[string]bool{"marked": true, "unmarked": false} {
+		t.Run(name, func(t *testing.T) {
+			pm := &fakePostmaster{}
+			a := newTestAgent(t, pm, &fakeDCS{})
+			writePGDATAFiles(t, a, "recovery.signal")
+			fakeControlData(t, a, "shut down in recovery")
+			if marked {
+				if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("operator\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			obs := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: true}}
+			if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
+				t.Fatalf("act: %v", err)
+			}
+			if autoConfHasTargets(t, a) != marked {
+				t.Fatalf("marked=%v: target kept=%v", marked, !marked)
+			}
+		})
+	}
+}
+
+// #406 review: targets are cleared before recovery.signal; when the signal cannot be removed the
+// cleanup records it as a leftover, so the retry (signal, no stop target) does not read it as a
+// restore to the end of the archive and start primary data in archive recovery.
+func TestHalfFinishedCleanupTreatsSignalAsLeftover(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{leader: true})
+	writePGDATAFiles(t, a, "recovery.signal")
+	fakeControlData(t, a, "shut down")
+	if err := os.WriteFile(a.leftoverSignalPath(), []byte("reason=test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte("restore_command = 'x'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.clearStaleRecoveryTargets(context.Background()); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if exists(t, a, "recovery.signal") {
+		t.Fatal("a recorded leftover recovery.signal must go on the retry")
+	}
+	if _, err := os.Stat(a.leftoverSignalPath()); !os.IsNotExist(err) {
+		t.Fatalf("the leftover record must go with it, stat: %v", err)
 	}
 }

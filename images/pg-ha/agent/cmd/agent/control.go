@@ -15,6 +15,7 @@ import (
 	"github.com/cagriekin/pg-ha-agent/internal/mechanism"
 	"github.com/cagriekin/pg-ha-agent/internal/pg"
 	"github.com/cagriekin/pg-ha-agent/internal/pgbackrest"
+	"github.com/cagriekin/pg-ha-agent/internal/pgconf"
 	"github.com/cagriekin/pg-ha-agent/internal/process"
 	"github.com/cagriekin/pg-ha-agent/internal/reconcile"
 )
@@ -318,6 +319,7 @@ func (a *agent) assertRestartRecoverySignal(ctx context.Context) error {
 // path so an operator can remove it by hand.
 func (a *agent) dropRestoreRecord(why string) {
 	a.dropStagedRestore(why)
+	a.dropLeftoverSignalRecord()
 	// A rewind's moved-aside marker describes the directory that was just replaced too (#406
 	// review); left behind, the next start would write recovery.signal into the new copy.
 	if err := os.Remove(mechanism.MovedRecoverySignalPath(a.cfg.PGDATA)); err != nil && !os.IsNotExist(err) {
@@ -361,10 +363,33 @@ func (a *agent) adoptRestoreIfServing(obs reconcile.Observation) {
 // marker are leftovers. Left on a non-holder, the marker would keep the old target through the
 // demote and every restart after it. Only out of recovery: PostgreSQL unlinks an archive-mode
 // recovery.signal itself when targeted recovery ends and fails FATAL if it is already gone.
-func (a *agent) dropRestoreLeftoversIfOutOfRecovery(obs reconcile.Observation) {
-	if obs.Local.Running && !obs.Local.InRecovery {
-		a.dropServingRecoverySignal()
+//
+// The recovery target goes too, through ALTER SYSTEM RESET (#406 review): left in auto.conf it is
+// copied by every pg_basebackup taken from this server, and a re-seed under a label the agent
+// does not recognise as its own keeps a copied target as a staged restore's. Not while paused or
+// with an unreadable marker: maintenance mode means the operator owns the server.
+func (a *agent) dropRestoreLeftoversIfOutOfRecovery(ctx context.Context, obs reconcile.Observation) {
+	if !obs.Local.Running || obs.Local.InRecovery {
+		return
 	}
+	a.dropServingRecoverySignal()
+	if obs.Paused || obs.MarkerUnreadable {
+		return
+	}
+	autoConf := filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf")
+	names, err := pgconf.RecoveryTargets(autoConf)
+	if err != nil {
+		a.log.Warn("could not read postgresql.auto.conf for a leftover recovery target", "path", autoConf, "err", err)
+		return
+	}
+	if len(names) == 0 {
+		return
+	}
+	if err := a.prober.ResetRecoveryTargets(ctx, a.selfConn(), names); err != nil {
+		a.log.Warn("could not reset a finished restore's recovery target on the running server; copies taken from it inherit the target", "settings", names, "err", err)
+		return
+	}
+	a.log.Warn("reset a finished restore's recovery target with ALTER SYSTEM: the server is out of recovery, and copies taken from it would inherit the target", "settings", names)
 }
 
 // dropStandbyModeRecoverySignalBeforePromote removes recovery.signal ahead of pg_ctl promote when

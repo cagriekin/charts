@@ -868,7 +868,7 @@ func (a *agent) tick(ctx context.Context) {
 	// uncertainty: hold the last known value until the probe answers again or the
 	// postmaster process is actually gone.
 	a.deriveServingRW(gen, obs)
-	a.dropRestoreLeftoversIfOutOfRecovery(obs)
+	a.dropRestoreLeftoversIfOutOfRecovery(ctx, obs)
 	// Verify server TLS from the postmaster itself while it is answering (#335). Gated on
 	// Running because `SHOW ssl` needs a connection: on a cloning or recovering node the probe
 	// would fail for a reason that has nothing to do with TLS, and the throttle would then
@@ -3909,6 +3909,15 @@ func (a *agent) resolveRecoveryFiles(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if inFlight && hasSig {
+		leftover, lerr := a.leftoverSignalRecorded()
+		if lerr != nil {
+			return lerr
+		}
+		if leftover {
+			inFlight, why = false, "an earlier start classified this recovery.signal as a leftover and could not remove it"
+		}
+	}
 	if inFlight {
 		a.log.Info("keeping the recovery target: a restore is in flight", "reason", why, "recoverySignal", hasSig)
 		return nil
@@ -3925,10 +3934,17 @@ func (a *agent) resolveRecoveryFiles(ctx context.Context) error {
 	}
 	if hasSig {
 		if err := os.Remove(recSig); err != nil {
+			// The targets are gone already; without them the retry would read this signal as a
+			// restore to the end of the archive and start primary data in archive recovery. Put
+			// a stop-less leftover on record first (#406 review).
+			if merr := atomicfile.WriteString(a.leftoverSignalPath(), "reason="+why+"\n", 0o600); merr != nil {
+				return fmt.Errorf("remove leftover recovery.signal: %w; and record it as a leftover: %w", err, merr)
+			}
 			return fmt.Errorf("remove leftover recovery.signal: %w", err)
 		}
 		a.log.Warn("removed a leftover recovery.signal: no restore is in flight", "path", recSig, "reason", why)
 	}
+	a.dropLeftoverSignalRecord()
 	a.dropStagedRestore("no restore is in flight on this data directory")
 	return nil
 }
@@ -3995,19 +4011,28 @@ func (a *agent) restoreInFlight(ctx context.Context, hasSig, hasStopTarget bool)
 		case staged.present:
 			return true, "pg_control says " + ci.State + " and this volume carries the marker of a restore staged outside restore.sh", nil
 		}
+		// Known limitation (#406 review): a restore staged without a label from a standby's cold
+		// copy or snapshot reads exactly like a standby that inherited the restore's files --
+		// StartLocal asserts standby.signal for recovery-state data before this runs, so not even
+		// that tells them apart -- and only the staged-restore marker keeps its target.
 		return false, "pg_control says " + ci.State + " but this volume carries no unadopted restore (a clone, a rewind, or an adopted restore)", nil
 	}
-	if !hasSig {
-		return false, "pg_control says " + ci.State + " and there is no recovery.signal, so the target cannot act on this start", nil
-	}
 	if staged.present && staged.timelineOK && ci.TimelineOK && ci.Timeline > staged.timeline {
-		return false, fmt.Sprintf("pg_control says %s on timeline %d, past the staged restore's timeline %d: the restore promoted, so recovery.signal is a leftover", ci.State, ci.Timeline, staged.timeline), nil
+		return false, fmt.Sprintf("pg_control says %s on timeline %d, past the staged restore's timeline %d: the restore promoted, so its recovery files are leftovers", ci.State, ci.Timeline, staged.timeline), nil
+	}
+	if staged.present {
+		// Checked before recovery.signal: a restore staged in standby mode (standby.signal and a
+		// target) has none, and standby mode honours the target (#406 review).
+		return true, "pg_control says " + ci.State + " and this volume carries the marker of a restore that has not started", nil
+	}
+	if !hasSig {
+		// A restore.sh claim does not keep it: restore.sh stages archive mode, and archive
+		// recovery that ended out of recovery unlinked its own recovery.signal.
+		return false, "pg_control says " + ci.State + ", there is no recovery.signal and no staged-restore marker, so the target is a leftover", nil
 	}
 	switch {
 	case claim:
 		return true, "pg_control says " + ci.State + " and the restore record is not adopted yet", nil
-	case staged.present:
-		return true, "pg_control says " + ci.State + " and this volume carries the marker of a restore that has not started", nil
 	case rec.AdoptedAt != "":
 		return false, "pg_control says " + ci.State + " and the restore record was adopted: this volume served as primary on that restore, so recovery.signal is a leftover", nil
 	case !hasStopTarget:
@@ -4049,6 +4074,29 @@ func (a *agent) labelledRestoreInFlight(ctx context.Context, label string, hasSi
 		return false, "", err
 	}
 	return true, "backup_label of a restore that has not started", nil
+}
+
+// leftoverSignalPath records a recovery.signal a start classified as a leftover but could not
+// remove after clearing the targets (#406 review), beside PGDATA like the staged-restore marker.
+func (a *agent) leftoverSignalPath() string {
+	return filepath.Join(filepath.Dir(filepath.Clean(a.cfg.PGDATA)), "pg-ha-leftover-recovery-signal")
+}
+
+func (a *agent) leftoverSignalRecorded() (bool, error) {
+	_, err := os.Stat(a.leftoverSignalPath())
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, fmt.Errorf("stat %s: %w", a.leftoverSignalPath(), err)
+}
+
+func (a *agent) dropLeftoverSignalRecord() {
+	if err := os.Remove(a.leftoverSignalPath()); err != nil && !os.IsNotExist(err) {
+		a.log.Warn("could not remove the leftover-recovery.signal record", "path", a.leftoverSignalPath(), "err", err)
+	}
 }
 
 // stagedRestore is the staged-restore marker as read back. timeline is the pg_control timeline the

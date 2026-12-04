@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -843,6 +844,30 @@ func (p *Prober) SetSynchronizedStandbySlots(ctx context.Context, ci ConnInfo, s
 	}
 	if _, err := p.psql(ctx, ci, QueryWrite, "SELECT pg_reload_conf();"); err != nil {
 		return fmt.Errorf("reload after alter system: %w", err)
+	}
+	return nil
+}
+
+var recoveryTargetName = regexp.MustCompile(`^recovery_target(_[a-z]+)?$`)
+
+// ResetRecoveryTargets removes the named recovery_target* settings from the LOCAL server's
+// postgresql.auto.conf with ALTER SYSTEM RESET (#406 review). It is the only safe way to edit
+// that file under a running postmaster: PostgreSQL rewrites it wholesale on every ALTER SYSTEM,
+// so a direct edit could be lost or clobber the operator's. The settings are postmaster-context
+// and the server is out of recovery, so nothing reloads; the point is the file every
+// pg_basebackup taken from this server copies. One statement per call: ALTER SYSTEM refuses to
+// run inside the implicit transaction block a multi-statement simple query opens. Names are
+// interpolated, so each is checked against the recovery_target* shape here.
+func (p *Prober) ResetRecoveryTargets(ctx context.Context, ci ConnInfo, names []string) error {
+	for _, n := range names {
+		if !recoveryTargetName.MatchString(n) {
+			return fmt.Errorf("refusing to reset %q: not a recovery_target* setting", n)
+		}
+	}
+	for _, n := range names {
+		if _, err := p.psql(ctx, ci, QueryWrite, "ALTER SYSTEM RESET "+n+";"); err != nil {
+			return fmt.Errorf("alter system reset %s: %w", n, err)
+		}
 	}
 	return nil
 }

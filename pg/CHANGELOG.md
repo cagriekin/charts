@@ -22,15 +22,17 @@
   `recovery.signal` and a target on data `pg_control` says was a primary, with no label and no
   restore record: a restore staged from a cold copy or storage snapshot looks exactly like the
   leftover of a restore that promoted (create the marker to keep the target, or remove
-  `recovery.signal` to clear it). Known limitation: a restore staged in standby mode
-  (`standby.signal` and a target, no `recovery.signal`) with no label and no restore record looks
-  exactly like a standby that inherited a target, so its target is removed; create
-  `pg-ha-staged-restore` before its first start to keep it. A clone or rewind drops the claim. A
-  `recovery.signal` left behind by a restore that promoted in standby mode is removed just before
-  the agent promotes the node, and any node seen running out of recovery drops it and the marker,
-  so a restart cannot re-enter the old target and clones no longer copy it; a rewind killed
-  mid-way puts back the `recovery.signal` it moved aside.
-  Nothing is edited while PostgreSQL is running, so a standby already running with an inherited
+  `recovery.signal` to clear it). Known limitation: a restore staged with no label and no
+  restore record either in standby mode (`standby.signal` and a target, no `recovery.signal`) or
+  from a standby's cold copy or snapshot looks exactly like a standby that inherited a target, so
+  its target is removed; create `pg-ha-staged-restore` before its first start to keep it. A clone
+  or rewind drops the claim. A `recovery.signal` left behind by a restore that promoted in
+  standby mode is removed just before the agent promotes the node, and any node seen running out
+  of recovery drops it and the marker and resets the target with `ALTER SYSTEM RESET` (not while
+  the agent is paused), so a restart cannot re-enter the old target and copies taken from the
+  primary, under any label, no longer inherit either; a rewind killed mid-way puts back the
+  `recovery.signal` it moved aside.
+  No file is edited while PostgreSQL is running, so a standby already running with an inherited
   target keeps it until its next start. A start refused over these files is retried by the
   agent's reconcile loop with the same message instead of crash-looping the container. Each
   removal is logged. `restore_command` stays; `recovery_target_timeline` is removed with the

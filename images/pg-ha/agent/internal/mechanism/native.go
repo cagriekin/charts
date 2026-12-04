@@ -745,7 +745,13 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		return fmt.Errorf("native: rewind: a previous rewind's recovery.signal: %w", err)
 	}
 	hadRecSig := false
-	if _, serr := os.Stat(recSig); serr == nil {
+	_, serr := os.Stat(recSig)
+	if serr != nil && !os.IsNotExist(serr) {
+		// Unknown is not absent: pg_rewind's crash-recovery step would honour the file and its
+		// stale target, which is the divergence this block exists to prevent (#406 review).
+		return fmt.Errorf("native: rewind: stat recovery.signal: %w", serr)
+	}
+	if serr == nil {
 		if err := atomicfile.WriteString(moved, "", 0o600); err != nil {
 			return fmt.Errorf("native: rewind: could not record that recovery.signal is moved aside: %w", err)
 		}
@@ -765,9 +771,11 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 				return
 			}
 		}
-		if err := os.Remove(moved); err != nil && !os.IsNotExist(err) && rerr == nil {
-			rerr = fmt.Errorf("native: rewind: remove %s: %w", moved, err)
-		}
+		// A marker left behind after a successful rewind is harmless: the next start puts back a
+		// recovery.signal the pg_rewind label then classifies as a copy and removes, and retries the
+		// marker's removal. Failing the rewind for it would count a rewind that worked toward the
+		// re-clone backstop (#406 review).
+		_ = os.Remove(moved)
 	}()
 	// standby.signal has to come OUT before pg_rewind runs, or the cheap rewind path is dead
 	// for every standby-originated rejoin (#298 review).
