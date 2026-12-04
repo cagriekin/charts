@@ -19,7 +19,7 @@ tests:
       # This suite is shared with pgvector (symlinked), whose fullname adds -pgvector.
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '^sum\(last_over_time\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[71s\]\)\) > 1$'
+          pattern: '^sum\(last_over_time\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[71s\]\) and on\(instance, job\) up\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 1$'
       - equal:
           path: spec.groups[0].rules[1].for
           value: 71s
@@ -35,7 +35,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '\[131s\]\)\) > 1$'
+          pattern: '\[131s\]\) and on\(instance, job\) up\{ [^}]* \}\) > 1$'
       - equal:
           path: spec.groups[0].rules[1].for
           value: 131s
@@ -105,7 +105,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '\[200s\]\)\) > 1$'
+          pattern: '\[200s\]\) and on\(instance, job\) up\{ [^}]* \}\) > 1$'
       - equal:
           path: spec.groups[0].rules[1].for
           value: 200s
@@ -120,7 +120,9 @@ tests:
       - failedTemplate:
           errorPattern: 'leaderSampleMaxAgeSeconds is 9; an explicit cutoff must be from 60 to 299 seconds'
 
-  - it: an explicit cutoff of 300 or more fails
+  # The schema (0..299) rejects these first; tests/test-template.sh checks the template guard
+  # with --skip-schema-validation.
+  - it: an explicit cutoff of 300 or more fails (schema)
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 300
@@ -138,7 +140,7 @@ tests:
       ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 70
     asserts:
       - failedTemplate:
-          errorPattern: 'leaderSampleMaxAgeSeconds \(70\) must be greater than 2x the agent scrape interval plus its scrape timeout \(70s from serviceMonitor\.interval 30s and scrapeTimeout 10s'
+          errorPattern: 'leaderSampleMaxAgeSeconds \(70\) must be greater than 2x the agent scrape interval plus its scrape timeout: 2 x 30s \+ 10s = 70s'
 
   - it: an explicit window 1s above 2 x interval + scrapeTimeout renders
     set:
@@ -148,7 +150,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '\[71s\]\)\) > 1$'
+          pattern: '\[71s\]\) and on\(instance, job\) up\{ [^}]* \}\) > 1$'
 
   # An empty, "0" or nulled scrapeTimeout is Prometheus's global default, which Prometheus caps
   # at the interval, so the interval is the bound.
@@ -160,7 +162,7 @@ tests:
       ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 90
     asserts:
       - failedTemplate:
-          errorPattern: '\(90s from serviceMonitor\.interval 30s'
+          errorPattern: '2 x 30s \+ 30s = 90s'
 
   - it: a nulled scrapeTimeout is treated like an empty one
     set:
@@ -170,7 +172,7 @@ tests:
       ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 90
     asserts:
       - failedTemplate:
-          errorPattern: '\(90s from serviceMonitor\.interval 30s'
+          errorPattern: '2 x 30s \+ 30s = 90s'
 
   - it: a scrapeTimeout longer than the interval fails the render
     set:
@@ -181,7 +183,7 @@ tests:
       - failedTemplate:
           errorPattern: 'scrapeTimeout "40s" is longer than serviceMonitor\.interval "30s"'
 
-  - it: a negative leaderSampleMaxAgeSeconds fails the render
+  - it: a negative leaderSampleMaxAgeSeconds fails the render (schema)
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: -1

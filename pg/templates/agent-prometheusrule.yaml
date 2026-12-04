@@ -41,9 +41,19 @@ spec:
                  is_leader=1 was returned for the 5m lookback beside the new leader's 1: a
                  failover across a Prometheus restart paged as a split-brain. The range selector
                  also skips the staleness marker a single failed scrape writes, so a live agent is
-                 not dropped for one evaluation, which would reset the hold. With no cutoff (the
-                 scrape interval is not the chart's to know) the rule is the unfiltered 2.9.0
-                 one, byte for byte.
+                 not dropped for one evaluation, which would reset the hold.
+
+                 `and on(instance, job) up` keeps only agents whose scrape target still exists. A
+                 failed scrape records up=0, so the agent stays counted; a deleted pod's target
+                 is removed and its `up` gets a staleness marker, so its last is_leader=1 drops
+                 out at once, as the instant selector did in 2.9.0. Without it, a rolling update
+                 that moves leadership twice inside one window kept two deleted leaders' 1s in
+                 the sum past the hold and paged a split-brain that never happened. In the
+                 Prometheus-restart case no marker was written for `up` either, so there the
+                 window is what drops the old leader.
+
+                 With no cutoff (the scrape interval is not the chart's to know) the rule is the
+                 unfiltered 2.9.0 one, byte for byte.
 
                  The hold equals the cutoff (60 to 299s, see pg.leaderSampleMaxAge). The old
                  leader's last sample still counts for up to the cutoff after it was taken, so
@@ -62,7 +72,7 @@ spec:
           {{- $hold := "1m" }}
           {{- if $leaderMaxAge }}
           {{- $hold = printf "%ss" $leaderMaxAge }}
-          expr: sum(last_over_time(pg_ha_agent_is_leader{ {{ $m }} }[{{ $leaderMaxAge }}s])) > 1
+          expr: sum(last_over_time(pg_ha_agent_is_leader{ {{ $m }} }[{{ $leaderMaxAge }}s]) and on(instance, job) up{ {{ $m }} }) > 1
           {{- else }}
           expr: sum(pg_ha_agent_is_leader{ {{ $m }} }) > 1
           {{- end }}

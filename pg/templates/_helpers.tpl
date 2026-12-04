@@ -1914,7 +1914,7 @@ interval unknown the rule is the 2.9.0 one either way, so `--reuse-values` from 
 {{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is %d; an explicit cutoff must be from 60 to 299 seconds. It is also the alert's hold: below 60 it is most likely a typo and buys nothing over the 1m hold, and at or past Prometheus's default 5m lookback it filters nothing while delaying the page. Use 0 to derive it from the agent ServiceMonitor interval, or e.g. 90 for a 30s scrape interval." $age) -}}
 {{- end -}}
 {{- if and (gt $ivMs 0) (le (mul $age 1000) $minMs) -}}
-{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%d) must be greater than 2x the agent scrape interval plus its scrape timeout (%vs from serviceMonitor.interval %v and scrapeTimeout %v; an unset scrapeTimeout counts as the interval). The newest is_leader sample can be up to interval + scrapeTimeout old when queried, and one failed or late scrape adds another interval; a smaller window lets the count drop below 2, which resets the alert's hold, so it may never fire during a real split-brain. Set it to 0 to derive it, raise it, or shorten the interval." $age (divf $minMs 1000.0) .Values.ha.agent.monitoring.serviceMonitor.interval .Values.ha.agent.monitoring.serviceMonitor.scrapeTimeout) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%d) must be greater than 2x the agent scrape interval plus its scrape timeout: 2 x %vs + %vs = %vs, from serviceMonitor.interval and scrapeTimeout (an empty, \"0\" or null scrapeTimeout counts as the interval). The newest is_leader sample can be up to interval + scrapeTimeout old when queried, and one failed or late scrape adds another interval; a smaller window lets the count drop below 2, which resets the alert's hold, so it may never fire during a real split-brain. Set it to 0 to derive it, raise it, or shorten the interval." $age (divf $ivMs 1000.0) (divf $toMs 1000.0) (divf $minMs 1000.0)) -}}
 {{- end -}}
 {{- $age -}}
 {{- end -}}
@@ -1930,15 +1930,19 @@ int64), fails naming `key`.
 */ -}}
 {{- define "pg.promDurationMs" -}}
 {{- $v := .value -}}
-{{- if not (regexMatch "^(|0|([0-9]{1,9}y)?([0-9]{1,9}w)?([0-9]{1,9}d)?([0-9]{1,9}h)?([0-9]{1,9}m)?([0-9]{1,9}s)?([0-9]{1,9}ms)?)$" $v) -}}
+{{- if not (regexMatch "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$" $v) -}}
 {{- fail (printf "%s %q is not a Prometheus duration. Use whole numbers with units in the order y w d h m s ms, e.g. \"30s\" or \"1m30s\"." .key $v) -}}
 {{- end -}}
 {{- $ms := 0 -}}
 {{- $mult := dict "ms" 1 "s" 1000 "m" 60000 "h" 3600000 "d" 86400000 "w" 604800000 "y" 31536000000 -}}
 {{- range $tok := regexFindAll "[0-9]+(ms|y|w|d|h|m|s)" $v -1 -}}
-{{- $n := regexFind "^[0-9]+" $tok | atoi -}}
+{{- $digits := regexReplaceAll "^0+" (regexFind "^[0-9]+" $tok) "" -}}
 {{- $u := regexReplaceAll "^[0-9]+" $tok "" -}}
-{{- /* Bound each term before multiplying, so a huge count cannot wrap int64. */ -}}
+{{- /* Bound each term before converting and multiplying, so a huge count can neither
+       overflow atoi (which would read as 0) nor wrap int64. Ten or more significant digits
+       is over 24h in every unit, the smallest being 1000000000ms. */ -}}
+{{- if gt (len $digits) 9 -}}{{- $ms = 86400001 -}}{{- break -}}{{- end -}}
+{{- $n := $digits | default "0" | atoi -}}
 {{- if gt $n (div 86400000 (index $mult $u)) -}}{{- $ms = 86400001 -}}{{- break -}}{{- end -}}
 {{- $ms = add $ms (mul $n (index $mult $u)) -}}
 {{- end -}}

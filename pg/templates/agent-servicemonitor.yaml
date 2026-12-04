@@ -33,6 +33,12 @@ spec:
   endpoints:
     - port: agent-metrics
       path: /metrics
-      interval: {{ .Values.ha.agent.monitoring.serviceMonitor.interval }}
-      scrapeTimeout: {{ .Values.ha.agent.monitoring.serviceMonitor.scrapeTimeout }}
+      {{- /* Empty, "0" or null leaves the field to Prometheus's global default, so it is
+             omitted: an unquoted 0 would render as a YAML integer the CRD rejects (#408). */}}
+      {{- range $k := list "interval" "scrapeTimeout" }}
+      {{- $v := index $.Values.ha.agent.monitoring.serviceMonitor $k | default "" | toString | trim }}
+      {{- if not (has $v (list "" "0")) }}
+      {{ $k }}: {{ $v | quote }}
+      {{- end }}
+      {{- end }}
 {{- end }}

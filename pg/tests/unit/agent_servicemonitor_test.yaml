@@ -32,9 +32,42 @@ tests:
       - failedTemplate:
           errorPattern: 'is longer than 24h'
 
-  - it: an empty interval still renders (Prometheus's global default)
+  - it: a 24h interval renders, one more millisecond fails
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 1d1ms
+    asserts:
+      - failedTemplate:
+          errorPattern: 'interval "1d1ms" is longer than 24h'
+
+  - it: a ten-digit count is over 24h in any unit, not a parse error
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: 1000000000ms
+    asserts:
+      - failedTemplate:
+          errorPattern: 'is longer than 24h'
+
+  # Empty, "0" or null is Prometheus's global default: the field is omitted, because an unquoted
+  # 0 renders as a YAML integer the ServiceMonitor CRD rejects.
+  - it: an empty interval is omitted
     set:
       ha.agent.monitoring.serviceMonitor.enabled: true
       ha.agent.monitoring.serviceMonitor.interval: ""
     asserts:
-      - notFailedTemplate: {}
+      - notExists:
+          path: spec.endpoints[0].interval
+      - equal:
+          path: spec.endpoints[0].scrapeTimeout
+          value: 10s
+
+  - it: a "0" interval and a null scrapeTimeout are omitted
+    set:
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.serviceMonitor.interval: "0"
+      ha.agent.monitoring.serviceMonitor.scrapeTimeout: null
+    asserts:
+      - notExists:
+          path: spec.endpoints[0].interval
+      - notExists:
+          path: spec.endpoints[0].scrapeTimeout

@@ -19,7 +19,9 @@
   old leader's last `is_leader=1` stayed visible for the 5m lookback beside the new leader's
   `1`, and the rule read two leaders. With a window (above) the rule counts each agent by its
   newest sample inside it (`last_over_time`), so the stale sample drops out, and one failed
-  scrape of a live agent no longer drops it for an evaluation. The alert holds for the window
+  scrape of a live agent no longer drops it for an evaluation; an agent whose scrape target is
+  gone (a deleted pod) still drops out at once (`and on(instance, job) up`), so a rolling update
+  that moves leadership twice does not page. The alert holds for the window
   instead of 1m, because the old leader's last sample keeps counting for up to that long after
   a failover; a real split-brain still fires, after the window.
 
