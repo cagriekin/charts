@@ -256,7 +256,7 @@ func (c Config) RestoreStatusPath() string {
 // a restart mid-replay could not tell it from a standby that inherited recovery.signal. Beside
 // PGDATA for the same reason as the record: a clone must not copy it.
 func (c Config) StagedRestorePath() string {
-	return filepath.Join(filepath.Dir(c.PGDATA), "pg-ha-staged-restore")
+	return filepath.Join(filepath.Dir(filepath.Clean(c.PGDATA)), "pg-ha-staged-restore")
 }
 
 // defaultControlAddr is the control API's listen address. Deliberately NOT the

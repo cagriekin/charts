@@ -236,7 +236,7 @@ func TestUnprovenPrimaryStateRecoverySignalRefusesUntilResolved(t *testing.T) {
 
 // recovery.signal without a stop target on primary-state data has nothing to strip; removing it
 // could cut an end-of-archive restore short, so it stays.
-func TestPrimaryStateRecoverySignalWithoutTargetIsKept(t *testing.T) {
+func TestPrimaryStateRecoverySignalWithoutTargetIsALeftover(t *testing.T) {
 	pm := &fakePostmaster{}
 	a := newTestAgent(t, pm, &fakeDCS{leader: true})
 	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte("restore_command = 'x'\n"), 0o600); err != nil {
@@ -250,8 +250,10 @@ func TestPrimaryStateRecoverySignalWithoutTargetIsKept(t *testing.T) {
 	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartLocal}, obs); err != nil {
 		t.Fatalf("act: %v", err)
 	}
-	if !pm.started || !exists(t, a, "recovery.signal") {
-		t.Fatal("recovery.signal without a target must be kept")
+	// #406 review: with no label and no restore claim this is the leftover of a restore that
+	// promoted in standby mode; kept, every restart would re-enter archive recovery.
+	if !pm.started || exists(t, a, "recovery.signal") {
+		t.Fatal("recovery.signal without a target or a claim on primary data must go")
 	}
 }
 
@@ -856,9 +858,9 @@ func TestPausedServerKeepsRecoveryTargetUntilResumed(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{running: true}, &fakeDCS{leader: true})
 	ex := &sqlSpyExec{}
 	a.prober = execProber(ex)
-	writePGDATAFiles(t, a)
+	writePGDATAFiles(t, a, "recovery.signal")
 	a.dropRestoreLeftoversIfOutOfRecovery(context.Background(), reconcile.Observation{Paused: true, HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}})
-	if len(ex.sql) != 0 {
+	if len(ex.sql) != 0 || !exists(t, a, "recovery.signal") {
 		t.Fatalf("a paused server must not be altered, sql = %v", ex.sql)
 	}
 }
@@ -912,16 +914,13 @@ func TestStandbyDataRestoreKeepsTargetOnlyWithMarker(t *testing.T) {
 	}
 }
 
-// #406 review: targets are cleared before recovery.signal; when the signal cannot be removed the
-// cleanup records it as a leftover, so the retry (signal, no stop target) does not read it as a
-// restore to the end of the archive and start primary data in archive recovery.
+// #406 review: targets are cleared before recovery.signal. When the signal cannot be removed, the
+// retry sees it without a stop target, and with no claim that is still a leftover, so primary data
+// never starts in archive recovery on it.
 func TestHalfFinishedCleanupTreatsSignalAsLeftover(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{leader: true})
 	writePGDATAFiles(t, a, "recovery.signal")
 	fakeControlData(t, a, "shut down")
-	if err := os.WriteFile(a.leftoverSignalPath(), []byte("reason=test\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(a.cfg.PGDATA, "postgresql.auto.conf"), []byte("restore_command = 'x'\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -929,9 +928,55 @@ func TestHalfFinishedCleanupTreatsSignalAsLeftover(t *testing.T) {
 		t.Fatalf("clear: %v", err)
 	}
 	if exists(t, a, "recovery.signal") {
-		t.Fatal("a recorded leftover recovery.signal must go on the retry")
+		t.Fatal("a stop-less recovery.signal without a claim must go on the retry")
 	}
-	if _, err := os.Stat(a.leftoverSignalPath()); !os.IsNotExist(err) {
-		t.Fatalf("the leftover record must go with it, stat: %v", err)
+}
+
+// #406 review: a staged restore that promoted itself and died before a tick saw it out of recovery
+// (and before a checkpoint moved the timeline) reads in production on the staged timeline; the
+// recorded staging state shows it promoted, so the target goes instead of being replayed again.
+func TestStagedRestorePromotedBeforeCheckpointDropsTarget(t *testing.T) {
+	pm := &fakePostmaster{}
+	a := newTestAgent(t, pm, &fakeDCS{})
+	writePGDATAFiles(t, a, "standby.signal")
+	fakeControlDataTL(t, a, "in production", 3)
+	if err := os.WriteFile(a.cfg.StagedRestorePath(), []byte("stagedAt=x\ntimeline=3\nstate=shut down\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	obs := reconcile.Observation{Local: reconcile.LocalState{HasData: true, Running: false, InRecovery: false}}
+	if err := a.act(context.Background(), reconcile.Decision{Action: reconcile.StartRecovery}, obs); err != nil {
+		t.Fatalf("act: %v", err)
+	}
+	if autoConfHasTargets(t, a) {
+		t.Fatal("a staged restore that already promoted must lose its target")
+	}
+	if _, err := os.Stat(a.cfg.StagedRestorePath()); !os.IsNotExist(err) {
+		t.Fatalf("the marker must go with it, stat: %v", err)
+	}
+}
+
+// #406 review: a failed ALTER SYSTEM RESET (allow_alter_system=off) is retried at most once a
+// minute, not on every tick.
+func TestFailedTargetResetIsThrottled(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{running: true}, &fakeDCS{leader: true})
+	ex := &failingSQLExec{}
+	a.prober = execProber(ex)
+	writePGDATAFiles(t, a)
+	obs := reconcile.Observation{HoldLease: true, Local: reconcile.LocalState{HasData: true, Running: true}}
+	a.dropRestoreLeftoversIfOutOfRecovery(context.Background(), obs)
+	first := ex.calls
+	if first == 0 {
+		t.Fatal("the reset must be attempted")
+	}
+	a.dropRestoreLeftoversIfOutOfRecovery(context.Background(), obs)
+	if ex.calls != first {
+		t.Fatalf("a failed reset must not be retried on the next tick: calls %d -> %d", first, ex.calls)
+	}
+}
+
+type failingSQLExec struct{ calls int }
+
+func (e *failingSQLExec) Run(context.Context, []string, string, ...string) (string, error) {
+	e.calls++
+	return "", errors.New("ERROR:  ALTER SYSTEM is not allowed in this environment")
 }

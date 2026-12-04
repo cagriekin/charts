@@ -864,12 +864,13 @@ func (p *Prober) ResetRecoveryTargets(ctx context.Context, ci ConnInfo, names []
 			return fmt.Errorf("refusing to reset %q: not a recovery_target* setting", n)
 		}
 	}
+	var errs []error
 	for _, n := range names {
 		if _, err := p.psql(ctx, ci, QueryWrite, "ALTER SYSTEM RESET "+n+";"); err != nil {
-			return fmt.Errorf("alter system reset %s: %w", n, err)
+			errs = append(errs, fmt.Errorf("alter system reset %s: %w", n, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // SSLActive reports what the RUNNING postmaster answers for `SHOW ssl`, which is the only

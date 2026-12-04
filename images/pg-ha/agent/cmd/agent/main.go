@@ -316,6 +316,9 @@ type agent struct {
 	// paused and towards keeping the highwater armed, and it is re-read every tick.
 	lastMarker   k8s.Marker
 	lastMarkerOK bool
+	// resetTargetsRetryAt throttles the ALTER SYSTEM RESET of a finished restore's recovery target
+	// after a failure (#406 review).
+	resetTargetsRetryAt time.Time
 	// markerReadThisTick is whether this tick's observe() read the marker itself rather than
 	// reusing lastMarker; the promote handoff guard trusts a.handoff only then (#389).
 	markerReadThisTick bool
@@ -3909,21 +3912,13 @@ func (a *agent) resolveRecoveryFiles(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if inFlight && hasSig {
-		leftover, lerr := a.leftoverSignalRecorded()
-		if lerr != nil {
-			return lerr
-		}
-		if leftover {
-			inFlight, why = false, "an earlier start classified this recovery.signal as a leftover and could not remove it"
-		}
-	}
 	if inFlight {
 		a.log.Info("keeping the recovery target: a restore is in flight", "reason", why, "recoverySignal", hasSig)
 		return nil
 	}
-	// Targets first (#406 review): the auto.conf rewrite is the step that can fail, and a failure
-	// after recovery.signal was gone would leave the next start classifying without it.
+	// Targets first (#406 review): the auto.conf rewrite is the step that can fail. If the signal
+	// removal fails after it, the retry classifies the same signal without a stop target, which
+	// restoreInFlight still reads as a leftover (no claim, or an adopted one).
 	removed, err := pgconf.RemoveRecoveryTargets(autoConf)
 	if err != nil {
 		return fmt.Errorf("clear stale recovery targets before starting: %w", err)
@@ -3934,17 +3929,10 @@ func (a *agent) resolveRecoveryFiles(ctx context.Context) error {
 	}
 	if hasSig {
 		if err := os.Remove(recSig); err != nil {
-			// The targets are gone already; without them the retry would read this signal as a
-			// restore to the end of the archive and start primary data in archive recovery. Put
-			// a stop-less leftover on record first (#406 review).
-			if merr := atomicfile.WriteString(a.leftoverSignalPath(), "reason="+why+"\n", 0o600); merr != nil {
-				return fmt.Errorf("remove leftover recovery.signal: %w; and record it as a leftover: %w", err, merr)
-			}
 			return fmt.Errorf("remove leftover recovery.signal: %w", err)
 		}
 		a.log.Warn("removed a leftover recovery.signal: no restore is in flight", "path", recSig, "reason", why)
 	}
-	a.dropLeftoverSignalRecord()
 	a.dropStagedRestore("no restore is in flight on this data directory")
 	return nil
 }
@@ -4020,6 +4008,14 @@ func (a *agent) restoreInFlight(ctx context.Context, hasSig, hasStopTarget bool)
 	if staged.present && staged.timelineOK && ci.TimelineOK && ci.Timeline > staged.timeline {
 		return false, fmt.Sprintf("pg_control says %s on timeline %d, past the staged restore's timeline %d: the restore promoted, so its recovery files are leftovers", ci.State, ci.Timeline, staged.timeline), nil
 	}
+	if staged.present && staged.state != "" && staged.state != "in production" && ci.State == "in production" {
+		// A fast promote leaves the checkpoint timeline behind until the next checkpoint, but
+		// moves the cluster state at once: staged from a stopped copy and now in production, the
+		// restore promoted, even if the node died before a tick saw it out of recovery (#406
+		// review). A restore staged from a running primary's snapshot reads in production from
+		// the start, so for it only the timeline tells.
+		return false, "pg_control says in production, and the staged restore was recorded as " + staged.state + ": the restore promoted, so its recovery files are leftovers", nil
+	}
 	if staged.present {
 		// Checked before recovery.signal: a restore staged in standby mode (standby.signal and a
 		// target) has none, and standby mode honours the target (#406 review).
@@ -4036,7 +4032,12 @@ func (a *agent) restoreInFlight(ctx context.Context, hasSig, hasStopTarget bool)
 	case rec.AdoptedAt != "":
 		return false, "pg_control says " + ci.State + " and the restore record was adopted: this volume served as primary on that restore, so recovery.signal is a leftover", nil
 	case !hasStopTarget:
-		return true, "pg_control says " + ci.State + " with recovery.signal and no recovery target: nothing to strip, and removing the signal could cut a restore to the end of the archive short", nil
+		// Almost always the leftover of a restore that promoted in standby mode with only an
+		// action or timeline setting; kept, it would send this primary into archive recovery and
+		// onto a new timeline on every restart, or FATAL without restore_command (#406 review).
+		// Known limitation: a restore to the end of the archive staged from a primary's cold
+		// copy or snapshot with no label and no restore record needs the staged-restore marker.
+		return false, "pg_control says " + ci.State + " with recovery.signal, no recovery target and no restore claim: the leftover of a restore that promoted", nil
 	}
 	return false, "", fmt.Errorf("recovery.signal and a recovery target sit on data that pg_control says is %s, with no backup_label and no restore record: either a restore staged from a cold copy or storage snapshot, or the leftover of a restore that already promoted; the agent cannot tell which. For a restore, create %s and the target is kept; for a leftover, remove %s and the target is cleared",
 		ci.State, a.cfg.StagedRestorePath(), filepath.Join(a.cfg.PGDATA, "recovery.signal"))
@@ -4076,35 +4077,14 @@ func (a *agent) labelledRestoreInFlight(ctx context.Context, label string, hasSi
 	return true, "backup_label of a restore that has not started", nil
 }
 
-// leftoverSignalPath records a recovery.signal a start classified as a leftover but could not
-// remove after clearing the targets (#406 review), beside PGDATA like the staged-restore marker.
-func (a *agent) leftoverSignalPath() string {
-	return filepath.Join(filepath.Dir(filepath.Clean(a.cfg.PGDATA)), "pg-ha-leftover-recovery-signal")
-}
-
-func (a *agent) leftoverSignalRecorded() (bool, error) {
-	_, err := os.Stat(a.leftoverSignalPath())
-	if err == nil {
-		return true, nil
-	}
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	return false, fmt.Errorf("stat %s: %w", a.leftoverSignalPath(), err)
-}
-
-func (a *agent) dropLeftoverSignalRecord() {
-	if err := os.Remove(a.leftoverSignalPath()); err != nil && !os.IsNotExist(err) {
-		a.log.Warn("could not remove the leftover-recovery.signal record", "path", a.leftoverSignalPath(), "err", err)
-	}
-}
-
 // stagedRestore is the staged-restore marker as read back. timeline is the pg_control timeline the
 // agent recorded when it first kept the restore's target; an operator's marker carries none.
 type stagedRestore struct {
 	present    bool
 	timeline   pg.Timeline
 	timelineOK bool
+	// state is pg_control's cluster state at staging, "" on an operator's marker.
+	state string
 }
 
 // markStagedRestore records that this node kept a staged restore's target (#406 review), with the
@@ -4120,7 +4100,7 @@ func (a *agent) markStagedRestore(ctx context.Context) error {
 	if !ci.TimelineOK {
 		return fmt.Errorf("read pg_control to record the staged restore's timeline: no checkpoint timeline in pg_controldata output")
 	}
-	body := fmt.Sprintf("stagedAt=%s\ntimeline=%d\n", time.Now().UTC().Format(time.RFC3339), ci.Timeline)
+	body := fmt.Sprintf("stagedAt=%s\ntimeline=%d\nstate=%s\n", time.Now().UTC().Format(time.RFC3339), ci.Timeline, ci.State)
 	if err := atomicfile.WriteString(a.cfg.StagedRestorePath(), body, 0o600); err != nil {
 		return fmt.Errorf("record the staged restore so a restart keeps its target: %w", err)
 	}
@@ -4137,7 +4117,12 @@ func (a *agent) readStagedRestore() (stagedRestore, error) {
 	}
 	s := stagedRestore{present: true}
 	for _, ln := range strings.Split(string(b), "\n") {
-		v, ok := strings.CutPrefix(strings.TrimSpace(ln), "timeline=")
+		ln = strings.TrimSpace(ln)
+		if v, ok := strings.CutPrefix(ln, "state="); ok {
+			s.state = v
+			continue
+		}
+		v, ok := strings.CutPrefix(ln, "timeline=")
 		if !ok {
 			continue
 		}

@@ -536,7 +536,7 @@ const CloneLabel = "pg-ha-agent clone"
 // MovedRecoverySignalPath is the marker RejoinForceRewind leaves while recovery.signal is out of
 // PGDATA for pg_rewind (#406 review). Beside PGDATA, so neither pg_rewind nor a clone touches it.
 func MovedRecoverySignalPath(dataDir string) string {
-	return filepath.Join(filepath.Dir(dataDir), "pg-ha-rewind-moved-recovery-signal")
+	return filepath.Join(filepath.Dir(filepath.Clean(dataDir)), "pg-ha-rewind-moved-recovery-signal")
 }
 
 // RestoreMovedRecoverySignal puts back a recovery.signal a rewind moved aside and could not
