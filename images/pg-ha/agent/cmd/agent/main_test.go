@@ -127,6 +127,7 @@ func TestLogStartupConfigNamesTheKubeconfigRoute(t *testing.T) {
 // --- fakes for the act() path ---
 
 type fakePostmaster struct {
+	startErr  error // returned by Start, which then starts nothing
 	started   bool
 	stopped   bool
 	stopMode  process.StopMode
@@ -139,9 +140,17 @@ type fakePostmaster struct {
 	stopErr            error
 	deadOnStop         bool
 	stopCtxHadDeadline bool
+	// outputTail is what OutputTail returns: the stderr of the last start (#404).
+	outputTail string
 }
 
-func (f *fakePostmaster) Start(context.Context) error { f.started = true; return nil }
+func (f *fakePostmaster) Start(context.Context) error {
+	if f.startErr != nil {
+		return f.startErr
+	}
+	f.started = true
+	return nil
+}
 func (f *fakePostmaster) Stop(ctx context.Context, m process.StopMode) error {
 	f.stopped, f.stopMode = true, m
 	_, f.stopCtxHadDeadline = ctx.Deadline()
@@ -162,7 +171,8 @@ func (f *fakePostmaster) Reload(context.Context) error {
 	f.reloaded = true
 	return f.reloadErr
 }
-func (f *fakePostmaster) Running() bool { return f.running }
+func (f *fakePostmaster) Running() bool      { return f.running }
+func (f *fakePostmaster) OutputTail() string { return f.outputTail }
 
 type fakeDCS struct {
 	released bool
@@ -176,6 +186,8 @@ type fakeDCS struct {
 	// candidacySet/candidate record the last SetCandidate call (#275).
 	candidacySet bool
 	candidate    bool
+	// holder is what Leader() reports: the current lease holder's identity. Default "".
+	holder string
 }
 
 func (f *fakeDCS) Run(context.Context, string, dcs.Callbacks) {}
@@ -190,7 +202,7 @@ func (f *fakeDCS) IsLeader() bool {
 	}
 	return f.leader
 }
-func (f *fakeDCS) Leader() string { return "" }
+func (f *fakeDCS) Leader() string { return f.holder }
 func (f *fakeDCS) Release()       { f.released = true }
 func (f *fakeDCS) SetCandidate(c bool) {
 	f.candidacySet = true
@@ -300,6 +312,7 @@ func newFollowTestAgentWithPM(t *testing.T, ex *scriptedExec, pm *fakePostmaster
 		prober: execProber(ex),
 		sup:    process.NewSupervisor(pm),
 		metr:   observe.New(),
+		health: &selfHealthTracker{grace: 15 * time.Second},
 	}
 }
 
@@ -669,11 +682,12 @@ func TestActResetsFollowLatchOnNonFollow(t *testing.T) {
 func newTestAgent(t *testing.T, pm *fakePostmaster, d *fakeDCS) *agent {
 	t.Helper()
 	return &agent{
-		cfg:  &config.Config{PGDATA: t.TempDir(), RenewDeadline: 2 * time.Second},
-		log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-		dcs:  d,
-		sup:  process.NewSupervisor(pm),
-		metr: observe.New(),
+		cfg:    &config.Config{PGDATA: t.TempDir(), RenewDeadline: 2 * time.Second},
+		log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		dcs:    d,
+		sup:    process.NewSupervisor(pm),
+		metr:   observe.New(),
+		health: &selfHealthTracker{grace: 15 * time.Second},
 	}
 }
 
@@ -3713,6 +3727,8 @@ type rewindStubMech struct {
 	rejoinErrs []error
 	rejoins    int
 	reclones   int
+	clones     int
+	cloneErr   error
 }
 
 func (m *rewindStubMech) GenerateConfig(context.Context, mechanism.NodeIdentity, mechanism.ConfigOpts) error {
@@ -3720,7 +3736,10 @@ func (m *rewindStubMech) GenerateConfig(context.Context, mechanism.NodeIdentity,
 }
 func (m *rewindStubMech) Promote(context.Context) error                { return nil }
 func (m *rewindStubMech) Follow(context.Context, mechanism.Conn) error { return nil }
-func (m *rewindStubMech) Clone(context.Context, mechanism.Conn) error  { return nil }
+func (m *rewindStubMech) Clone(context.Context, mechanism.Conn) error {
+	m.clones++
+	return m.cloneErr
+}
 func (m *rewindStubMech) ReclonePreserving(context.Context, mechanism.Conn) error {
 	m.reclones++
 	return nil

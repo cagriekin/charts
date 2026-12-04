@@ -230,6 +230,22 @@ type agent struct {
 	// that is briefly down -- looks identical for a tick or two, so the signal has to persist.
 	standbyNoReceiverTicks int
 
+	// Failed standby starts (#404). startStandby marks every start of data in recovery pending;
+	// observeStandbyStartFailures counts it once the postmaster it launched is seen dead without
+	// having served AND its stderr shows a recovery-specific PANIC, and clears the count once a
+	// start has served for standbyServeProof. In memory on purpose: an agent restart costs at most
+	// standbyStartFailureLimit more failed starts, well under a minute for a start that PANICs, and
+	// nothing here deletes data (the re-clone keeps the old copy).
+	standbyStartPending  bool
+	standbyStartFailures int
+	standbyServingSince  time.Time
+	// unstartablePaused is the previous tick's pause state, so a resume can drop the count.
+	unstartablePaused bool
+	// unstartableRecloneRefused: recloneUnstartable refused (space, cluster identity, holder,
+	// running postmaster). Cleared on the next counted failed start, so a refusal interleaves the
+	// re-clone retry with ordinary start/rejoin attempts instead of blocking them every tick.
+	unstartableRecloneRefused bool
+
 	// standbyLastProgressLSN is the furthest WAL position seen while counting receiver-less
 	// ticks, so observeStandbyStall can tell a node that is still MAKING PROGRESS from a wedged
 	// one (#288 review). Zero value = nothing observed yet.
@@ -364,8 +380,10 @@ type agent struct {
 	// postmaster); snap is the per-tick state the API serves, so a request costs no
 	// probes; pgbr reads the pgBackRest repository and the restore outcome file.
 	intents chan intentRequest
-	snap    atomic.Pointer[control.Snapshot]
-	pgbr    pgbackrest.Client
+	// lastTickAction is the previous tick's decision, for earnsFollowUp. Reconcile goroutine only.
+	lastTickAction reconcile.Action
+	snap           atomic.Pointer[control.Snapshot]
+	pgbr           pgbackrest.Client
 
 	// rehashedManagedUsers latches once the md5->scram managed-user re-hash has
 	// succeeded on this node as primary (#199). It runs once per process on the first
@@ -619,8 +637,16 @@ func (a *agent) run() {
 		a.log.Error("boot", "err", err)
 	}
 
-	ticker := time.NewTicker(a.cfg.ReconcileInterval)
-	defer ticker.Stop()
+	// A timer, not a ticker: the next tick is due ReconcileInterval after the last one
+	// STARTED (the ticker's cadence), but sooner after a bootstrap step (followUpDelay). The
+	// first tick runs once the first election attempt has settled (see
+	// electionSettled) instead of a fixed interval later. The wait is polled inside this
+	// select, not ahead of it, so control-API intents and shutdown are serviced throughout.
+	next := time.NewTimer(0)
+	defer next.Stop()
+	followUps := 0
+	firstTick := true
+	firstTickDeadline := time.Now().Add(a.cfg.ReconcileInterval)
 	for {
 		select {
 		case <-ctx.Done():
@@ -688,8 +714,20 @@ func (a *agent) run() {
 			}
 			ccancel()
 			return
-		case <-ticker.C:
-			a.tick(ctx)
+		case <-next.C:
+			// A timer and ctx.Done ready together are picked at random; never tick on a
+			// cancelled ctx -- the next iteration takes the shutdown path.
+			if ctx.Err() != nil {
+				continue
+			}
+			if firstTick && !electionSettled(a.dcs.IsLeader(), a.dcs.Leader(), a.cfg.PodName) && time.Now().Before(firstTickDeadline) {
+				next.Reset(firstElectionPoll)
+				continue
+			}
+			firstTick = false
+			start := time.Now()
+			changed := a.tick(ctx)
+			next.Reset(nextTickDelay(changed, &followUps, time.Since(start), a.cfg.ReconcileInterval))
 		case req := <-a.intents:
 			// Control-API node-local operations run HERE, in the reconcile goroutine, so
 			// they cannot interleave with a tick: the loop owns the postmaster, and a stop
@@ -812,10 +850,89 @@ func (a *agent) boot(ctx context.Context) error {
 		if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 			return err
 		}
-		return a.startPostgres(ctx)
+		return a.startStandby(ctx)
 	}
 	a.log.Info("boot: on-disk primary state; deferring start until reconcile confirms holdership + highwater", "state", cd.State)
 	return nil
+}
+
+// followUpDelay and maxFollowUps bound the quick re-tick after a bootstrap step (#401). A fresh
+// node's bootstrap is a chain of one action per tick (initdb or clone, then start, then a tick
+// that observes the running postmaster and reports Ready), and each link used to wait out a
+// full ReconcileInterval. Every link of initdb's chain earns a follow-up (see earnsFollowUp);
+// after a clone only the start does, and the tick after it keeps the interval. Only a SUCCESSFUL step earns a follow-up, and at most maxFollowUps in
+// a row, so a failing action retries at the normal interval and nothing counted in ticks
+// (standbyStallTicks) is shortened by more than that.
+const (
+	followUpDelay = time.Second
+	maxFollowUps  = 3
+)
+
+// followUpActions are the decisions that earn a follow-up: the two bootstrap steps, which
+// create data on an empty volume and can never make a writer. Everything that can lead to
+// one stays on the ReconcileInterval cadence it has always had (#402 review): StartLocal (a
+// lease holder's start of standby data is followed by its promote), StartRecovery (primary
+// data started read-only, then promoted), Promote, RejoinForward and RestartLocal. A failover
+// therefore keeps the full interval of margin the old primary has always had to notice the
+// loss and fence itself. Follow and StayPrimary are what a healthy node decides on every tick,
+// so listing them would run the loop at followUpDelay forever.
+var followUpActions = map[reconcile.Action]bool{
+	reconcile.BootstrapInitdb: true,
+	reconcile.BootstrapClone:  true,
+}
+
+// earnsFollowUp reports whether a successful act decided as act earns a follow-up, given the
+// action the previous tick decided. Besides followUpActions, the StartLocal right after a
+// BootstrapInitdb does: that data was created by this node a tick ago as the lease holder, so
+// starting it makes the writer the initdb already made it, and no promote follows. Any other
+// StartLocal (a standby's data, which a holder promotes next) keeps the interval.
+func earnsFollowUp(act, prev reconcile.Action) bool {
+	return followUpActions[act] || (act == reconcile.StartLocal && prev == reconcile.BootstrapInitdb)
+}
+
+// nextTickDelay is how long the loop waits before the next tick, measured from the end of
+// the one that just ran (which took elapsed). A state change earns a follow-up after
+// followUpDelay, at most maxFollowUps in a row; otherwise the next tick is due interval
+// after the last one started, or at once if that tick ran longer than interval. The run
+// resets only on a tick that changed nothing (#402 review): resetting when the cap is hit
+// would let an action that keeps "succeeding" (a postmaster that dies after every Start)
+// earn a fresh three follow-ups every fourth tick and run the loop at ~2.7x its interval.
+func nextTickDelay(changed bool, followUps *int, elapsed, interval time.Duration) time.Duration {
+	if !changed {
+		*followUps = 0
+	} else if *followUps < maxFollowUps {
+		*followUps++
+		return min(followUpDelay, interval)
+	}
+	if d := interval - elapsed; d > 0 {
+		return d
+	}
+	return 0
+}
+
+// firstElectionPoll is how often the run loop re-reads the DCS view while the first tick
+// waits for electionSettled.
+const firstElectionPoll = 100 * time.Millisecond
+
+// The first tick waits until the DCS has formed a view of the lease (electionSettled), for at
+// most one ReconcileInterval -- the delay the first tick had before #401 made it immediate.
+// A pod restarted inside LeaseDuration still finds its previous life's record naming it
+// (#402 review). Ticking before its first election attempt re-acquires that record, Decide
+// reads "another node leads" and starts primary-state data read-only (StartRecovery), then
+// promotes it a moment later: a needless timeline bump every standby must follow. On the
+// Kubernetes Lease the first attempt renews the node's own record at once, so the wait ends
+// in milliseconds. On etcd a restarted agent's new session queues behind its old key until
+// that key's TTL, so the wait runs out and the first tick keeps the pre-#401 behaviour:
+// primary-state data starts read-only and stays observable to the peer that acquires next.
+// Decide is deliberately not taught to read a self-naming record as "no leader" -- a node
+// that is not about to re-acquire (etcd, a failed Release, a parked node) would then sit
+// stopped and invisible while a peer promoted past WAL only it has.
+//
+// electionSettled reports whether the DCS view is usable for a first decision: this node
+// holds the lease, or the record names another node. An empty record (no observation yet)
+// or one naming this node without holding it is a first election attempt still pending.
+func electionSettled(isLeader bool, leader, self string) bool {
+	return isLeader || (leader != "" && leader != self)
 }
 
 // Every SQL statement the agent sends goes through a.prober on THIS goroutine -- observe, the
@@ -826,7 +943,10 @@ func (a *agent) boot(ctx context.Context) error {
 // built so that a future caller on another goroutine could only ever queue a read behind a
 // read, never behind a long write (#371). Keep it that way: a probe added to a control handler
 // or a background ticker is fine, a cached write path is not.
-func (a *agent) tick(ctx context.Context) {
+//
+// tick runs one reconcile pass. It reports whether it completed a state change that the
+// next tick should observe soon (followUpActions).
+func (a *agent) tick(ctx context.Context) bool {
 	a.metr.Beat()
 	if !a.refreshNodeCount(ctx) {
 		// No node count from any source yet: not the StatefulSet, not the env. Acting on
@@ -837,7 +957,7 @@ func (a *agent) tick(ctx context.Context) {
 		// slots. A read of spec.replicas: 0 keeps the last known count (see
 		// refreshNodeCount), so an unknown count is the only way to reach zero; skip the
 		// tick and try again next interval (#373).
-		return
+		return false
 	}
 	// Sampled BEFORE observe() so deriveServingRW can tell whether a demote completed while
 	// this tick was looking (#298 review; see the fenceGen field).
@@ -943,6 +1063,7 @@ func (a *agent) tick(ctx context.Context) {
 		a.metr.IncReconcileError()
 		a.log.Error("act", "action", dec.Action.String(), "err", err)
 	}
+	a.publishStandbyUnstartable()
 	// Converge md5 managed users to scram once this node is the serving primary (#199).
 	// Run it OUTSIDE opMu and the fence budget: it is a local-socket SQL maintenance task
 	// that touches no postmaster/mechanism state, so holding opMu (and competing with the
@@ -980,6 +1101,9 @@ func (a *agent) tick(ctx context.Context) {
 	if a.cfg.ControlEnabled {
 		a.publishSnapshot(ctx, obs, dec)
 	}
+	prev := a.lastTickAction
+	a.lastTickAction = dec.Action
+	return err == nil && earnsFollowUp(dec.Action, prev)
 }
 
 // localRestoredAt returns the FinishedAt of the last SUCCESSFUL restore on this volume, or ""
@@ -1440,6 +1564,11 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	} else {
 		a.observeStandbyStall(ctx, &o)
 	}
+	// With the marker unreadable the pause state is unknown: nothing is counted or reset that
+	// tick (Decide takes no action on it anyway).
+	if !o.MarkerUnreadable {
+		a.observeStandbyStartFailures(&o, m.Paused)
+	}
 	// Cascading replication (#29): when enabled, a standby may follow another standby
 	// (the pure cascadeFollowTarget decides; default off -> follow the primary).
 	o.Cascade = a.cfg.CascadeReplication
@@ -1503,6 +1632,13 @@ func (a *agent) observe(ctx context.Context) reconcile.Observation {
 	// from holding the Lease forever (see localSaturationAlive).
 	now = time.Now()
 	o.LocalStuck = a.health.stuck(shouldServe, o.Local.Running || a.localSaturationAlive(now), now)
+	if d, ok := a.health.recoveryOverdue(now); ok {
+		if a.sup.Running() {
+			a.log.Warn("primary restarted by self-health has not accepted connections yet; it is left running, since killing it would discard its crash-recovery progress -- check its storage if this persists", "since", d.Round(time.Second))
+		} else {
+			a.log.Warn("primary restarted by self-health exited before accepting connections; reconcile decides whether to start it -- check its log for the cause", "since", d.Round(time.Second))
+		}
+	}
 	o.LocalSaturationExpired = a.localSaturationEpisodeExpired(now)
 	// PeersPending: the holder waits (does not promote/resume) only during a true
 	// cold boot -- some peer's true position is not yet in. The latch (peersSeen)
@@ -2200,6 +2336,9 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 	case reconcile.RejoinForward:
 		return a.rejoinOnto(ctx, dec.Target)
 
+	case reconcile.RecloneLocal:
+		return a.recloneUnstartable(ctx, dec.Target)
+
 	case reconcile.BootstrapClone:
 		// Never clone from a target that is not one of this cluster's pods (#298
 		// security review): the clone source becomes primary_conninfo and dials with the
@@ -2249,7 +2388,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			a.dropUnscrubbedCopy()
 			return err
 		}
-		a.endClone()
+		a.cloneCompleted()
 		// A clone REPLACES whatever this volume was, so any initdb marker left by an earlier
 		// bootstrap attempt on this pod is now meaningless -- and actively dangerous, because a
 		// clone taken from a cluster created before the completion sentinel existed carries no
@@ -2279,7 +2418,7 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 		// Safe for the stickiness logic in cascadeFollowTarget: it only honours a latched
 		// upstream that is not the leader, and this one always is.
 		a.latchFollow(dec.Target)
-		return a.startPostgres(ctx)
+		return a.startStandby(ctx)
 
 	case reconcile.ReleaseLease:
 		// Step down: demote/stop the local writer FIRST, then release the Lease so a
@@ -2484,7 +2623,11 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 					return err
 				}
 			}
-			if err := a.startPostgres(ctx); err != nil {
+			start := a.startPostgres
+			if !primaryState {
+				start = a.startStandby
+			}
+			if err := start(ctx); err != nil {
 				return err
 			}
 			if primaryState {
@@ -2508,7 +2651,10 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			if err := process.SetRecoverySignal(a.cfg.PGDATA); err != nil {
 				return err
 			}
-			if err := a.startPostgres(ctx); err != nil {
+			// Counted like a standby start (#404): an old primary that diverged on the same
+			// timeline (the issue's loser) PANICs here exactly like a standby, and is re-cloned
+			// the same way, keeping its data beside PGDATA.
+			if err := a.startStandby(ctx); err != nil {
 				return err
 			}
 			a.metr.IncRecoveryStart()
@@ -2545,7 +2691,17 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			}
 			a.log.Warn("restart local: the postmaster did not exit before the stop deadline and was killed; starting it back up", "err", serr)
 		}
-		return a.startPostgres(ctx)
+		// The fresh postmaster is a startup, not a regression (#402 review). The tracker's
+		// unhealthyAt still dates from the wedge, so without this the very next tick would see
+		// "not serving, past grace" and SIGKILL the recovery it just started, and a single node
+		// whose recovery outlasts one tick would never come back. Only once the start succeeded:
+		// a failed start leaves nothing recovering, and marking it restarted would have the
+		// tracker report crash recovery in progress over a postmaster that is not running.
+		if err := a.startPostgres(ctx); err != nil {
+			return err
+		}
+		a.health.restarted(time.Now())
+		return nil
 
 	case reconcile.BootstrapInitdb:
 		// The entrypoint deliberately does NOT initdb on the agent path (#288). It cannot: the
@@ -2897,7 +3053,15 @@ func (a *agent) beginClone() {
 	}
 }
 
-// endClone clears the marker after a clone completes.
+// cloneCompleted clears the marker after a clone completes. Failed starts of the data it replaced
+// say nothing about the fresh copy, so the #404 count starts over.
+func (a *agent) cloneCompleted() {
+	a.resetStandbyStartFailures()
+	a.standbyServingSince = time.Time{}
+	a.endClone()
+}
+
+// endClone clears the clone-in-progress marker.
 func (a *agent) endClone() {
 	if err := os.Remove(a.cloneMarkerPath()); err != nil && !os.IsNotExist(err) {
 		a.log.Warn("remove the clone-in-progress marker", "err", err)
@@ -3015,15 +3179,8 @@ func (a *agent) discardTornClone(ctx context.Context) {
 		// Complete cluster: the base backup finished and only a later step failed. Keep it and
 		// clear the marker so a later boot does not reconsider.
 		a.log.Info("the base backup completed; keeping the data directory (a later step failed, #288)")
-		// The later step may have been the #406 scrub, or the agent died before it ran: a kept
-		// copy is scrubbed here, so a crash between the copy and its scrub cannot start a clone
-		// with a restore's target.
-		if err := a.scrubCopiedRestoreState("kept after an interrupted clone"); err != nil {
-			a.log.Error("could not scrub a kept clone; dropping it so it is cloned again (#406)", "err", err)
-			a.dropUnscrubbedCopy()
-			return
-		}
-		a.endClone()
+		// A fresh copy: the #404 count describes the data it replaced.
+		a.cloneCompleted()
 		return
 	} else if !process.ControlFileMissing(a.cfg.PGDATA) {
 		// pg_controldata failed for a reason OTHER than an absent control file -- the tool could
@@ -4757,7 +4914,7 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 			a.dropUnscrubbedCopy()
 			return err
 		}
-		a.endClone()
+		a.cloneCompleted()
 	} else {
 		// A rewind that worked ends the streak (#298 review). Without this the counter only
 		// ever cleared on the escalation itself, so two failed attempts followed by a SUCCESS
@@ -4798,7 +4955,301 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 	// dec.Target after its own clone. It also re-arms observeStandbyStall, which requires a
 	// non-empty latch, so a standby that stalls right after a rejoin can escalate again.
 	a.latchFollow(target)
-	return a.startPostgres(ctx)
+	return a.startStandby(ctx)
+}
+
+// standbyStartFailureLimit is how many consecutive starts in recovery may die on their data before
+// the data directory is treated as unstartable (#404). A start that PANICs in recovery dies within
+// a second and is retried on the next tick, so three is reached in well under a minute.
+const standbyStartFailureLimit = 3
+
+// standbyServeProof is how long a start must keep serving before it counts as good. A hot standby
+// accepts connections at consistency and can still PANIC later in replay, so one serving tick does
+// not clear the count.
+const standbyServeProof = 5 * time.Minute
+
+// startStandby starts data in recovery and marks the start pending, so a postmaster that dies
+// before it serves counts toward StandbyUnstartable whichever path launched it (#404). Marked only
+// after Start succeeds and only for a postmaster that was not already running: a failed Start
+// launched nothing, and Start on a running postmaster is a no-op, not a new start.
+func (a *agent) startStandby(ctx context.Context) error {
+	alreadyRunning := a.sup.Running()
+	if err := a.startPostgres(ctx); err != nil {
+		return err
+	}
+	if !alreadyRunning {
+		a.standbyStartPending, a.standbyServingSince = true, time.Time{}
+	}
+	return nil
+}
+
+// observeStandbyStartFailures feeds Observation.StandbyUnstartable and UnstartableRecloneBlocked.
+//
+// Pause-gated like the stall counter (#298 review): while paused the operator may stop and start
+// postgres by hand (an in-place PITR restore), so those starts are not counted, and the first tick
+// after a resume drops the count, since the data may have changed underneath it. The count is kept
+// while paused, so the page does not resolve the moment someone pauses to investigate.
+//
+// A saturated postmaster (too_many_connections) counts as serving: it is past recovery and
+// answering, only out of slots.
+func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused bool) {
+	serving := o.Local.Running || a.localSaturated
+	if !o.LocalProcessAlive && !serving {
+		a.standbyServingSince = time.Time{}
+	} else if serving && a.standbyServingSince.IsZero() {
+		a.standbyServingSince = time.Now()
+	}
+	switch {
+	case paused:
+		a.standbyStartPending = false
+	case a.unstartablePaused:
+		a.resetStandbyStartFailures()
+	case serving:
+		if time.Since(a.standbyServingSince) >= standbyServeProof {
+			a.resetStandbyStartFailures()
+		}
+	case a.standbyStartPending && !o.LocalProcessAlive:
+		// Counted when the exit is observed, so the limit is reached by the third failed start,
+		// not the fourth. A postmaster that is still alive (replaying) stays pending.
+		a.standbyStartPending = false
+		if evidence := dataUnrecoverableEvidence(a.sup.OutputTail()); evidence != "" {
+			a.standbyStartFailures++
+			a.unstartableRecloneRefused = false
+			a.log.Warn("standby start failed on its data", "evidence", evidence, "failures", a.standbyStartFailures, "limit", standbyStartFailureLimit)
+		} else {
+			a.log.Info("standby start exited before serving with no sign of unusable data; not counted toward a re-clone")
+		}
+	}
+	a.unstartablePaused = paused
+	o.StandbyUnstartable = !paused && a.standbyStartFailures >= standbyStartFailureLimit
+	if o.StandbyUnstartable {
+		kept, err := a.keptUnstartableCopies()
+		switch {
+		case err != nil:
+			// Fail closed: without knowing whether a kept copy exists, another re-clone could
+			// fill the volume with a second one.
+			a.log.Warn("check for a copy kept by an earlier re-clone; not re-cloning", "err", err)
+		case len(kept) > 0:
+			a.log.Warn("a copy kept by an earlier re-clone is still beside PGDATA; not re-cloning until it is removed", "kept", kept)
+		}
+		o.UnstartableRecloneBlocked = err != nil || len(kept) > 0 || a.unstartableRecloneRefused
+	}
+}
+
+// resetStandbyStartFailures ends a #404 episode: the count, the pending start and a refusal.
+func (a *agent) resetStandbyStartFailures() {
+	a.standbyStartPending, a.standbyStartFailures, a.unstartableRecloneRefused = false, 0, false
+}
+
+// publishStandbyUnstartable sets pg_ha_agent_standby_unstartable after act: starts keep failing on
+// the data, and the node is not serving. A re-clone that starts drops it for its duration
+// (recloneUnstartable) and a completed one clears the count (endClone), so the gauge pages exactly
+// when nothing automatic is converging the node, whichever guard stopped it. A start that serves
+// briefly and then PANICs drops it for that window; the alert reads max_over_time so the flap does
+// not reset its hold.
+//
+// It also publishes pg_ha_agent_unstartable_copies_kept, so every automatic re-clone pages after the
+// fact whatever the guards decided: the kept copy is the only record of what the node held.
+func (a *agent) publishStandbyUnstartable() {
+	a.metr.SetStandbyUnstartable(a.standbyStartFailures >= standbyStartFailureLimit && a.standbyServingSince.IsZero())
+	kept, err := a.keptUnstartableCopies()
+	if err != nil {
+		// Fail closed: -1 pages like a kept copy rather than leaving a stale 0.
+		a.log.Warn("list copies kept by earlier re-clones", "err", err)
+		a.metr.SetUnstartableCopiesKept(-1)
+		return
+	}
+	a.metr.SetUnstartableCopiesKept(len(kept))
+}
+
+// unstartableCopyPrefix names the copy an automatic re-clone keeps beside PGDATA, on the PVC (the
+// chart mounts the volume at /var/lib/postgresql/data and sets PGDATA to its pgdata subdirectory).
+func (a *agent) unstartableCopyPrefix() string {
+	return filepath.Clean(a.cfg.PGDATA) + ".unstartable-"
+}
+
+// keptUnstartableCopies lists the copies earlier automatic re-clones left beside PGDATA. It reads
+// the parent directory itself rather than globbing, because filepath.Glob drops read errors and an
+// unreadable parent would look like no kept copy.
+func (a *agent) keptUnstartableCopies() ([]string, error) {
+	prefix := a.unstartableCopyPrefix()
+	entries, err := os.ReadDir(filepath.Dir(prefix))
+	if err != nil {
+		return nil, err
+	}
+	var kept []string
+	for _, e := range entries {
+		if p := filepath.Join(filepath.Dir(prefix), e.Name()); strings.HasPrefix(p, prefix) {
+			kept = append(kept, p)
+		}
+	}
+	return kept, nil
+}
+
+// dataUnrecoverableEvidence returns the stderr line of a failed start that shows recovery could not
+// use this data directory, or "" (#404). Only those failures count toward a re-clone: a bad
+// postgresql.configuration value (a FATAL on every standby), an OOM kill or a parameter mismatch
+// with the primary must not cost every standby a base backup.
+//
+// Matched, as PANICs only: the checkpoint record recovery starts from is not valid (the #404 shape,
+// "could not locate a valid checkpoint record"), its redo location cannot be found, or replay hit
+// references to pages the directory lacks.
+// Every counted start runs in standby mode, where WAL that is merely missing (an archive or
+// upstream outage) makes the startup process wait, not PANIC.
+//
+// Not matched: "unexpected timeline ID" (also raised by a fork pg_rewind repairs, and a re-clone
+// would jump ahead of that rejoin), "requested timeline N is not a child of this server's history" and "does not
+// contain minimum recovery point" (a standby past a newer timeline's fork point, which pg_rewind
+// repairs, or a user-set recovery_target_timeline), and "could not locate required checkpoint
+// record" (a backup_label whose WAL cannot be fetched).
+//
+// A PANIC whose own line or preceding line reports an I/O or out-of-space error is storage
+// trouble, not bad data: postgres logs the failed read or write just before the PANIC it causes.
+//
+// With logging_collector=on, or lc_messages translating these messages, nothing matches and no
+// start is counted: the node keeps starting as it did before #404.
+func dataUnrecoverableEvidence(stderr string) string {
+	storage := func(line string) bool {
+		return strings.Contains(line, "No space left on device") || strings.Contains(line, "Input/output error")
+	}
+	lines := strings.Split(stderr, "\n")
+	for i, line := range lines {
+		// The message must follow the severity directly (or its SQLSTATE, under
+		// log_error_verbosity=verbose), as postgres writes it, so a phrase quoted inside some other
+		// message (a client's identifier, a logged statement) is not evidence.
+		matched := false
+		if m := severityMessage.FindStringSubmatch(line); m != nil && m[1] == "PANIC" {
+			for _, msg := range []string{
+				"could not locate a valid checkpoint record",
+				"invalid checkpoint record",
+				"could not find redo location",
+				"WAL contains references to invalid pages",
+			} {
+				if strings.HasPrefix(m[2], msg) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched || storage(line) || i > 0 && storage(lines[i-1]) {
+			continue
+		}
+		return strings.TrimSpace(line)
+	}
+	return ""
+}
+
+// severityMessage captures a log line's FIRST severity and its message, past an optional SQLSTATE.
+// Leftmost match, so "LOG:  statement: ... PANIC:  ..." reads as LOG.
+var severityMessage = regexp.MustCompile(`(?:^|\s)(DEBUG[1-5]?|LOG|INFO|NOTICE|WARNING|ERROR|FATAL|PANIC|DETAIL|HINT|CONTEXT|STATEMENT|LOCATION):  (?:[0-9A-Z]{5}: )?(.*)$`)
+
+// cloneFits is the space check recloneUnstartable runs; a variable so tests do not depend on the
+// host's free space.
+var cloneFits = cloneFitsBeside
+
+// cloneFitsBeside reports an error unless the filesystem holding dir has as much space free as it
+// has in use, plus a tenth for the leader's growth: room for a second copy beside the kept one. It
+// reads one statfs rather than walking dir, so it is cheap enough for every tick (a large data
+// directory takes minutes to walk, past the agent's liveness budget). Using the whole volume's
+// usage over-counts anything else on it, which only errs toward refusing.
+func cloneFitsBeside(dir string) error {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(filepath.Dir(filepath.Clean(dir)), &st); err != nil {
+		return fmt.Errorf("statfs %s: %w", filepath.Dir(filepath.Clean(dir)), err)
+	}
+	// Block counts are in fragment-size units (f_frsize), not f_bsize.
+	used := int64(st.Blocks-st.Bfree) * st.Frsize
+	need, free := used+used/10, int64(st.Bavail)*st.Frsize
+	if free < need {
+		return fmt.Errorf("the volume has %d bytes free and a fresh clone beside the kept copy needs about %d; free space or re-clone by hand", free, need)
+	}
+	return nil
+}
+
+// recloneUnstartable re-clones data that keeps failing to start in recovery (#404: diverged on
+// the same timeline number, so pg_rewind sees nothing to rewind). PGDATA is renamed aside to
+// <PGDATA>.unstartable-<UTC timestamp> and KEPT, whether or not the clone succeeds: the old copy may
+// hold WAL the leader never had, and only an operator can decide it is worthless. That copy is also
+// the budget (UnstartableRecloneBlocked): no second automatic re-clone runs while one exists, so a
+// fresh clone that fails the same way pages instead of filling the volume.
+func (a *agent) recloneUnstartable(ctx context.Context, target string) error {
+	kept, err := a.prepareUnstartableReclone(ctx, target)
+	if err != nil || kept == "" {
+		if err != nil {
+			// Fall through to the ordinary start/rejoin arms until the next failed start.
+			a.unstartableRecloneRefused = true
+		}
+		return err
+	}
+	a.log.Warn("data keeps failing to start in recovery; moving it aside and re-cloning from the lease holder. The old copy is kept: remove it once you have checked it holds nothing the leader lacks",
+		"target", target, "kept", kept)
+	if err := os.Rename(a.cfg.PGDATA, kept); err != nil {
+		a.unstartableRecloneRefused = true
+		return fmt.Errorf("re-clone: move PGDATA aside to %s: %w", kept, err)
+	}
+	return a.cloneAfterMoveAside(ctx, target, kept)
+}
+
+// prepareUnstartableReclone runs recloneUnstartable's guards and returns the path the old copy
+// moves to, "" with no error when the lease holder changed since observe (retry next tick), or the
+// refusal.
+func (a *agent) prepareUnstartableReclone(ctx context.Context, target string) (string, error) {
+	if !a.validPeerName(target) {
+		return "", fmt.Errorf("refusing to re-clone from %q: not a valid cluster pod name (possible tampering)", target)
+	}
+	// Re-assert what Decide sampled at the top of the tick. The holder can change in between, and
+	// cloning from a node about to be fenced copies a history that is about to be rewound away.
+	if a.dcs.IsLeader() {
+		return "", fmt.Errorf("refusing to re-clone %s: this node holds the leader lease", a.cfg.PGDATA)
+	}
+	if holder := a.dcs.Leader(); holder != target {
+		a.log.Warn("lease holder changed since this tick's observation; not re-cloning", "target", target, "holder", holder)
+		return "", nil
+	}
+	if a.sup.Running() {
+		return "", fmt.Errorf("refusing to re-clone %s: the postmaster is running", a.cfg.PGDATA)
+	}
+	if err := a.assertSameCluster(ctx, target); err != nil {
+		return "", err
+	}
+	// pg_basebackup recreates each tablespace at the source's path, which the kept copy's
+	// pg_tblspc links still occupy, so the clone would fail after PGDATA was moved aside.
+	if ts, err := os.ReadDir(filepath.Join(a.cfg.PGDATA, "pg_tblspc")); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("refusing to re-clone %s: list pg_tblspc: %w", a.cfg.PGDATA, err)
+	} else if len(ts) > 0 {
+		return "", fmt.Errorf("refusing to re-clone %s: it has user tablespaces, which a clone beside the kept copy cannot recreate; re-clone by hand", a.cfg.PGDATA)
+	}
+	// The old copy stays on the volume, so the fresh clone needs room beside it. Without it the
+	// clone fails part-way and every later tick's BootstrapClone streams the same doomed backup
+	// from the leader; refusing here keeps the node crash-looping locally and paging instead, and
+	// the re-clone proceeds on its own once space is freed.
+	if err := cloneFits(a.cfg.PGDATA); err != nil {
+		return "", fmt.Errorf("refusing to re-clone %s: %w", a.cfg.PGDATA, err)
+	}
+	return a.unstartableCopyPrefix() + time.Now().UTC().Format("20060102T150405Z"), nil
+}
+
+// cloneAfterMoveAside clones into the emptied PGDATA once the old copy is at kept.
+func (a *agent) cloneAfterMoveAside(ctx context.Context, target, kept string) error {
+	a.rewindFailures, a.rewindFailureTarget = 0, ""
+	// Not stuck while the base backup runs: act blocks for its whole length.
+	a.metr.SetStandbyUnstartable(false)
+	a.beginClone()
+	if err := a.beatDuring(func() error { return a.mech.Clone(ctx, a.peerMechConn(target)) }); err != nil {
+		// PGDATA is now empty or torn: discard it, and the next tick takes the ordinary
+		// BootstrapClone path. The count stays at the limit until a clone completes, so the gauge
+		// pages through those retries.
+		a.discardTornClone(ctx)
+		return fmt.Errorf("re-clone from %s failed; the old data is kept at %s: %w", target, kept, err)
+	}
+	a.cloneCompleted()
+	a.endInitdb()
+	a.dropRestoreRecord("the data directory was re-cloned from " + target + " after it repeatedly failed to start")
+	if _, err := a.ensurePrimaryConninfoDBName(); err != nil {
+		a.log.Warn("ensure dbname in primary_conninfo", "err", err)
+	}
+	a.latchFollow(target)
+	return a.startStandby(ctx)
 }
 
 // newMechanism builds the replication mechanics (#287, #294).
@@ -5585,6 +6036,10 @@ type selfHealthTracker struct {
 	grace       time.Duration
 	wasRunning  bool
 	unhealthyAt time.Time
+	// restartedAt is when a forced restart disarmed the tracker; zero once the restarted
+	// server answers. lastWarn paces recoveryOverdue.
+	restartedAt time.Time
+	lastWarn    time.Time
 }
 
 // stuck advances the tracker one tick and reports whether the local primary has
@@ -5593,10 +6048,10 @@ type selfHealthTracker struct {
 func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool {
 	switch {
 	case !shouldServe:
-		h.wasRunning, h.unhealthyAt = false, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt = false, time.Time{}, time.Time{}
 		return false
 	case running:
-		h.wasRunning, h.unhealthyAt = true, time.Time{}
+		h.wasRunning, h.unhealthyAt, h.restartedAt = true, time.Time{}, time.Time{}
 		return false
 	case !h.wasRunning:
 		return false // never came up this lifecycle: a startup, not a regression
@@ -5605,6 +6060,38 @@ func (h *selfHealthTracker) stuck(shouldServe, running bool, now time.Time) bool
 		h.unhealthyAt = now
 	}
 	return now.Sub(h.unhealthyAt) >= h.grace
+}
+
+// restarted disarms the tracker after a forced in-place restart: the fresh postmaster is a
+// startup again, judged like any other first start this lifecycle, so its crash recovery is
+// never killed however long the replay takes (#402 review). Re-arming a fixed grace instead
+// SIGKILLed any recovery longer than LeaseDuration and restarted it from the same checkpoint,
+// forever. The tracker re-arms the moment the restarted server answers.
+//
+// It is not killed again while it stays unanswered: RestartLocal is the single-node path, so
+// there is no peer to fail over to, and a second kill throws away the replay progress. A
+// postmaster blocked on the same hung storage cannot be fixed by restarting it either (SIGKILL
+// does not reach uninterruptible sleep). What it gets instead is recoveryOverdue: a warning
+// every grace while it has not answered, so the outage is never silent.
+//
+// A standby that appears meanwhile does not re-arm it either (#402 review). Nothing the agent
+// can read from a down postmaster proves a standby holds everything the primary flushed: the
+// control file gives the last checkpoint, and the WAL written after it is exactly what crash
+// recovery is replaying. Failing over to such a standby would discard committed transactions
+// to end an outage, so that choice stays with the operator the warning reaches.
+func (h *selfHealthTracker) restarted(now time.Time) {
+	h.wasRunning, h.unhealthyAt = false, time.Time{}
+	h.restartedAt, h.lastWarn = now, now
+}
+
+// recoveryOverdue reports, at most once per grace, how long a force-restarted primary has
+// gone without answering (false while none is pending or the pacing has not elapsed).
+func (h *selfHealthTracker) recoveryOverdue(now time.Time) (time.Duration, bool) {
+	if h.restartedAt.IsZero() || now.Sub(h.lastWarn) < h.grace {
+		return 0, false
+	}
+	h.lastWarn = now
+	return now.Sub(h.restartedAt), true
 }
 
 // nodeIDBase is the repmgr node_id of ordinal 0 (node_id = nodeIDBase + ordinal), as

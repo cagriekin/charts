@@ -34,11 +34,12 @@ const (
 	RestartLocal           // stuck single-node primary: force-restart postgres in place (no peer to fail over to)
 	StartRecovery          // non-holder primary-state data: start READ-ONLY (standby.signal) so its true position is observable
 	Switchover             // operator-requested handoff: a caught-up target standby exists; clear the request + step down so it promotes
+	RecloneLocal           // standby-state data that keeps failing to start: re-clone from Target, keeping the old copy beside PGDATA (#404)
 )
 
 func (a Action) String() string {
 	return [...]string{"NoOp", "Wait", "BootstrapInitdb", "BootstrapClone", "Promote",
-		"StayPrimary", "Follow", "DemoteFence", "RejoinForward", "ReleaseLease", "StartLocal", "RestartLocal", "StartRecovery", "Switchover"}[a]
+		"StayPrimary", "Follow", "DemoteFence", "RejoinForward", "ReleaseLease", "StartLocal", "RestartLocal", "StartRecovery", "Switchover", "RecloneLocal"}[a]
 }
 
 // Decision is the chosen action plus the peer it targets and a human reason for
@@ -180,6 +181,21 @@ type Observation struct {
 	// absent walreceiver is what separates "lagging, will converge" from "stalled, cannot".
 	// The agent requires it to persist so a routine reconnect blip does not trip it.
 	StandbyStalled bool
+	// StandbyUnstartable is set by the agent (stateful, like StandbyStalled) when the local data
+	// has been started in recovery repeatedly and every start died on a recovery-specific PANIC
+	// before it served (#404). It catches a standby whose history diverged on the SAME timeline
+	// number: two nodes promoted from one timeline at one LSN, so both wrote the same next
+	// timeline, and archive recovery finds no checkpoint record where the local control file
+	// points. Nothing else sees it: there is no newer-timeline peer, StandbyStalled needs a
+	// running standby, and pg_rewind compares timelines and reports nothing to rewind.
+	StandbyUnstartable bool
+	// UnstartableRecloneBlocked: the automatic re-clone must not run this episode, so Decide falls
+	// through to the ordinary rejoin/start arms. Set when a copy kept by an earlier automatic
+	// re-clone is still beside PGDATA (or that could not be checked) -- one kept copy is the
+	// budget, so a fresh clone that fails the same way pages instead of re-cloning in a loop --
+	// or when the last re-clone attempt was refused (until the next failed start, so refusals
+	// interleave with start retries instead of blocking them).
+	UnstartableRecloneBlocked bool
 	// PeersPending is set by the agent only during the cold-boot window (shortly
 	// after agent start) while some peer is not yet SQL-reachable. The holder waits
 	// rather than promoting/resuming, so the most-advanced election runs against
@@ -539,6 +555,22 @@ func Decide(o Observation) Decision {
 		return d(Wait, "", "empty data, no reachable primary to clone from yet; wait (never initdb as a non-holder)")
 
 	default: // has data, not running
+		// Ahead of the older-timeline rejoin (#404): data that diverged on the same timeline number
+		// can still read an older checkpoint timeline than the leader (the control file lags its
+		// own promotion), so it would land in RejoinForward, where pg_rewind finds nothing to
+		// rewind, succeeds, and the start PANICs again on every tick.
+		//
+		// Primary-state data too: #404's loser is an old primary whose StartRecovery PANICs before
+		// its control file leaves "shut down". Its WAL past the checkpoint can hold commits
+		// acknowledged to clients, which is why the re-clone KEEPS the old copy and pages on it
+		// (PGHAUnstartableCopyKept) instead of deleting anything.
+		// The lease holder only, for BootstrapClone's reason: a read-write node that is not the
+		// leader is an old primary about to be fenced.
+		if o.StandbyUnstartable && !o.UnstartableRecloneBlocked {
+			if p := primaryNamed(o, o.LeaderIdentity); p != nil {
+				return d(RecloneLocal, p.Name, "data keeps failing to start in recovery (diverged on the same timeline); re-clone from the lease holder, keeping the old copy beside PGDATA")
+			}
+		}
 		if newer != nil {
 			return d(RejoinForward, newer.Name, "has data on an older timeline; rejoin forward, then follow")
 		}
@@ -565,6 +597,9 @@ func Decide(o Observation) Decision {
 				return d(StartRecovery, "", "stopped primary-state data, another node holds the lease; start read-only (recovery mode) so its true position is observable for the election")
 			}
 			return d(Wait, "", "stopped primary-state data, no leader yet; wait to acquire the lease (with no holder there is no election to be observable for, and starting read-only would only delay resuming read-write)")
+		}
+		if o.StandbyUnstartable {
+			return d(StartLocal, "", "standby-state data keeps failing to start and is not being re-cloned (a kept copy from an earlier re-clone, a refused re-clone, or no reachable leader); starting again -- operator action may be needed")
 		}
 		return d(StartLocal, "", "standby-state data, stopped: start as a standby")
 	}

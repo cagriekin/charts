@@ -47,6 +47,12 @@ type Metrics struct {
 	// on it, and a lease-holding standby briefly waits before promoting past it.
 	localSaturated atomic.Int64
 	peersSaturated atomic.Int64
+	// standbyUnstartable is 1 while starts in recovery keep failing on the data and nothing
+	// automatic is converging the node (#404).
+	standbyUnstartable atomic.Int64
+	// unstartableCopiesKept counts the <PGDATA>.unstartable-* copies automatic re-clones left
+	// beside PGDATA (#404): each one is a re-clone an operator has to review.
+	unstartableCopiesKept atomic.Int64
 	// Control API (#276). Counted here so the control plane is observable from the
 	// SAME read-only surface Prometheus already scrapes -- a denied or failing control
 	// call must be alertable without opening the control port to the scraper.
@@ -149,18 +155,20 @@ func (m *Metrics) SetLeader(v bool) { m.isLeader.Store(b2i(v)) }
 func (m *Metrics) SetPaused(v bool) { m.isPaused.Store(b2i(v)) }
 
 // SetTLSInactive publishes whether requested server TLS is actually absent (#335).
-func (m *Metrics) SetTLSInactive(v bool)    { m.tlsInactive.Store(b2i(v)) }
-func (m *Metrics) SetLocalSaturated(v bool) { m.localSaturated.Store(b2i(v)) }
-func (m *Metrics) SetPeersSaturated(n int)  { m.peersSaturated.Store(int64(n)) }
-func (m *Metrics) IncRenewFailure()         { m.renewFailures.Add(1) }
-func (m *Metrics) IncPromotion()            { m.promotions.Add(1) }
-func (m *Metrics) IncPromotionRefusedLag()  { m.promotionsRefusedLag.Add(1) }
-func (m *Metrics) IncDemote()               { m.demotes.Add(1) }
-func (m *Metrics) IncFence()                { m.fences.Add(1) }
-func (m *Metrics) IncReconcileError()       { m.reconcileErrors.Add(1) }
-func (m *Metrics) IncRecoveryStart()        { m.recoveryStarts.Add(1) }
-func (m *Metrics) IncMarkerTamper()         { m.markerTamper.Add(1) }
-func (m *Metrics) IncSlotRecycled()         { m.slotsRecycled.Add(1) }
+func (m *Metrics) SetTLSInactive(v bool)          { m.tlsInactive.Store(b2i(v)) }
+func (m *Metrics) SetLocalSaturated(v bool)       { m.localSaturated.Store(b2i(v)) }
+func (m *Metrics) SetStandbyUnstartable(v bool)   { m.standbyUnstartable.Store(b2i(v)) }
+func (m *Metrics) SetUnstartableCopiesKept(n int) { m.unstartableCopiesKept.Store(int64(n)) }
+func (m *Metrics) SetPeersSaturated(n int)        { m.peersSaturated.Store(int64(n)) }
+func (m *Metrics) IncRenewFailure()               { m.renewFailures.Add(1) }
+func (m *Metrics) IncPromotion()                  { m.promotions.Add(1) }
+func (m *Metrics) IncPromotionRefusedLag()        { m.promotionsRefusedLag.Add(1) }
+func (m *Metrics) IncDemote()                     { m.demotes.Add(1) }
+func (m *Metrics) IncFence()                      { m.fences.Add(1) }
+func (m *Metrics) IncReconcileError()             { m.reconcileErrors.Add(1) }
+func (m *Metrics) IncRecoveryStart()              { m.recoveryStarts.Add(1) }
+func (m *Metrics) IncMarkerTamper()               { m.markerTamper.Add(1) }
+func (m *Metrics) IncSlotRecycled()               { m.slotsRecycled.Add(1) }
 
 // Control-API counters. IncControlRequest counts every authenticated request,
 // IncControlRejected every one refused by authn/authz, IncControlIntent every
@@ -321,6 +329,8 @@ func (m *Metrics) write(w io.Writer) {
 		{"pg_ha_agent_marker_tamper_suspected_total", "Ticks on which the primary marker looked forged or corrupt (implausible/unparseable highwater); a non-zero rate means automatic promotion may be frozen.", "counter", m.markerTamper.Load()},
 		{"pg_ha_agent_tls_inactive", "1 while postgresql.tls.enabled is set and the running postmaster reports `ssl = off` -- clients are being served in plaintext. Always 0 when TLS was never requested.", "gauge", m.tlsInactive.Load()},
 		{"pg_ha_agent_local_saturated", "1 while the local postgres refuses the agent's connections with too_many_connections (max_connections exhausted). The node is alive but the agent cannot observe it; self-health step-down is suppressed for up to ha.agent.saturationGrace from the start of the episode.", "gauge", m.localSaturated.Load()},
+		{"pg_ha_agent_standby_unstartable", "1 while this node's starts in recovery keep failing on its data (a recovery PANIC) and no automatic re-clone (#404) is running: a copy kept by an earlier re-clone still beside PGDATA, no reachable lease holder, a re-clone that failed, or the agent is paused. It drops to 0 while the node serves or the automatic re-clone runs; a clone retried after a failed re-clone keeps it at 1. The agent keeps retrying the start; operator action is needed.", "gauge", m.standbyUnstartable.Load()},
+		{"pg_ha_agent_unstartable_copies_kept", "Copies an automatic re-clone (#404) moved aside to <PGDATA>.unstartable-* and kept on this node's volume. Each is data the node held before it was re-cloned from the lease holder; review it (it can hold WAL the leader never had) and remove it to free the space and re-arm the automatic re-clone. -1 when the copies could not be listed.", "gauge", m.unstartableCopiesKept.Load()},
 		{"pg_ha_agent_peers_saturated", "Peers currently refusing this agent's connections with too_many_connections (max_connections exhausted).", "gauge", m.peersSaturated.Load()},
 		{"pg_ha_agent_control_requests_total", "Authenticated control-API requests.", "counter", m.controlRequests.Load()},
 		{"pg_ha_agent_control_rejected_total", "Control-API requests refused by authentication or authorization.", "counter", m.controlRejected.Load()},

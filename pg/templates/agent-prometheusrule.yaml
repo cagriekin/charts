@@ -116,6 +116,30 @@ spec:
           annotations:
             summary: "pg-ha-agent fencing repeatedly ({{ include "pg.fullname" . }})"
             description: "More than 2 fences in 15m suggests instability (intermittent apiserver/node slowness or a flapping primary)."
+        {{- /* #404: a node whose starts in recovery keep PANICking on its data is re-cloned
+               once automatically, keeping the old copy beside PGDATA. Past that (a kept copy
+               still there, a refused or failed re-clone) the agent keeps retrying the start and
+               the cluster runs a replica short. The gauge is the only signal. */}}
+        - alert: PGHAStandbyUnstartable
+          expr: max by (pod) (max_over_time(pg_ha_agent_standby_unstartable{ {{ $m }} }[10m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pg-ha node {{ "{{" }} $labels.pod {{ "}}" }} keeps failing to start in recovery and is not being re-cloned ({{ include "pg.fullname" . }})"
+            description: "A node's starts in recovery keep failing on its data (a PANIC such as 'could not locate a valid checkpoint record') and no automatic re-clone (#404) is running: a copy kept by an earlier re-clone is still beside PGDATA, the volume has no room for a second copy or has user tablespaces, a re-clone failed (its retried clone keeps this firing), or no leader is reachable. The agent's log says which. Before deleting anything, confirm the leader has everything this volume holds, including any kept <PGDATA>.unstartable-* copy: an old primary's WAL past its last checkpoint can hold commits acknowledged to clients. Then remove the kept copy, or re-clone by hand (delete its PVC and pod), or fix the cause and the node recovers on its next start."
+        {{- /* #404: every automatic re-clone keeps the data it replaced beside PGDATA, so this pages
+               after the fact whatever the agent's guards decided: the copy is the only record of
+               what the node held, and while it exists no further automatic re-clone runs. -1 means the
+               agent could not list the copies (fail closed). */}}
+        - alert: PGHAUnstartableCopyKept
+          expr: max by (pod) (abs(pg_ha_agent_unstartable_copies_kept{ {{ $m }} })) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "pg-ha node {{ "{{" }} $labels.pod {{ "}}" }} was re-cloned automatically and kept its old data ({{ include "pg.fullname" . }})"
+            description: "An automatic re-clone (#404) moved this node's data aside to <PGDATA>.unstartable-* on its volume and re-cloned from the lease holder. Check that the leader has everything the kept copy holds (it can hold WAL the leader never had, for example an old primary's acknowledged commits), then remove it: it uses the volume's space, and no further automatic re-clone runs while it exists."
         {{- /* #273: the lag gate refused an automatic promotion. The counter advances once per
                refusal (each lease acquisition a lagging standby ends by releasing) and stops
                when a candidate within the limit promotes, the primary returns, or an operator

@@ -43,6 +43,9 @@ func (s *Supervisor) Reload(ctx context.Context) error { return s.pm.Reload(ctx)
 // readiness). The reconcile loop uses it so a starting/recovering node is not
 // treated as stopped (#181).
 func (s *Supervisor) Running() bool { return s.pm.Running() }
+
+// OutputTail is the supervised postmaster's recent stderr (see Postmaster.OutputTail).
+func (s *Supervisor) OutputTail() string { return s.pm.OutputTail() }
 func (s *Supervisor) Stop(ctx context.Context, mode StopMode) error {
 	return s.pm.Stop(ctx, mode)
 }

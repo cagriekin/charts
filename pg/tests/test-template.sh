@@ -2448,6 +2448,12 @@ agent_pr_cascade=$(helm template test-pg "${CHART_DIR}" -f "${SCRIPT_DIR}/values
 # gauge is 1 for at most one scrape and PGHAReplicationSlotInvalidated's `for: 5m` never elapses.
 # A counter plus rate() is the shape that survives that, same as the marker-tamper rule.
 assert_contains "#298: the slot-recycle alert is rendered" "${agent_pr}" "- alert: PGHAReplicationSlotRecycled"
+# #404: once the one automatic re-clone is spent the agent escalates no further; this gauge is
+# the only signal that a node keeps failing to start on its data.
+assert_contains "#404: the unstartable-standby alert is rendered" "${agent_pr}" "- alert: PGHAStandbyUnstartable"
+assert_contains_literal "#404: the unstartable-standby alert reads the agent gauge over a window (no flap reset)" "${agent_pr}" "max by (pod) (max_over_time(pg_ha_agent_standby_unstartable{ ${agent_pr_scope} }[10m])) > 0"
+assert_contains "#404: the kept-copy alert is rendered" "${agent_pr}" "- alert: PGHAUnstartableCopyKept"
+assert_contains_literal "#404: the kept-copy alert reads the agent gauge" "${agent_pr}" "max by (pod) (abs(pg_ha_agent_unstartable_copies_kept{ ${agent_pr_scope} })) > 0"
 assert_contains_literal "#298: the recycle alert rates the recycle counter" "${agent_pr}" "rate(pg_ha_agent_replication_slots_recycled_total{ ${agent_pr_scope} }[15m]) > 0"
 # The gauge rule stays: an ACTIVE invalidated slot, or one whose ordinal has no live pod, is
 # never recycled, so both rules have a case only they can catch.
@@ -4128,7 +4134,12 @@ pg_liveness=$(printf '%s' "${probes_default}" \
 assert_contains "liveness probe: default failureThreshold is 10" "${pg_liveness}" "failureThreshold: 10"
 pg_readiness=$(printf '%s' "${probes_default}" \
   | sed -n '/readinessProbe:/,/failureThreshold:/p')
-assert_contains "readiness probe: default failureThreshold stays 6" "${pg_readiness}" "failureThreshold: 6"
+assert_contains "readiness probe: default failureThreshold is 12 (60s at the 5s period)" "${pg_readiness}" "failureThreshold: 12"
+assert_contains "readiness probe: default period is 5s" "${pg_readiness}" "periodSeconds: 5"
+pg_startup=$(helm template test-pg "${CHART_DIR}" --show-only templates/statefulset.yaml 2>&1 \
+  | sed -n '/startupProbe:/,/failureThreshold:/p')
+assert_contains "startup probe: default period is 2s" "${pg_startup}" "periodSeconds: 2"
+assert_contains "startup probe: ... and the budget stays 1800s (2 x 900)" "${pg_startup}" "failureThreshold: 900"
 
 # --- Backup Retention Guard Tests (issue #21) ---
 
