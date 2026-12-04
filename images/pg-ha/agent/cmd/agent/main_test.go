@@ -1726,6 +1726,7 @@ func newSlotTestAgent(t *testing.T, ex *slotExec, mech string) *agent {
 	)
 	return &agent{
 		cfg: &config.Config{
+			PGDATA:         filepath.Join(t.TempDir(), "pgdata"),
 			PodName:        "pg-0",
 			Namespace:      "ns",
 			PodSelector:    "app=pg",
@@ -3804,6 +3805,28 @@ func TestRejoinCountsTowardUnstartableOnlyWhenRewindRan(t *testing.T) {
 	}
 }
 
+// #404 review: a rewind that failed before pg_rewind ran (ErrRewindNotRun: moving standby.signal
+// aside) is local preparation a re-clone would hit the same way, so it never advances the
+// rewind-failure streak toward ReclonePreserving.
+func TestRejoinRewindBackstopExemptsARewindThatNeverRan(t *testing.T) {
+	notRun := fmt.Errorf("%w: could not move standby.signal aside", mechanism.ErrRewindNotRun)
+	errs := make([]error, rewindFailureLimit+2)
+	for i := range errs {
+		errs[i] = notRun
+	}
+	m := &rewindStubMech{rejoinErrs: errs}
+	a := newFollowTestAgentWithPM(t, &scriptedExec{walRcv: ""}, &fakePostmaster{})
+	a.mech = m
+	for i := range errs {
+		if err := a.rejoinOnto(context.Background(), "pg-1"); err == nil {
+			t.Fatalf("tick %d: a rewind that never ran must still surface an error", i)
+		}
+	}
+	if m.reclones != 0 || a.rewindFailures != 0 {
+		t.Fatalf("a rewind that never ran must not escalate or count: reclones=%d streak=%d", m.reclones, a.rewindFailures)
+	}
+}
+
 // #298 review: an UNREACHABLE target is exempt from the backstop entirely. Escalating on it
 // converges on nothing -- ReclonePreserving dials the same target with the same credentials, so
 // it fails where the rewind just failed to connect, after renaming PGDATA aside and leaving an
@@ -5640,10 +5663,11 @@ func TestRecloneLocalResetsTheRewindFailureStreak(t *testing.T) {
 	}
 }
 
-// #404 review: serving read-only for the proof window is not evidence the leader has an old
-// primary's commits (a StartRecovery start serves while replaying its own diverged WAL). The
-// standby proof is recorded only once never-revoked data streams from the lease holder (no cascade).
-func TestStandbyProofOnlyWhenStreamingFromTheHolder(t *testing.T) {
+// #404 review: serving is never evidence the leader has an old primary's commits -- not even
+// streaming from the lease holder, which a walsender also offers a diverged old primary whose
+// replay is behind the fork point, and which an upgraded volume demoted by an earlier agent (no
+// marks at all) would otherwise pass. Only a completed holder clone proves the data.
+func TestServingNeverProvesTheStandby(t *testing.T) {
 	d := &fakeDCS{holder: "pg-0"}
 	a := newTestAgent(t, &fakePostmaster{}, d)
 	serve := func() reconcile.Observation {
@@ -5653,17 +5677,43 @@ func TestStandbyProofOnlyWhenStreamingFromTheHolder(t *testing.T) {
 		return o
 	}
 	if o := serve(); !o.LocalStandbyUnproven {
-		t.Fatal("serving without streaming from the holder must keep the primary-history mark")
+		t.Fatal("serving without streaming must not prove the standby")
 	}
 	streaming := true
 	a.localStreaming = &streaming
-	a.followUpstream = "pg-1"
-	if o := serve(); !o.LocalStandbyUnproven {
-		t.Fatal("streaming from a node that is not the lease holder must keep the mark")
-	}
 	a.followUpstream = "pg-0"
+	if o := serve(); !o.LocalStandbyUnproven {
+		t.Fatal("streaming from the lease holder past the proof window must not prove the standby")
+	}
+	a.proveClonedData("pg-0")
 	if o := serve(); o.LocalStandbyUnproven {
-		t.Fatal("streaming from the lease holder past the proof window must clear the mark")
+		t.Fatal("a completed clone from the holder must prove the standby")
+	}
+}
+
+// #404 review: a failed revocation after a clone from a non-holder is retried, and the data reads
+// as unproven until it lands; it was only logged, so the replaced data's proof covered the copy.
+func TestANonHolderCloneRevokeFailureRetries(t *testing.T) {
+	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
+	// A non-empty directory at the proof path makes os.Remove fail.
+	if err := os.MkdirAll(filepath.Join(a.standbyProofPath(), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a.proveClonedData("pg-2")
+	if !a.standbyProofRevokePending {
+		t.Fatal("a failed revocation after a non-holder clone must be retried")
+	}
+	if a.hasStandbyProof() {
+		t.Fatal("a pending revocation must read as unproven")
+	}
+	if err := os.RemoveAll(filepath.Join(a.standbyProofPath(), "x")); err != nil {
+		t.Fatal(err)
+	}
+	if a.hasStandbyProof() || a.standbyProofRevokePending {
+		t.Fatalf("the retry must land: pending=%v", a.standbyProofRevokePending)
+	}
+	if _, err := os.Stat(a.standbyProofPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the proof must be gone after the retry: %v", err)
 	}
 }
 
@@ -5675,8 +5725,8 @@ func TestACloneFromANonHolderDoesNotProve(t *testing.T) {
 	a := newTestAgent(t, &fakePostmaster{}, &fakeDCS{holder: "pg-0"})
 	a.proveClonedData("pg-0")
 	a.proveClonedData("pg-2")
-	if a.hasStandbyProof() || !a.standbyProofRevoked() {
-		t.Fatalf("a non-holder clone must revoke: proof=%v revoked=%v", a.hasStandbyProof(), a.standbyProofRevoked())
+	if a.hasStandbyProof() {
+		t.Fatal("a non-holder clone must revoke the proof")
 	}
 }
 
@@ -5710,8 +5760,11 @@ func TestAPendingRevocationReadsAsUnprovenAndRetries(t *testing.T) {
 	if a.hasStandbyProof() {
 		t.Fatal("a pending revocation must read as unproven")
 	}
-	if a.standbyProofRevokePending || !a.standbyProofRevoked() {
-		t.Fatalf("the retry must land: pending=%v revoked=%v", a.standbyProofRevokePending, a.standbyProofRevoked())
+	if a.standbyProofRevokePending {
+		t.Fatal("the retry must land")
+	}
+	if _, err := os.Stat(a.standbyProofPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the proof must be gone after the retry: %v", err)
 	}
 }
 
@@ -5749,9 +5802,6 @@ func TestARevokedProofIsRestoredOnlyByACompletedClone(t *testing.T) {
 	a.proveClonedData(a.dcs.Leader())
 	if o := serve(); o.LocalStandbyUnproven {
 		t.Fatal("a completed clone must restore the proof")
-	}
-	if a.standbyProofRevoked() {
-		t.Fatal("a completed clone must clear the revocation mark")
 	}
 }
 

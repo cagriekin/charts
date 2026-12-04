@@ -259,12 +259,18 @@ type agent struct {
 	// never hides (or is hidden by) a count-persist failure (#404 review).
 	standbyProofRecorded bool
 	standbyProofWarned   bool
-	// standbyProofRevokePending: the revocation at promotion failed; the data reads as unproven and
-	// the revocation is retried on every proof read (#404 review).
+	// standbyProofRevokePending: a revocation (at promotion, or after a clone from a non-holder)
+	// failed; the data reads as unproven and the revocation is retried on every proof read (#404
+	// review).
 	standbyProofRevokePending bool
 	// unstartableRejoinTried: a rejoin ran while the start count stood at the limit, so the next
 	// unstartable verdict may re-clone. A timeline fork pg_rewind can repair gets that cheaper
 	// repair once before a full base backup (#404 review). Cleared with the count.
+	//
+	// In memory on purpose, like recloneRefusals below: losing either on an agent restart costs
+	// at most one extra pg_rewind or recloneRefusalLimit extra refused attempts per restart, and
+	// neither can delete data. What bounds destruction -- the failure count and the one-shot
+	// re-clone marker -- is persisted beside PGDATA.
 	unstartableRejoinTried bool
 	// recloneRefusals counts RecloneLocal attempts that failed before any clone started (the
 	// cluster-identity check, an unwritable marker). At recloneRefusalLimit the re-clone counts as
@@ -4739,6 +4745,12 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 			// about a genuine local refusal that was already accumulating against this target.
 			return err
 		}
+		if errors.Is(err, mechanism.ErrRewindNotRun) {
+			// pg_rewind never ran (#404 review): the failure is local preparation (moving
+			// standby.signal aside, the config check), which ReclonePreserving's rename of PGDATA
+			// would hit the same way, so it is retried without advancing the streak.
+			return err
+		}
 		if !errors.Is(err, mechanism.ErrRewindDiverged) {
 			// Not divergence, so the data directory is not touched -- but count it. A refusal
 			// that is permanent and non-divergent (pg_rewind wanting a config the target does
@@ -4877,15 +4889,11 @@ func (a *agent) observeStandbyStartFailures(o *reconcile.Observation, paused boo
 	case serving:
 		a.standbyStartPending = false
 		a.setStandbyStartFailures(0)
-		// Serving read-only says nothing about whether the leader has an old primary's commits:
-		// a StartRecovery start serves while replaying its own diverged local WAL (#404 review).
-		// The proof is recorded only once the node streams from the lease holder, and never for
-		// data whose proof was revoked: a walsender also serves a diverged old primary whose
-		// replay is still behind the fork point, so streaming proves nothing for primary-state
-		// data (#404 review). Only a completed clone restores a revoked proof.
-		if o.Local.InRecovery && a.streamingFromLeader() && !a.standbyProofRevoked() {
-			a.recordStandbyProof()
-		}
+		// Serving, even streaming from the lease holder, never records the standby proof (#404
+		// review): a StartRecovery start serves while replaying its own diverged local WAL, a
+		// walsender also serves a diverged old primary whose replay is still behind the fork
+		// point, and a volume an earlier agent version demoted carries no mark saying so. Only a
+		// completed clone from the holder proves the data (proveClonedData).
 		if !a.unstartableMarkerCleared {
 			if err := os.Remove(a.unstartableRecloneMarker()); err != nil && !errors.Is(err, os.ErrNotExist) {
 				// Logged once, not every tick. A marker that stays behind keeps the re-clone
@@ -4967,23 +4975,13 @@ const standbyServeProof = 5 * time.Minute
 // the re-clone counts as spent for this incarnation.
 const recloneRefusalLimit = 3
 
-// streamingFromLeader reports whether this tick saw the local standby streaming from the lease
-// holder. A cascade upstream does not count even with cascadeReplication (#404 review): it may
-// itself be unproven, so streaming from it says nothing about the holder's history.
-func (a *agent) streamingFromLeader() bool {
-	if a.localStreaming == nil || !*a.localStreaming || a.followUpstream == "" {
-		return false
-	}
-	return a.followUpstream == a.dcs.Leader()
-}
-
-// besidePGDATA names a state file next to PGDATA, on the PVC. Empty when PGDATA is unset (only in
-// tests that never configure one), so the file operations fail or no-op instead of resolving
+// besidePGDATA names a state file next to PGDATA, on the PVC. PGDATA is required at boot
+// (config.Load), so an empty one is a programming error: it panics rather than resolve the file
 // against the working directory.
 func (a *agent) besidePGDATA(suffix string) string {
 	dir := strings.TrimRight(a.cfg.PGDATA, "/")
 	if dir == "" {
-		return ""
+		panic("besidePGDATA: PGDATA is not set")
 	}
 	return dir + suffix
 }
@@ -5027,42 +5025,22 @@ func (a *agent) setStandbyStartFailures(n int) {
 }
 
 // standbyProofPath marks, beside PGDATA, that this volume's data is a proven standby of the
-// cluster's history: a clone from the lease holder that completed, or a start that streamed from
-// the holder past standbyServeProof on data never revoked (#404 review). RecloneLocal requires it.
+// cluster's history: a clone from the lease holder that completed (#404 review). RecloneLocal
+// requires it.
 //
 // Positive proof rather than a "primary history" mark, so a missing file is the side that never
-// deletes data. A volume whose primary-state starts ran under an earlier agent that wrote no mark
-// (an image upgrade), or whose mark a failed clone dropped, is not re-cloned until it proves itself.
+// deletes data. Only a completed holder clone writes it. Serving, even streaming from the holder,
+// does not: neither tells a standby from an old primary that still holds commits the leader
+// lacks. A volume cloned or demoted by an earlier agent version therefore stays out of the
+// automatic re-clone, and PGHAStandbyUnstartable pages for it instead.
 func (a *agent) standbyProofPath() string {
 	return a.besidePGDATA(".standby-proven")
 }
 
-// standbyRevokedPath marks, beside PGDATA, that this volume held primary-state data since its
-// last completed clone (#404 review). While it exists streaming cannot record the proof; only a
-// completed clone can, and that clone removes the mark.
-func (a *agent) standbyRevokedPath() string {
-	return a.besidePGDATA(".standby-revoked")
-}
-
-// standbyProofRevoked reads the revocation mark. Unreadable counts as revoked: the side that
-// never deletes data.
-func (a *agent) standbyProofRevoked() bool {
-	_, err := os.Stat(a.standbyRevokedPath())
-	return !errors.Is(err, os.ErrNotExist)
-}
-
-// revokeStandbyProof drops the proof before primary-state data is started read-only or rejoined.
-// The revocation mark is written first, so a crash between the two leaves the data revoked, not
-// provable by streaming. A failure stops the start: with the proof left, a later PANIC could make
-// the old primary's only copy of its commits eligible for a re-clone.
+// revokeStandbyProof drops the proof before primary-state data is started read-only, rejoined or
+// promoted. A failure stops the start: with the proof left, a later PANIC could make the old
+// primary's only copy of its commits eligible for a re-clone.
 func (a *agent) revokeStandbyProof() error {
-	// Already revoked: skip the fsync'd rewrite, which an old primary failing on every
-	// StartRecovery tick would otherwise repeat every interval (#404 review).
-	if _, err := os.Stat(a.standbyRevokedPath()); err != nil {
-		if err := atomicfile.Write(a.standbyRevokedPath(), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
-			return fmt.Errorf("mark the standby proof revoked at %s: %w", a.standbyRevokedPath(), err)
-		}
-	}
 	if err := os.Remove(a.standbyProofPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("revoke the standby proof at %s: %w", a.standbyProofPath(), err)
 	}
@@ -5091,20 +5069,16 @@ func (a *agent) hasStandbyProof() bool {
 func (a *agent) proveClonedData(source string) {
 	if holder := a.dcs.Leader(); source != holder {
 		if err := a.revokeStandbyProof(); err != nil {
-			a.log.Warn("revoke the standby proof after a clone from a node that does not hold the lease", "source", source, "holder", holder, "err", err)
+			// The proof left on disk describes the replaced data, not this copy: hasStandbyProof
+			// reads the data as unproven and retries until the revocation lands (#404 review).
+			a.standbyProofRevokePending = true
+			a.log.Warn("revoke the standby proof after a clone from a node that does not hold the lease; retrying", "source", source, "holder", holder, "err", err)
 		}
 		return
 	}
+	a.standbyProofRevokePending = false
 	a.standbyProofRecorded = false
 	a.recordStandbyProof()
-	if !a.standbyProofRecorded {
-		return
-	}
-	// The clone replaced the primary-state data the mark described. A mark that cannot be removed
-	// only keeps streaming from re-recording a proof that is already on disk.
-	if err := os.Remove(a.standbyRevokedPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		a.log.Warn("clear the standby proof revocation after a completed clone", "path", a.standbyRevokedPath(), "err", err)
-	}
 }
 
 // recordStandbyProof writes the proof durably, once per incarnation of the data.
