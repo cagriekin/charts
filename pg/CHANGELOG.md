@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+### Upgrade note
+
+- **The upgrade rolls every PostgreSQL pod (#401).** The new probe defaults change the
+  StatefulSet pod template, so `helm upgrade` restarts all pods, the primary included (a
+  failover or switchover), even with no values changed. Schedule it like any rolling restart.
+- **Probe overrides must be rescaled (#401).** The probe budget is
+  `periodSeconds x failureThreshold`, and this release lowers the default periods:
+  `postgresql.startupProbe.periodSeconds` 10 -> 2 and `postgresql.readinessProbe.periodSeconds`
+  10 -> 5. If you override either `failureThreshold` without also setting `periodSeconds`, your
+  budget shrinks by the same factor on upgrade: multiply a startup override by 5 and a
+  readiness override by 2, or pin `periodSeconds: 10`. The startup budget bounds a standby's
+  first clone, so an unrescaled override kills a long clone and restarts it in a loop.
+  The reverse also applies: `startupProbe.failureThreshold` went 180 -> 900, so an override of
+  `startupProbe.periodSeconds` alone (e.g. `10`) now gives five times the budget (9000s instead
+  of 1800s); pin `failureThreshold: 180` with it, or drop the override.
+
+### Changed
+
+- **Faster first install and scale-up (#401).** A fresh 3-pod install measured 79s on KinD, mostly
+  waiting rather than working:
+  - The pg-ha image's `initdb` flushes with one `syncfs` instead of an fsync per file
+    (`--sync-method=syncfs`; 10.1s -> 0.8s measured), and so do the agent's `pg_basebackup`
+    clones and `pg_rewind`. Durability is unchanged: on a node kernel older than Linux 5.8
+    (where `syncfs` does not report write errors), with `pg_wal` on its own mount, on a data filesystem other than ext2/3/4, xfs, btrfs or tmpfs (overlay from Linux 5.15; FUSE volumes may not flush on `syncfs`), behind a dangling tablespace link, when a clone's source has user tablespaces, or on a
+    PostgreSQL major before 17 (no `--sync-method`), they keep the per-file fsync. `syncfs`
+    flushes the whole filesystem: on storage that shares the node's root filesystem
+    (local-path, hostPath, KinD/k3s) it also waits for other pods' writes, so the speedup is
+    largest on dedicated block-device volumes. Takes effect with the next pg-ha image.
+  - The agent reconciles as soon as it boots and its first lease election attempt has
+    settled (at most one `reconcileInterval`), and re-checks 1s after a successful `initdb`, the
+    start that follows it, or a clone, instead of waiting a full `reconcileInterval`. Start, promote, rejoin and restart keep
+    the `reconcileInterval` cadence, so failover timing and the old primary's fencing margin are
+    unchanged. Takes effect with the next pg-ha image.
+  - `postgresql.startupProbe.periodSeconds` 10 -> 2, `timeoutSeconds` 5 -> 2 and
+    `failureThreshold` 180 -> 900 (the same 1800s budget); `postgresql.readinessProbe.periodSeconds` 10 -> 5 and
+    `failureThreshold` 6 -> 12 (the same 60s). Overrides: see the upgrade note above.
+  - A forced single-node restart no longer kills crash recovery that outlasts
+    `leaseDuration`. A restarted primary is never killed again while it has not answered (a second
+    kill would discard its replay progress, and a postmaster blocked on hung storage ignores
+    SIGKILL); the agent logs a warning every grace instead. A standby appearing meanwhile does not
+    trigger a failover either: no standby can be proven to hold the WAL the primary is still
+    replaying, so the warning leaves that choice to the operator. Takes effect with the next pg-ha image.
+
 ### Added
 
 - **`ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (#408).** The window and

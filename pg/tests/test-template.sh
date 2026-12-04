@@ -4128,7 +4128,12 @@ pg_liveness=$(printf '%s' "${probes_default}" \
 assert_contains "liveness probe: default failureThreshold is 10" "${pg_liveness}" "failureThreshold: 10"
 pg_readiness=$(printf '%s' "${probes_default}" \
   | sed -n '/readinessProbe:/,/failureThreshold:/p')
-assert_contains "readiness probe: default failureThreshold stays 6" "${pg_readiness}" "failureThreshold: 6"
+assert_contains "readiness probe: default failureThreshold is 12 (60s at the 5s period)" "${pg_readiness}" "failureThreshold: 12"
+assert_contains "readiness probe: default period is 5s" "${pg_readiness}" "periodSeconds: 5"
+pg_startup=$(helm template test-pg "${CHART_DIR}" --show-only templates/statefulset.yaml 2>&1 \
+  | sed -n '/startupProbe:/,/failureThreshold:/p')
+assert_contains "startup probe: default period is 2s" "${pg_startup}" "periodSeconds: 2"
+assert_contains "startup probe: ... and the budget stays 1800s (2 x 900)" "${pg_startup}" "failureThreshold: 900"
 
 # --- Backup Retention Guard Tests (issue #21) ---
 

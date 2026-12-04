@@ -130,12 +130,15 @@ postgresql:
   # In agent mode (ha.enabled) this is httpGet /readyz on the agent's metrics port: the agent
   # answers from its own reconcile loop, so no psql runs per probe (#395). Standalone keeps an
   # exec probe (pg_isready over 127.0.0.1, plus `SHOW ssl` under tls.enabled).
+  # periodSeconds 5 (was 10) with failureThreshold 12 (was 6, #401): the same 60s before a failing
+  # pod leaves the Service, but a pod that becomes ready is noticed in at most 5s. In agent
+  # mode the probe is a cheap httpGet; standalone's exec probe runs twice as often.
   readinessProbe:
     enabled: true
     initialDelaySeconds: 5
-    periodSeconds: 10
+    periodSeconds: 5
     timeoutSeconds: 5
-    failureThreshold: 6
+    failureThreshold: 12
 
   # Suspends the liveness and readiness probes until PostgreSQL first accepts
   # connections over loopback TCP, which the bootstrap's socket-only transient postmaster
@@ -157,7 +160,12 @@ postgresql:
   # that cannot finish inside the budget will never finish, and each attempt re-provisions a
   # WAL-retaining slot on the primary.
   #
-  # failureThreshold is 180 (1800s) because the agent clones from THIS container: the budget
+  # periodSeconds is 2 (10 in chart 2.9.0 and earlier, #401) so a postmaster that has come up is noticed
+  # within 2s rather than 10s -- it is on the critical path of every pod start. THE BUDGET IS THE
+  # PRODUCT: if you raised failureThreshold for a long clone on the old 10s period, multiply it
+  # by 5 or set periodSeconds: 10 back, or your budget is now a fifth of what you sized.
+  #
+  # failureThreshold is 900 (1800s) because the agent clones from THIS container: the budget
   # has to cover a full pg_basebackup of your largest database, not just a postmaster start.
   # 30 minutes covers an ordinary clone comfortably; it is NOT enough for a multi-terabyte one, so
   # size it against your own base-backup time if that is you. Raising it costs only how long a
@@ -165,9 +173,9 @@ postgresql:
   # what watches a running server.
   startupProbe:
     enabled: true
-    periodSeconds: 10
-    timeoutSeconds: 5
-    failureThreshold: 180
+    periodSeconds: 2
+    timeoutSeconds: 2
+    failureThreshold: 900
 
   affinity: {}
   # Hard topology spread for the postgresql pods (default none; the affinity above

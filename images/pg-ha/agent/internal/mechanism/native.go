@@ -511,6 +511,7 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 		"--checkpoint=fast",
 		"--no-password",
 	}
+	args = append(args, n.cloneSyncMethodArgs(ctx, source)...)
 	if n.SlotName != "" {
 		args = append(args, "--slot", n.SlotName)
 	}
@@ -524,10 +525,97 @@ func (n *Native) Clone(ctx context.Context, source Conn) error {
 	return n.Follow(ctx, source)
 }
 
+// cloneSyncMethodArgs is syncMethodArgs for a clone, which also has to answer for the
+// tablespaces the clone is about to create (#402 review). Before pg_basebackup runs, dataDir
+// is empty, so syncMethodArgs finds no pg_tblspc links to check -- yet pg_basebackup (no -T)
+// recreates each source tablespace at the source's path, and its syncfs pass then reaches
+// those filesystems unchecked. A FUSE-backed tablespace would be flushed by nothing. So a
+// source with any user tablespace, or one whose tablespaces cannot be listed, clones with
+// per-file fsync: slower, never less durable. The check runs once, before the backup: a
+// tablespace CREATEd on the source while a clone is in flight is not seen. That window is
+// accepted -- creating a tablespace on a FUSE mount mid-clone is an operator action that the
+// next clone or rewind (which re-checks the links on disk) catches.
+func (n *Native) cloneSyncMethodArgs(ctx context.Context, source Conn) []string {
+	sm := syncMethodArgs(n.DataDir, n.PGBindir)
+	if len(sm) == 0 {
+		return nil
+	}
+	oids, err := n.sourceTablespaceOIDs(ctx, source)
+	if err != nil {
+		slog.Warn("native: per-file fsync, not syncfs: could not list the clone source's tablespaces", "source", source.Host, "err", err)
+		return nil
+	}
+	if len(oids) > 0 {
+		slog.Info("native: per-file fsync, not syncfs: the clone source has user tablespaces whose filesystems syncfs would reach unchecked", "source", source.Host)
+		return nil
+	}
+	return sm
+}
+
+// rewindSyncMethodArgs is syncMethodArgs for a rewind. syncMethodArgs checks the tablespace
+// links already in the target's pg_tblspc, but pg_rewind also creates the link for any
+// tablespace the source CREATEd after the timelines diverged, and its syncfs pass then reaches
+// that filesystem unchecked (#402 review). So a source tablespace with no local link, or a
+// source whose tablespaces cannot be listed, rewinds with per-file fsync.
+func (n *Native) rewindSyncMethodArgs(ctx context.Context, source Conn) []string {
+	sm := syncMethodArgs(n.DataDir, n.PGBindir)
+	if len(sm) == 0 {
+		return nil
+	}
+	oids, err := n.sourceTablespaceOIDs(ctx, source)
+	if err != nil {
+		slog.Warn("native: per-file fsync, not syncfs: could not list the rewind source's tablespaces", "source", source.Host, "err", err)
+		return nil
+	}
+	for _, oid := range oids {
+		if _, err := os.Lstat(filepath.Join(n.DataDir, "pg_tblspc", oid)); err != nil {
+			slog.Info("native: per-file fsync, not syncfs: the rewind source has a tablespace this node has no link for, which pg_rewind would create on an unchecked filesystem", "source", source.Host, "oid", oid)
+			return nil
+		}
+	}
+	return sm
+}
+
+// sourceTablespaceOIDs lists the OIDs of source's tablespaces besides pg_default and
+// pg_global (the names of their pg_tblspc links). With --no-psqlrc like ensureSlotOnUpstream,
+// but on a much shorter budget (tablespaceQueryTimeout): it only picks between two durable
+// flush methods, and it runs under opMu before a rewind, so a slow source must cost a few
+// seconds and a per-file fsync, not slotEnsureTimeout. Any line that is not an OID is an error,
+// so garbage never reads as "no tablespaces".
+func (n *Native) sourceTablespaceOIDs(ctx context.Context, source Conn) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, tablespaceQueryTimeout)
+	defer cancel()
+	out, err := n.runConn(ctx, source, n.bin("psql"),
+		"--no-psqlrc",
+		"-h", source.Host,
+		"-p", strconv.Itoa(source.port()),
+		"-U", source.User,
+		"-d", source.database(),
+		"-tAc", "SELECT oid FROM pg_tablespace WHERE spcname NOT IN ('pg_default', 'pg_global')")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
+	}
+	var oids []string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if _, err := strconv.ParseUint(line, 10, 32); err != nil {
+			return nil, fmt.Errorf("unexpected tablespace oid %q", line)
+		}
+		oids = append(oids, line)
+	}
+	return oids, nil
+}
+
 // slotEnsureTimeout is the total budget for the slot-create query, generous enough that a
 // merely slow upstream is not failed (the connect bound is the tighter one at 10s) but far
 // inside the ~115s in which the liveness probe would kill the agent.
 const slotEnsureTimeout = 30 * time.Second
+
+// tablespaceQueryTimeout bounds sourceTablespaceOIDs; on expiry the caller keeps fsync.
+const tablespaceQueryTimeout = 5 * time.Second
 
 // ensureSlotOnUpstream idempotently creates THIS node's slot on the upstream before a
 // clone (#289).
@@ -690,6 +778,10 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 	if err := process.ClearStalePostmasterPid(n.DataDir); err != nil {
 		return fmt.Errorf("native: rewind: %w", err)
 	}
+	// The sync-method choice queries the source over the network (its tablespaces), so it
+	// runs BEFORE standby.signal moves aside: a slow source must not widen the window in
+	// which a crash leaves this directory without the file (#402 review).
+	syncArgs := n.rewindSyncMethodArgs(ctx, target)
 	// standby.signal has to come OUT before pg_rewind runs, or the cheap rewind path is dead
 	// for every standby-originated rejoin (#298 review).
 	//
@@ -730,6 +822,7 @@ func (n *Native) RejoinForceRewind(ctx context.Context, target Conn) (rerr error
 		"--source-server=" + target.conninfo(),
 		"--progress",
 	}
+	base = append(base, syncArgs...)
 	// --source-server carries connect_timeout already; PGCONNECT_TIMEOUT (via runConn) is
 	// belt-and-braces so every peer-addressed command in this file is bounded the same way.
 	out, err := n.runConn(ctx, target, n.bin("pg_rewind"), append([]string{"--restore-target-wal"}, base...)...)
