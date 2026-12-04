@@ -24,14 +24,6 @@ tests:
       - failedTemplate:
           errorPattern: 'scrapeTimeout "40s" is longer than serviceMonitor\.interval "30s"'
 
-  - it: an interval that is not a Prometheus duration fails
-    set:
-      ha.agent.monitoring.serviceMonitor.enabled: true
-      ha.agent.monitoring.serviceMonitor.interval: 30sec
-    asserts:
-      - failedTemplate:
-          errorPattern: 'interval "30sec" is not a Prometheus duration'
-
   - it: a huge interval fails instead of wrapping int64
     set:
       ha.agent.monitoring.serviceMonitor.enabled: true

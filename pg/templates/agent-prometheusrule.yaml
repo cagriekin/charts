@@ -35,19 +35,22 @@ spec:
             summary: "No pg-ha-agent holds the leader Lease ({{ include "pg.fullname" . }})"
             description: "No agent has held the Lease for 2m, so there is no writable primary. Check agent logs and the Lease object."
         - alert: PGHAAgentMultipleLeaders
-          {{- /* With a cutoff (pg.leaderSampleMaxAge), only is_leader samples younger than it
-                 count. A Prometheus that was itself down across the failover writes no staleness
-                 marker, so the old leader's last is_leader=1 is returned for the 5m lookback
-                 beside the new leader's 1: a failover across a Prometheus restart paged as a
-                 split-brain. With no cutoff (the scrape interval is not the chart's to know) the
-                 rule is the unfiltered 2.9.0 one, byte for byte.
+          {{- /* With a cutoff (pg.leaderSampleMaxAge), each agent counts by its newest sample
+                 inside the cutoff window (last_over_time). A Prometheus that was itself down
+                 across the failover writes no staleness marker, so the old leader's last
+                 is_leader=1 was returned for the 5m lookback beside the new leader's 1: a
+                 failover across a Prometheus restart paged as a split-brain. The range selector
+                 also skips the staleness marker a single failed scrape writes, so a live agent is
+                 not dropped for one evaluation, which would reset the hold. With no cutoff (the
+                 scrape interval is not the chart's to know) the rule is the unfiltered 2.9.0
+                 one, byte for byte.
 
                  The hold equals the cutoff (60 to 299s, see pg.leaderSampleMaxAge). The old
                  leader's last sample still counts for up to the cutoff after it was taken, so
                  right after a failover the sum can read 2 for anything up to that long -- a 1m
                  hold under a 90s cutoff still fired. That overlap ends before a hold of the
-                 cutoff elapses; a real split-brain, where both agents keep reporting fresh 1s,
-                 holds indefinitely and still fires.
+                 cutoff elapses; a real split-brain, where both agents keep reporting 1s, holds
+                 indefinitely and still fires.
 
                  An old leader that Prometheus cannot scrape drops out of the count once its last
                  sample ages past the cutoff, and that is deliberate: counting the last sample of
@@ -59,7 +62,7 @@ spec:
           {{- $hold := "1m" }}
           {{- if $leaderMaxAge }}
           {{- $hold = printf "%ss" $leaderMaxAge }}
-          expr: sum(pg_ha_agent_is_leader{ {{ $m }} } and (time() - timestamp(pg_ha_agent_is_leader{ {{ $m }} })) < {{ $leaderMaxAge }}) > 1
+          expr: sum(last_over_time(pg_ha_agent_is_leader{ {{ $m }} }[{{ $leaderMaxAge }}s])) > 1
           {{- else }}
           expr: sum(pg_ha_agent_is_leader{ {{ $m }} }) > 1
           {{- end }}

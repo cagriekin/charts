@@ -8,7 +8,7 @@ tests:
   # the old leader, so its last is_leader=1 sample is returned for the 5m lookback while the new
   # leader also reports 1. With a known scrape interval only samples younger than the cutoff
   # count, and the alert holds for the cutoff.
-  - it: derives max(60, 2 x interval + scrapeTimeout) from the agent ServiceMonitor
+  - it: derives max(60, 2 x interval + scrapeTimeout + 1) from the agent ServiceMonitor
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.serviceMonitor.enabled: true
@@ -19,13 +19,13 @@ tests:
       # This suite is shared with pgvector (symlinked), whose fullname adds -pgvector.
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '^sum\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \} and \(time\(\) - timestamp\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\)\) < 70\) > 1$'
+          pattern: '^sum\(last_over_time\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[71s\]\)\) > 1$'
       - equal:
           path: spec.groups[0].rules[1].for
-          value: 70s
+          value: 71s
       - matchRegex:
           path: spec.groups[0].rules[1].annotations.description
-          pattern: 'is_leader=1 for 70s'
+          pattern: 'is_leader=1 for 71s'
 
   - it: the derived cutoff follows the interval
     set:
@@ -35,10 +35,10 @@ tests:
     asserts:
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '\) < 130\) > 1$'
+          pattern: '\[131s\]\)\) > 1$'
       - equal:
           path: spec.groups[0].rules[1].for
-          value: 130s
+          value: 131s
 
   - it: the derived cutoff is at least 60s
     set:
@@ -105,7 +105,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '\) < 200\) > 1$'
+          pattern: '\[200s\]\)\) > 1$'
       - equal:
           path: spec.groups[0].rules[1].for
           value: 200s
@@ -127,27 +127,28 @@ tests:
     asserts:
       - failedTemplate: {}
 
-  # The newest sample can be up to interval + scrapeTimeout old (stamped at scrape start) and a
-  # late scrape adds up to another interval, so an explicit cutoff below 2 x interval +
-  # scrapeTimeout can let the count drop between scrapes and reset the hold.
-  - it: an explicit cutoff 1s below 2 x interval + scrapeTimeout fails the render
-    set:
-      ha.agent.monitoring.prometheusRule.enabled: true
-      ha.agent.monitoring.serviceMonitor.enabled: true
-      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 69
-    asserts:
-      - failedTemplate:
-          errorPattern: 'leaderSampleMaxAgeSeconds \(69\) must be at least 2x the agent scrape interval plus its scrape timeout \(70s from serviceMonitor\.interval 30s and scrapeTimeout 10s'
-
-  - it: an explicit cutoff of exactly 2 x interval + scrapeTimeout renders
+  # The newest sample can be up to interval + scrapeTimeout old (stamped at scrape start) and one
+  # failed or late scrape adds another interval, so a window not longer than 2 x interval +
+  # scrapeTimeout can let the count drop and reset the hold. The window is open at its old end,
+  # so the boundary itself is refused.
+  - it: an explicit window of exactly 2 x interval + scrapeTimeout fails the render
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.serviceMonitor.enabled: true
       ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 70
     asserts:
+      - failedTemplate:
+          errorPattern: 'leaderSampleMaxAgeSeconds \(70\) must be greater than 2x the agent scrape interval plus its scrape timeout \(70s from serviceMonitor\.interval 30s and scrapeTimeout 10s'
+
+  - it: an explicit window 1s above 2 x interval + scrapeTimeout renders
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      ha.agent.monitoring.serviceMonitor.enabled: true
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 71
+    asserts:
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '\) < 70\) > 1$'
+          pattern: '\[71s\]\)\) > 1$'
 
   # An empty, "0" or nulled scrapeTimeout is Prometheus's global default, which Prometheus caps
   # at the interval, so the interval is the bound.
@@ -156,7 +157,7 @@ tests:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.serviceMonitor.enabled: true
       ha.agent.monitoring.serviceMonitor.scrapeTimeout: ""
-      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 89
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 90
     asserts:
       - failedTemplate:
           errorPattern: '\(90s from serviceMonitor\.interval 30s'
@@ -166,7 +167,7 @@ tests:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.serviceMonitor.enabled: true
       ha.agent.monitoring.serviceMonitor.scrapeTimeout: null
-      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 89
+      ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: 90
     asserts:
       - failedTemplate:
           errorPattern: '\(90s from serviceMonitor\.interval 30s'

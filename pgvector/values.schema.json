@@ -349,6 +349,21 @@
             "monitoring": {
               "type": "object",
               "properties": {
+                "serviceMonitor": {
+                  "type": "object",
+                  "properties": {
+                    "interval": {
+                      "type": ["string", "null"],
+                      "pattern": "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$",
+                      "description": "Agent ServiceMonitor scrape interval, a Prometheus duration (units y w d h m s ms, in that order). Empty, \"0\" or null leaves it to Prometheus's global default. Longer than 24h fails the render (#408)."
+                    },
+                    "scrapeTimeout": {
+                      "type": ["string", "null"],
+                      "pattern": "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$",
+                      "description": "Agent ServiceMonitor scrape timeout, a Prometheus duration. Empty, \"0\" or null leaves it to Prometheus's global default; longer than the interval fails the render, since Prometheus rejects that scrape config (#408)."
+                    }
+                  }
+                },
                 "prometheusRule": {
                   "type": "object",
                   "properties": {
@@ -359,7 +374,7 @@
                       "type": "integer",
                       "minimum": 0,
                       "maximum": 299,
-                      "description": "Seconds an agent's is_leader sample counts toward PGHAAgentMultipleLeaders, and the alert's hold (#408). Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. 0 derives max(60, 2 x interval + scrapeTimeout) from the agent ServiceMonitor when it is enabled with an explicit interval, and otherwise (or when that reaches 300) leaves the rule unfiltered with a 1m hold. An explicit value must be 60-299, and at least 2 x interval + scrapeTimeout when the agent ServiceMonitor is enabled (enforced at render time), or the alert may never fire."
+                      "description": "Window, in seconds, over which PGHAAgentMultipleLeaders counts each agent's newest is_leader sample (last_over_time), and the alert's hold (#408). Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. 0 derives max(60, 2 x interval + scrapeTimeout + 1) from the agent ServiceMonitor when it is enabled with an explicit interval, and otherwise (or when that reaches 300) leaves the rule unfiltered with a 1m hold. An explicit value must be 60-299, and more than 2 x interval + scrapeTimeout when the agent ServiceMonitor is enabled (enforced at render time), or the alert may never fire."
                     },
                     "slotRetainedWALBytes": {
                       "type": "integer",
@@ -863,6 +878,21 @@
             "monitoring": {
               "type": "object",
               "properties": {
+                "serviceMonitor": {
+                  "type": "object",
+                  "properties": {
+                    "interval": {
+                      "type": ["string", "null"],
+                      "pattern": "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$",
+                      "description": "Agent ServiceMonitor scrape interval, a Prometheus duration (units y w d h m s ms, in that order). Empty, \"0\" or null leaves it to Prometheus's global default. Longer than 24h fails the render (#408)."
+                    },
+                    "scrapeTimeout": {
+                      "type": ["string", "null"],
+                      "pattern": "^(|0|([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?)$",
+                      "description": "Agent ServiceMonitor scrape timeout, a Prometheus duration. Empty, \"0\" or null leaves it to Prometheus's global default; longer than the interval fails the render, since Prometheus rejects that scrape config (#408)."
+                    }
+                  }
+                },
                 "prometheusRule": {
                   "type": "object",
                   "properties": {
@@ -873,7 +903,7 @@
                       "type": "integer",
                       "minimum": 0,
                       "maximum": 299,
-                      "description": "Seconds an agent's is_leader sample counts toward PGHAAgentMultipleLeaders, and the alert's hold (#408). Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. 0 derives max(60, 2 x interval + scrapeTimeout) from the agent ServiceMonitor when it is enabled with an explicit interval, and otherwise (or when that reaches 300) leaves the rule unfiltered with a 1m hold. An explicit value must be 60-299, and at least 2 x interval + scrapeTimeout when the agent ServiceMonitor is enabled (enforced at render time), or the alert may never fire."
+                      "description": "Window, in seconds, over which PGHAAgentMultipleLeaders counts each agent's newest is_leader sample (last_over_time), and the alert's hold (#408). Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last sample would otherwise stay visible for the 5m lookback after a failover and page as a split-brain. 0 derives max(60, 2 x interval + scrapeTimeout + 1) from the agent ServiceMonitor when it is enabled with an explicit interval, and otherwise (or when that reaches 300) leaves the rule unfiltered with a 1m hold. An explicit value must be 60-299, and more than 2 x interval + scrapeTimeout when the agent ServiceMonitor is enabled (enforced at render time), or the alert may never fire."
                     },
                     "slotRetainedWALBytes": {
                       "type": "integer",

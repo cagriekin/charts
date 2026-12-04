@@ -1839,7 +1839,7 @@ agent would never be scraped.
 {{- $to := $sm.scrapeTimeout | default "" | toString | trim -}}
 {{- $toMs = include "pg.promDurationMs" (dict "key" "ha.agent.monitoring.serviceMonitor.scrapeTimeout" "value" $to) | atoi -}}
 {{- if and (gt $ivMs 0) (gt $toMs $ivMs) -}}
-{{- fail (printf "ha.agent.monitoring.serviceMonitor.scrapeTimeout %q is longer than serviceMonitor.interval %q. Prometheus rejects a scrape config whose timeout exceeds its interval, so the agent would never be scraped. Set scrapeTimeout to at most the interval, e.g. \"10s\" for \"30s\"." $to $iv) -}}
+{{- fail (printf "ha.agent.monitoring.serviceMonitor.scrapeTimeout %q is longer than serviceMonitor.interval %q. Prometheus rejects a scrape config whose timeout exceeds its interval, so the agent would never be scraped. Set scrapeTimeout to at most the interval (lowering the interval below the 10s default timeout needs scrapeTimeout lowered with it, e.g. scrapeTimeout %q), or raise the interval." $to $iv $iv) -}}
 {{- end -}}
 {{- if eq $toMs 0 -}}{{- $toMs = $ivMs -}}{{- end -}}
 {{- end -}}
@@ -1860,19 +1860,25 @@ for up to the cutoff, so the sum can read 2 for up to that long; a shorter hold 
 overlap. A real split-brain, where both agents keep reporting fresh 1s, holds indefinitely and
 still fires. The hold is the alert's detection delay, so the cutoff is kept as small as is safe.
 
+The rule reads last_over_time(is_leader[cutoff]): each agent's newest real sample inside the
+window. A range selector skips staleness markers, so one failed or timed-out scrape of a live
+agent does not drop it from the sum (an instant selector would, for one evaluation, and that
+resets a long hold), while an agent with no sample for the whole window drops out.
+
 The bounds, in seconds:
-  floor 2 x interval + scrapeTimeout (when the interval is known): the newest sample can be up to
-    interval + scrapeTimeout old at query time (stamped when the scrape STARTS, landing when it
-    ends), and a scrape that runs late under load adds up to another interval. Inside that window
-    the sum drops below 2 between scrapes during a REAL split-brain, every drop resets the hold,
-    and the alert can never fire -- a dead alert that reads as coverage.
+  floor: more than 2 x interval + scrapeTimeout (when the interval is known). The newest sample
+    can be up to interval + scrapeTimeout old at query time (stamped when the scrape STARTS,
+    landing when it ends); after one failed or late scrape the newest real sample is up to one
+    more interval older. A window that does not cover that lets the sum drop below 2 during a
+    REAL split-brain, every drop resets the hold, and the alert may never fire -- a dead alert
+    that reads as coverage. Strictly more, because the window is open at its old end.
   floor 60: the hold was 1m before the cutoff existed; a smaller cutoff buys nothing and is far
     more likely a typo (9 for 90) than a scrape interval of a few seconds.
   ceiling below 300: Prometheus's default lookback is 5m, and a cutoff at or past it filters
     nothing while still stretching the hold.
 
-leaderSampleMaxAgeSeconds 0 (the default) = derive max(60, 2 x interval + scrapeTimeout) from the
-  agent ServiceMonitor. With the interval unknown, or a derived value at or past the ceiling,
+leaderSampleMaxAgeSeconds 0 (the default) = derive max(60, 2 x interval + scrapeTimeout + 1s) from
+  the agent ServiceMonitor. With the interval unknown, or a derived value at or past the ceiling,
   there is nothing safe to derive, and the rule renders UNFILTERED with a 1m hold, exactly as in
   2.9.0 -- never a guessed cutoff for an operator-owned PodMonitor or scrape config.
 leaderSampleMaxAgeSeconds > 0 = an explicit cutoff, held to the bounds above (the interval floor
@@ -1900,15 +1906,15 @@ interval unknown the rule is the 2.9.0 one either way, so `--reuse-values` from 
 {{- $age = int64 $age -}}
 {{- if eq $age 0 -}}
 {{- if gt $ivMs 0 -}}
-{{- $derived := max 60 (int64 (ceil (divf $minMs 1000.0))) -}}
+{{- $derived := max 60 (add (div $minMs 1000) 1) -}}
 {{- if lt $derived 300 -}}{{- $derived -}}{{- end -}}
 {{- end -}}
 {{- else -}}
 {{- if or (lt $age 60) (ge $age 300) -}}
 {{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds is %d; an explicit cutoff must be from 60 to 299 seconds. It is also the alert's hold: below 60 it is most likely a typo and buys nothing over the 1m hold, and at or past Prometheus's default 5m lookback it filters nothing while delaying the page. Use 0 to derive it from the agent ServiceMonitor interval, or e.g. 90 for a 30s scrape interval." $age) -}}
 {{- end -}}
-{{- if and (gt $ivMs 0) (lt (mul $age 1000) $minMs) -}}
-{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%d) must be at least 2x the agent scrape interval plus its scrape timeout (%vs from serviceMonitor.interval %v and scrapeTimeout %v; an unset scrapeTimeout counts as the interval). The newest is_leader sample can be up to interval + scrapeTimeout old when queried, and a late scrape adds up to another interval; a smaller cutoff lets the count drop between scrapes, which resets the alert's hold, so it may never fire during a real split-brain. Set it to 0 to derive it, raise it, or shorten the interval." $age (divf $minMs 1000.0) .Values.ha.agent.monitoring.serviceMonitor.interval .Values.ha.agent.monitoring.serviceMonitor.scrapeTimeout) -}}
+{{- if and (gt $ivMs 0) (le (mul $age 1000) $minMs) -}}
+{{- fail (printf "ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds (%d) must be greater than 2x the agent scrape interval plus its scrape timeout (%vs from serviceMonitor.interval %v and scrapeTimeout %v; an unset scrapeTimeout counts as the interval). The newest is_leader sample can be up to interval + scrapeTimeout old when queried, and one failed or late scrape adds another interval; a smaller window lets the count drop below 2, which resets the alert's hold, so it may never fire during a real split-brain. Set it to 0 to derive it, raise it, or shorten the interval." $age (divf $minMs 1000.0) .Values.ha.agent.monitoring.serviceMonitor.interval .Values.ha.agent.monitoring.serviceMonitor.scrapeTimeout) -}}
 {{- end -}}
 {{- $age -}}
 {{- end -}}

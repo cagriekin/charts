@@ -4,11 +4,11 @@
 
 ### Added
 
-- **`ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (#408).** The freshness
-  cutoff and hold of `PGHAAgentMultipleLeaders`, default `0`: derived as max(60,
-  2 x `interval` + `scrapeTimeout`) from the agent ServiceMonitor when it is enabled with an
-  explicit interval (70s for the 30s/10s defaults), otherwise the rule stays as in 2.9.0. An
-  explicit value must be 60-299, and at least 2 x `interval` + `scrapeTimeout` with the agent
+- **`ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds` (#408).** The window and
+  hold of `PGHAAgentMultipleLeaders`, default `0`: derived as max(60, 2 x `interval` +
+  `scrapeTimeout` + 1) from the agent ServiceMonitor when it is enabled with an explicit
+  interval (71s for the 30s/10s defaults), otherwise the rule stays as in 2.9.0. An explicit
+  value must be 60-299, and more than 2 x `interval` + `scrapeTimeout` with the agent
   ServiceMonitor enabled. Scraping the agent with your own PodMonitor, set it explicitly against
   that interval to get the fix below.
 
@@ -17,10 +17,11 @@
 - **`PGHAAgentMultipleLeaders` no longer pages on a failover across a Prometheus restart (#408).**
   Prometheus writes no staleness marker for a target it lost while it was itself down, so the
   old leader's last `is_leader=1` stayed visible for the 5m lookback beside the new leader's
-  `1`, and the rule read two leaders. With a cutoff (above) the rule counts only samples younger
-  than it and holds for the cutoff instead of 1m, because the old leader's last sample keeps
-  counting for up to that long after a failover. A real split-brain still fires, after the
-  cutoff: both agents keep reporting fresh samples.
+  `1`, and the rule read two leaders. With a window (above) the rule counts each agent by its
+  newest sample inside it (`last_over_time`), so the stale sample drops out, and one failed
+  scrape of a live agent no longer drops it for an evaluation. The alert holds for the window
+  instead of 1m, because the old leader's last sample keeps counting for up to that long after
+  a failover; a real split-brain still fires, after the window.
 
   **Upgrade note.** With the agent ServiceMonitor enabled, these renders that worked on 2.9.0
   now fail, each with a message naming the fix:
@@ -30,7 +31,8 @@
     the missing key is not an error.
   - A `scrapeTimeout` longer than the `interval` (Prometheus rejects that scrape config, so the
     agent was never scraped), an `interval` or `scrapeTimeout` that is not a Prometheus duration
-    (the ServiceMonitor CRD rejected it at apply time anyway), or one longer than 24h.
+    (the ServiceMonitor CRD rejected it at apply time anyway; the schema now checks the pattern),
+    or one longer than 24h.
 
 ## 2.9.0 - 2026-11-29
 
