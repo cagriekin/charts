@@ -342,20 +342,17 @@ func (a *agent) dropCopiedRecoverySignal() error {
 
 // scrubCopiedRestoreState makes a cloned or rewound data directory unable to keep a restore's
 // recovery target (#406 review). clearRecoveryTargets keeps a target only when recovery.signal
-// AND an unadopted restore record are both present, so this removes the copied signal and the
-// record, and returns an error when either removal fails. A failure keeps
-// copiedRestoreStatePending set: clearRecoveryTargets re-runs this before any later start and
-// refuses that start while it still fails, so a copy can never come up holding the target.
+// AND an unadopted restore record are both present, so removing the copied signal alone is
+// enough: the record drop stays best-effort, and only a failed signal removal is an error. That
+// failure sets copiedRestoreStatePending, and clearRecoveryTargets re-runs this before any later
+// start in this process and refuses the start while it still fails. Across an agent restart the
+// clone path is covered by its torn-clone marker (the scrub runs before endClone, so a crash
+// before it discards the copy).
 func (a *agent) scrubCopiedRestoreState(why string) error {
-	a.copiedRestoreStatePending = true
+	a.dropRestoreRecord("the data directory was " + why)
 	if err := a.dropCopiedRecoverySignal(); err != nil {
+		a.copiedRestoreStatePending = true
 		return err
-	}
-	p := a.cfg.RestoreStatusPath()
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove the restore record %s from a data directory that was %s (#406): %w", p, why, err)
-	} else if err == nil {
-		a.log.Info("removed the restore record: it no longer describes this data directory", "path", p, "reason", why)
 	}
 	a.copiedRestoreStatePending = false
 	return nil

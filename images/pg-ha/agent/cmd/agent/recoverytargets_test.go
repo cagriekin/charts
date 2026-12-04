@@ -158,30 +158,49 @@ func TestDropCopiedRecoverySignal(t *testing.T) {
 	}
 }
 
-// A copy whose restore record cannot be removed must never start with the copied target: the
-// scrub fails, the start is refused, and a later start retries the scrub first.
-func TestScrubCopiedRestoreStateRefusesUntilItSucceeds(t *testing.T) {
+// A record that cannot be removed does not block the copy: once the copied recovery.signal is
+// gone the target is stripped whatever the record says (#406 review).
+func TestScrubCopiedRestoreStateRecordIsBestEffort(t *testing.T) {
 	pm := &fakePostmaster{}
 	a, pgdata := newRecoveryTargetAgent(t, pm, "recovery.signal", "standby.signal")
-	rec := a.cfg.RestoreStatusPath()
 	// A non-empty directory at the record path makes os.Remove fail.
-	if err := os.MkdirAll(filepath.Join(rec, "x"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(a.cfg.RestoreStatusPath(), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.scrubCopiedRestoreState("cloned from pg-1"); err != nil {
+		t.Fatalf("a failed record removal must not fail the scrub: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(pgdata, "recovery.signal")); !os.IsNotExist(err) {
+		t.Errorf("the copied recovery.signal must be removed: %v", err)
+	}
+	if err := a.startPostgres(context.Background()); err != nil {
+		t.Fatalf("startPostgres: %v", err)
+	}
+	if strings.Contains(readAutoConf(t, pgdata), "recovery_target_time") {
+		t.Error("the copied target must be stripped")
+	}
+}
+
+// A copied recovery.signal that cannot be removed refuses every later start until it can be.
+func TestScrubCopiedRestoreStateRefusesUntilTheSignalIsGone(t *testing.T) {
+	pm := &fakePostmaster{}
+	a, pgdata := newRecoveryTargetAgent(t, pm, "standby.signal")
+	sig := filepath.Join(pgdata, "recovery.signal")
+	// A non-empty directory at the signal path makes os.Remove fail.
+	if err := os.MkdirAll(filepath.Join(sig, "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.scrubCopiedRestoreState("cloned from pg-1"); err == nil {
-		t.Fatal("scrub must fail when the restore record cannot be removed")
-	}
-	if _, err := os.Stat(filepath.Join(pgdata, "recovery.signal")); !os.IsNotExist(err) {
-		t.Errorf("the copied recovery.signal must still be removed: %v", err)
+		t.Fatal("scrub must fail when the copied recovery.signal cannot be removed")
 	}
 	if err := a.startPostgres(context.Background()); err == nil || pm.started {
-		t.Fatal("a start must be refused while the scrub keeps failing")
+		t.Fatal("a start must be refused while the signal cannot be removed")
 	}
-	if err := os.RemoveAll(rec); err != nil {
+	if err := os.RemoveAll(filepath.Join(sig, "x")); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.startPostgres(context.Background()); err != nil {
-		t.Fatalf("startPostgres after the record is gone: %v", err)
+		t.Fatalf("startPostgres once the signal can be removed: %v", err)
 	}
 	if a.copiedRestoreStatePending {
 		t.Error("a successful scrub must clear the pending flag")

@@ -2243,18 +2243,21 @@ func (a *agent) act(ctx context.Context, dec reconcile.Decision, obs reconcile.O
 			a.discardTornClone(ctx)
 			return err
 		}
-		a.endClone()
-		// A clone REPLACES whatever this volume was, so any initdb marker left by an earlier
-		// bootstrap attempt on this pod is now meaningless -- and actively dangerous, because a
-		// clone taken from a cluster created before the completion sentinel existed carries no
-		// sentinel either, which is exactly the shape discardTornInitdb wipes (#288 review).
-		a.endInitdb()
+		// Scrub INSIDE the clone marker (#406 review): a crash before the copied recovery.signal
+		// is gone leaves the marker, so boot discards the copy instead of starting it with a
+		// restore's target.
 		if err := a.scrubCopiedRestoreState("cloned from " + dec.Target); err != nil {
 			// The clone succeeded and provisioned this node's slot on the source: latch it even
 			// though the start is refused, or the next re-home leaks that slot.
 			a.latchFollow(dec.Target)
 			return err
 		}
+		a.endClone()
+		// A clone REPLACES whatever this volume was, so any initdb marker left by an earlier
+		// bootstrap attempt on this pod is now meaningless -- and actively dangerous, because a
+		// clone taken from a cluster created before the completion sentinel existed carries no
+		// sentinel either, which is exactly the shape discardTornInitdb wipes (#288 review).
+		a.endInitdb()
 		// #308: patch primary_conninfo's dbname while stopped so Start below picks it up
 		// with no extra reload. Best-effort: a failure here must not block a fresh clone
 		// from starting -- physical replication works without it.
@@ -4748,13 +4751,14 @@ func (a *agent) rejoinOnto(ctx context.Context, target string) error {
 			a.discardTornClone(ctx)
 			return err
 		}
-		a.endClone()
 		// A full re-clone: this directory's contents now come from the peer, not from
-		// whatever restore the record beside it describes.
+		// whatever restore the record beside it describes. Scrubbed inside the clone marker,
+		// as in BootstrapClone (#406 review).
 		if err := a.scrubCopiedRestoreState("re-cloned from " + target); err != nil {
 			a.latchFollow(target) // the slot on target exists either way; see the latch below
 			return err
 		}
+		a.endClone()
 	} else {
 		// A rewind that worked ends the streak (#298 review). Without this the counter only
 		// ever cleared on the escalation itself, so two failed attempts followed by a SUCCESS
