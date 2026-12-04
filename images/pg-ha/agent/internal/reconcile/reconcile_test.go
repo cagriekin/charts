@@ -825,3 +825,69 @@ func TestDecideNoFailover(t *testing.T) {
 		})
 	}
 }
+
+// #404: a standby whose history diverged on the SAME timeline number cannot start: archive
+// recovery finds no checkpoint record where the local control file points and PANICs. Nothing
+// else converges it, so once its starts keep failing it is re-cloned from the lease holder --
+// ahead of the older-timeline rejoin, whose pg_rewind would find nothing to rewind.
+func TestDecideReclonesAStandbyThatKeepsFailingToStart(t *testing.T) {
+	for _, leaderTL := range []pg.Timeline{3, 4} {
+		o := Observation{
+			LeaderIdentity:     "pg-0",
+			Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
+			Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: leaderTL, TimelineOK: true}},
+			StandbyUnstartable: true,
+		}
+		if d := Decide(o); d.Action != RecloneLocal || d.Target != "pg-0" {
+			t.Fatalf("leader TL %d: got %v %q (%s), want RecloneLocal pg-0", leaderTL, d.Action, d.Target, d.Reason)
+		}
+		o.StandbyUnstartable = false
+		if d := Decide(o); d.Action == RecloneLocal {
+			t.Fatalf("leader TL %d: re-cloned without repeated failed starts (%s)", leaderTL, d.Reason)
+		}
+	}
+}
+
+// #404: a copy kept by an earlier re-clone is the budget. While it is beside PGDATA, a fresh
+// clone that fails the same way starts again (and pages) rather than re-cloning in a loop.
+func TestDecideDoesNotRecloneWhileAKeptCopyExists(t *testing.T) {
+	o := Observation{
+		LeaderIdentity:            "pg-0",
+		Local:                     LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
+		Peers:                     []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
+		StandbyUnstartable:        true,
+		UnstartableRecloneBlocked: true,
+	}
+	if d := Decide(o); d.Action != StartLocal || !strings.Contains(d.Reason, "operator action may be needed") {
+		t.Fatalf("got %v (%s), want StartLocal naming operator action", d.Action, d.Reason)
+	}
+}
+
+// #404: the issue's loser is an old primary whose control file still reads "shut down", so
+// primary-state data is re-cloned too (the old copy is kept); nothing is cloned from a primary that
+// does not hold the lease (an old primary about to be fenced) or with no reachable holder.
+func TestDecideReclonesOnlyFromTheReachableHolder(t *testing.T) {
+	base := func() Observation {
+		return Observation{
+			LeaderIdentity:     "pg-0",
+			Local:              LocalState{HasData: true, InRecovery: true, Timeline: 3, TimelineOK: true},
+			Peers:              []PeerState{{Name: "pg-0", Reachable: true, Role: pg.RolePrimary, Timeline: 3, TimelineOK: true}},
+			StandbyUnstartable: true,
+		}
+	}
+	o := base()
+	o.Local.InRecovery = false
+	if d := Decide(o); d.Action != RecloneLocal {
+		t.Fatalf("got %v (%s), want the diverged old primary re-cloned", d.Action, d.Reason)
+	}
+	o = base()
+	o.LeaderIdentity = "pg-2"
+	if d := Decide(o); d.Action == RecloneLocal {
+		t.Fatalf("re-cloned from a primary that does not hold the lease (%s)", d.Reason)
+	}
+	o = base()
+	o.Peers[0].Reachable = false
+	if d := Decide(o); d.Action == RecloneLocal {
+		t.Fatalf("re-cloned with no reachable holder (%s)", d.Reason)
+	}
+}

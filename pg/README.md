@@ -1478,15 +1478,34 @@ Progress, honestly:
 
 ### Monitoring the agent (agent mode)
 
-The agent serves read-only Prometheus metrics on port `9200` (`pg_ha_agent_is_leader`, `_is_paused`, `_renew_failures_total`, `_promotions_total`, `_demotes_total`, `_fences_total`, `_reconcile_errors_total`, `_recovery_starts_total`, `_marker_tamper_suspected_total`, the `_replicas_*` topology gauges, the `_replication_slot*` gauges, and with `standbyResources` set the `_pod_sized_as_primary` / `_pod_resize_pending` / `_pod_resize_infeasible` resize gauges). With the Prometheus Operator installed:
+The agent serves read-only Prometheus metrics on port `9200` (`pg_ha_agent_is_leader`, `_is_paused`, `_renew_failures_total`, `_promotions_total`, `_demotes_total`, `_fences_total`, `_reconcile_errors_total`, `_recovery_starts_total`, `_marker_tamper_suspected_total`, `_standby_unstartable`, `_unstartable_copies_kept` (#404), the `_replicas_*` topology gauges, the `_replication_slot*` gauges, and with `standbyResources` set the `_pod_sized_as_primary` / `_pod_resize_pending` / `_pod_resize_infeasible` resize gauges). With the Prometheus Operator installed:
 
 ```yaml
 ha:
   agent:
     monitoring:
       serviceMonitor: { enabled: true }   # scrape the agent metrics off the headless Service
-      prometheusRule: { enabled: true }   # example alerts (no-leader, split-brain, renew-failure, flapping, agent-down, paused-too-long, marker-tamper, replicas-not-streaming, slot health)
+      prometheusRule: { enabled: true }   # example alerts (no-leader, split-brain, renew-failure, flapping, agent-down, paused-too-long, marker-tamper, replicas-not-streaming, slot health, standby-unstartable, unstartable-copy-kept)
 ```
+
+`PGHAStandbyUnstartable` (warning, 5m) fires when a node's starts in recovery keep failing on its
+data (a PANIC such as `could not locate a valid checkpoint record`) and no automatic re-clone (#404)
+is running. The agent re-clones such a node once from the lease holder (a standby, or an old
+primary that lost a dual promotion), moving the old data directory aside to
+`<PGDATA>.unstartable-<timestamp>` on the same volume and keeping it; while that copy exists no
+further automatic re-clone runs. So the rule fires for a fresh clone that fails the same way, a
+re-clone refused (no space for the second copy, user tablespaces) or one that failed (its retried
+clone keeps the rule firing), or no reachable lease holder. The agent's log says which. A refused
+re-clone is retried after the next failed start; in between the agent keeps starting (or
+rejoining) the node. Before deleting anything, confirm the leader has everything the volume holds:
+an old primary's WAL past its last checkpoint, or the kept copy, can hold commits acknowledged to
+clients. Remove the kept copy once checked. Fed by `pg_ha_agent_standby_unstartable` (read with
+`max_over_time` over 10m, so a start that serves briefly and then fails does not reset the hold).
+
+`PGHAUnstartableCopyKept`
+(warning, 5m, fed by `pg_ha_agent_unstartable_copies_kept`) fires for every kept copy, so each
+automatic re-clone is reviewed. The kept copy also sits under the data mount the init container
+`chown -R`s on every pod start, which slows that step for a large copy until it is removed.
 
 The bundled `PrometheusRule` covers leadership/fencing health only; row-level **replication lag** alerts come from the PostgreSQL exporter (`prometheusExporter.enabled`).
 

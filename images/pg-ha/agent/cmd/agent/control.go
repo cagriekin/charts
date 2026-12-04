@@ -135,7 +135,12 @@ func (a *agent) runIntent(parent context.Context, req intentRequest) error {
 		if err := a.assertRestartRecoverySignal(parent); err != nil {
 			return err
 		}
-		if err := a.startPostgres(parent); err != nil {
+		// A start in recovery counts toward the #404 re-clone like any other.
+		start := a.startPostgres
+		if process.HasRecoverySignal(a.cfg.PGDATA) {
+			start = a.startStandby
+		}
+		if err := start(parent); err != nil {
 			return fmt.Errorf("start postgres: %w", err)
 		}
 		a.log.Info("control: restarted postgres")

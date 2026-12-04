@@ -88,6 +88,22 @@
     omitted from it too, so Prometheus's global timeout (capped at the interval) applies; a
     timeout longer than the global interval made Prometheus reject the scrape config.
 
+- **A standby whose starts keep failing on its data is re-cloned once (#404).** Data that
+  diverged on the same timeline number (two nodes promoted from one timeline) cannot start:
+  recovery PANICs with `could not locate a valid checkpoint record`, and pg_rewind finds nothing
+  to rewind, so the node crash-looped forever. After three starts in recovery die with a
+  recovery-specific PANIC in the postmaster's stderr, the agent moves the standby's data
+  directory aside to `<PGDATA>.unstartable-<timestamp>` and re-clones from the lease holder. The
+  old copy is **kept**, whether or not the clone succeeds: it may hold WAL the leader never had,
+  so check it and remove it by hand. Without free space for a second copy the re-clone is
+  refused and pages, and while a kept copy exists no further automatic re-clone runs. An old
+  primary that lost a dual promotion is re-cloned the same way, its data kept. A bad setting, an OOM kill, a full or failing volume, or a start while the agent
+  is paused never counts. Whenever such a node keeps failing and is not being re-cloned, the
+  agent sets `pg_ha_agent_standby_unstartable`, which the new `PGHAStandbyUnstartable` rule pages
+  on. Every kept copy also sets `pg_ha_agent_unstartable_copies_kept`, paged by the new
+  `PGHAUnstartableCopyKept` rule, so each automatic re-clone is reviewed. Needs a pg-ha image with
+  the fix.
+
 ## 2.9.0 - 2026-11-29
 
 ### Added
