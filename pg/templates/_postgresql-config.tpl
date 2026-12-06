@@ -72,7 +72,7 @@ data:
   # this one.
   pgbackrest-archive.conf: |
     archive_mode = on
-    archive_command = 'pgbackrest --stanza={{ .Values.pgbackrest.stanza | toString | replace "'" "''" }} archive-push %p'
+    {{ include "pg.pgbackrestArchiveCommandLine" . }}
 {{- end }}
 {{- if ne (.Values.postgresql.walLevel | default "replica") "replica" }}
   # wal_level (#308): sourced from postgresql.walLevel, the one authoritative source
@@ -133,3 +133,10 @@ data:
     sync_replication_slots = on
 {{- end }}
 {{- end -}}
+
+{{- /* The pgbackrest-archive.conf archive_command line. statefulset.yaml removes this exact line
+       from the checksum/postgresql-config input: it is sighup-level and the pg-ha agent reloads
+       postgres when conf.d changes, so editing it must not roll the pods. */}}
+{{- define "pg.pgbackrestArchiveCommandLine" -}}
+archive_command = 'pgbackrest --stanza={{ .Values.pgbackrest.stanza | toString | replace "'" "''" }} archive-push %p'
+{{- end }}

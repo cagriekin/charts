@@ -266,7 +266,17 @@ spec:
         {{- include "pg.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: postgresql
       annotations:
-        checksum/postgresql-config: {{ include "pg.postgresqlConfigMap" . | sha256sum }}
+        {{- /* The chart's own pgbackrest archive_command line is left out: it is sighup-level and
+               the agent reloads postgres when the mounted conf.d changes. Rolling the pods for it
+               would terminate the primary, and a primary whose archiving has stalled loses its
+               unarchived backlog to the repository when a standby (which marks streamed segments
+               .done) promotes in its place. pgbackrest requires ha.enabled, so the agent is there;
+               a user archive_command in custom.conf is a different line and still rolls. */}}
+        {{- $pgConfigMap := include "pg.postgresqlConfigMap" . }}
+        {{- if .Values.pgbackrest.enabled }}
+        {{- $pgConfigMap = replace (include "pg.pgbackrestArchiveCommandLine" .) "" $pgConfigMap }}
+        {{- end }}
+        checksum/postgresql-config: {{ $pgConfigMap | sha256sum }}
 {{- if .Values.pgbackrest.enabled }}
         # Roll the pod when the pgbackrest config (S3 endpoint/bucket/retention)
         # changes: pgbackrest.conf is a subPath mount, which the kubelet never

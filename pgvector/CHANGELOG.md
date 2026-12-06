@@ -1,5 +1,21 @@
 # pgvector chart changelog
 
+## Unreleased
+
+### Changed
+
+- **A chart change to its own `archive_command` reaches PostgreSQL without restarting the pods.**
+  The pg-ha agent now reloads PostgreSQL when the mounted `conf.d` changes, and the chart's
+  pgBackRest `archive_command` line is left out of the `checksum/postgresql-config` pod
+  annotation. A pod roll terminates the primary; a primary whose WAL archiving had stalled then
+  lost its unarchived backlog, because the standby that promoted in its place had marked the
+  streamed segments as done without archiving them. Changing `pgbackrest.stanza` still rolls
+  the pods (it also changes the pgBackRest config and env), as do `archive_mode`, every other
+  `conf.d` setting and an `archive_command` set in `postgresql.configuration`. With a pinned
+  older `ha.image.tag` there is no reload, so such a chart change applies at the pod's next
+  restart. With `pgbackrest.enabled`, upgrading to this release rolls the pods once, because the
+  annotation's value changes.
+
 ## 2.10.0 - 2026-12-05
 
 ### Upgrade note
