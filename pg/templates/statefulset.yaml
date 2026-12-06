@@ -274,9 +274,13 @@ spec:
                a user archive_command in custom.conf is a different line and still rolls. Both
                checksums hash the ConfigMap data only: the metadata carries the chart-version
                label, so hashing it rolled the pods on every chart release, even one that changes
-               nothing but this line. */}}
+               nothing but this line. Only from pg-ha image 2.8.0, the first agent that reloads on
+               a conf.d change: an older chart-scheme tag keeps the line in the checksum, so an
+               edit still rolls instead of never reaching postgres. A custom tag is the operator's
+               statement that they know what the image runs, as in pg.haImageSchemeVersion. */}}
         {{- $pgConfigMap := include "pg.postgresqlConfigMap" . }}
-        {{- if .Values.pgbackrest.enabled }}
+        {{- $haImageVer := include "pg.haImageSchemeVersion" . }}
+        {{- if and .Values.pgbackrest.enabled (or (not $haImageVer) (semverCompare ">= 2.8.0" $haImageVer)) }}
         {{- $pgConfigMap = replace (include "pg.pgbackrestArchiveCommandLine" .) "" $pgConfigMap }}
         {{- end }}
         {{- $pgConfigData := (fromYaml $pgConfigMap).data }}

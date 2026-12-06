@@ -55,6 +55,7 @@ func (a *agent) reloadOnConfdChange(ctx context.Context, running bool) {
 		return
 	}
 	if !running || fp == a.confdApplied {
+		a.confdLastErr = ""
 		return
 	}
 	if err := a.reloadPostgres(ctx); err != nil {

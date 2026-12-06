@@ -11,9 +11,9 @@
   lost its unarchived backlog, because the standby that promoted in its place had marked the
   streamed segments as done without archiving them. Changing `pgbackrest.stanza` still rolls
   the pods (it also changes the pgBackRest config and env), as do `archive_mode`, every other
-  `conf.d` setting and an `archive_command` set in `postgresql.configuration`. With a pinned
-  older `ha.image.tag` there is no reload, so such a chart change applies at the pod's next
-  restart.
+  `conf.d` setting and an `archive_command` set in `postgresql.configuration`. The line leaves
+  the checksum only with `ha.image.tag` at pg-ha 2.8.0 or later (or a custom tag); an older
+  image has no reload, so with it the line still rolls the pods.
 - **A chart release alone no longer restarts PostgreSQL.** `checksum/postgresql-config` and
   `checksum/pgbackrest-config` hash the ConfigMap data only. They hashed the whole rendered
   ConfigMap, whose labels carry the chart version, so every chart upgrade rolled the pods, the
