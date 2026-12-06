@@ -1938,7 +1938,7 @@ assert_not_contains "config standalone: no include_dir strip when enabled" "${co
 arch_pgbr=(--set ha.image.tag=2.8.0-pg18 --set pgbackrest.enabled=true --set pgbackrest.s3.endpoint=https://s --set pgbackrest.s3.bucket=b --set pgbackrest.existingSecret.name=sec)
 arch_chart=$(mktemp -d)
 cp -R "${CHART_DIR}/." "${arch_chart}/"
-sed -i.bak "s|archive-push %p'$|archive-push %p; exit \$?'|" "${arch_chart}/templates/_postgresql-config.tpl"
+sed -i.bak "/^archive_command = /s|archive-push %p|archive-push %p --log-level-console=warn|" "${arch_chart}/templates/_postgresql-config.tpl"
 arch_cm_old=$(helm template test-pg "${CHART_DIR}" "${arch_pgbr[@]}" --show-only templates/postgresql-configmap.yaml 2>&1)
 arch_cm_new=$(helm template test-pg "${arch_chart}" "${arch_pgbr[@]}" --show-only templates/postgresql-configmap.yaml 2>&1)
 assert_not_eq "archive reload: the copied chart really renders a different archive_command" "${arch_cm_old}" "${arch_cm_new}"
@@ -3700,7 +3700,40 @@ assert_contains "pgbackrest rbac: replicaCount widens scope to test-pg-2 (#134)"
 pgbackrest_pgconf=$(helm template test-pg "${CHART_DIR}" -f "${SCRIPT_DIR}/values-pgbackrest.yaml" --show-only templates/postgresql-configmap.yaml 2>&1)
 assert_contains "pgbackrest: postgresql configmap renders" "${pgbackrest_pgconf}" "test-pg-postgresql-config"
 assert_contains "pgbackrest: archive_mode = on" "${pgbackrest_pgconf}" "archive_mode = on"
-assert_contains "pgbackrest: archive_command uses stanza" "${pgbackrest_pgconf}" "archive_command = 'pgbackrest --stanza=db archive-push %p'"
+assert_contains "pgbackrest: archive_command uses stanza" "${pgbackrest_pgconf}" "archive_command = 'pgbackrest --stanza=db archive-push %p"
+
+# A promoted standby archives the old timeline's last segment as <seg>.partial. When the repo
+# already holds a .partial of that name with other bytes (an earlier push from a node whose
+# volume then went read-only, so the on-disk copy differs), archive-push exits 45
+# (ArchiveDuplicateError) on every retry and nothing after it is ever archived: no PITR, failing
+# backups, pg_wal growing until the PVC fills. Recovery never requests a .partial, so a
+# duplicate .partial is treated as archived. A duplicate full segment still fails: that is
+# the split-brain signal (pgBackRest runs its duplicate check on segments and .partial only).
+# Runs the rendered GUC the way the postmaster does: '' unescaped, %p substituted, through sh -c.
+arch_cmd=$(printf '%s\n' "${pgbackrest_pgconf}" | sed -n "s/^ *archive_command = '\(.*\)'$/\1/p" | sed "s/''/'/g")
+assert_contains "archive .partial: archive_command extracted from the render" "${arch_cmd}" "archive-push %p"
+arch_shim=$(mktemp -d)
+printf '#!/bin/sh\necho "pgbackrest $*" >> "%s/calls"\nexit "${SHIM_RC}"\n' "${arch_shim}" > "${arch_shim}/pgbackrest"
+chmod +x "${arch_shim}/pgbackrest"
+arch_run() {
+  local wal="$1" rc="$2"
+  arch_out=$(PATH="${arch_shim}:${PATH}" SHIM_RC="${rc}" sh -c "${arch_cmd//%p/${wal}}" 2>&1) && arch_rc=0 || arch_rc=$?
+}
+arch_run pg_wal/0000000E00000002000000FA.partial 45
+assert_eq "archive .partial: a duplicate .partial (45) counts as archived" "0" "${arch_rc}"
+assert_contains "archive .partial: ... and says so in the server log" "${arch_out}" "0000000E00000002000000FA.partial"
+assert_contains "archive .partial: ... after really invoking pgbackrest with the path" "$(cat "${arch_shim}/calls")" "--stanza=db archive-push pg_wal/0000000E00000002000000FA.partial"
+arch_run pg_wal/0000000E00000002000000FA.partial 1
+assert_eq "archive .partial: any other .partial failure still fails" "1" "${arch_rc}"
+arch_run pg_wal/0000000E00000002000000FA.partial 0
+assert_eq "archive .partial: a .partial pushed cleanly still succeeds" "0" "${arch_rc}"
+arch_run pg_wal/0000000F00000002000000FA 45
+assert_eq "archive .partial: a duplicate segment still fails with 45 (split brain)" "45" "${arch_rc}"
+arch_run pg_wal/0000000F00000002000000FA 0
+assert_eq "archive .partial: success is success" "0" "${arch_rc}"
+arch_run pg_wal/0000000F00000002000000FB 82
+assert_eq "archive .partial: other segment failures keep their code" "82" "${arch_rc}"
+rm -rf "${arch_shim}"
 assert_not_contains "pgbackrest: wal_level not set here at default (#308)" "${pgbackrest_pgconf}" "wal_level ="
 assert_not_contains "pgbackrest: no hardcoded max_wal_senders (#308)" "${pgbackrest_pgconf}" "max_wal_senders = 10"
 

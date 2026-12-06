@@ -136,7 +136,14 @@ data:
 
 {{- /* The pgbackrest-archive.conf archive_command line. statefulset.yaml removes this exact line
        from the checksum/postgresql-config input: it is sighup-level and the pg-ha agent reloads
-       postgres when conf.d changes, so editing it must not roll the pods. */}}
+       postgres when conf.d changes, so editing it must not roll the pods.
+       A duplicate .partial counts as archived. A promoted standby archives the old timeline's last
+       segment as <seg>.partial; if the repo already holds that name with other bytes (an earlier
+       push from a node whose volume then went read-only), archive-push exits 45
+       (ArchiveDuplicateError) on every retry and nothing after it is archived. Recovery never
+       requests a .partial, so nothing is lost by skipping it. A duplicate full segment
+       still fails: that is the split-brain signal. Keep the "archive-push %p" substring:
+       statefulset.yaml strips the entrypoint's copy by it when pgbackrest is off. */}}
 {{- define "pg.pgbackrestArchiveCommandLine" -}}
-archive_command = 'pgbackrest --stanza={{ .Values.pgbackrest.stanza | toString | replace "'" "''" }} archive-push %p'
+archive_command = 'pgbackrest --stanza={{ .Values.pgbackrest.stanza | toString | replace "'" "''" }} archive-push %p; rc=$?; case "%p" in *.partial) if [ "$rc" = 45 ]; then echo "archive_command: %p is already in the repository with other content (pgBackRest 045); recovery never reads a .partial, counting it as archived" >&2; exit 0; fi;; esac; exit $rc'
 {{- end }}
