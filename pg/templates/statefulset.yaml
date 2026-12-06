@@ -266,13 +266,34 @@ spec:
         {{- include "pg.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: postgresql
       annotations:
-        checksum/postgresql-config: {{ include "pg.postgresqlConfigMap" . | sha256sum }}
+        {{- /* The chart's own pgbackrest archive_command line is left out: it is sighup-level and
+               the agent reloads postgres when the mounted conf.d changes. Rolling the pods for it
+               would terminate the primary, and a primary whose archiving has stalled loses its
+               unarchived backlog to the repository when a standby (which marks streamed segments
+               .done) promotes in its place. pgbackrest requires ha.enabled, so the agent is there;
+               a user archive_command in custom.conf is a different line and still rolls. Both
+               checksums hash the ConfigMap data only: the metadata carries the chart-version
+               label, so hashing it rolled the pods on every chart release, even one that changes
+               nothing but this line. Only from pg-ha image 2.8.0, the first agent that reloads on
+               a conf.d change: an older chart-scheme tag keeps the line in the checksum, so an
+               edit still rolls instead of never reaching postgres. A custom tag is the operator's
+               statement that they know what the image runs, as in pg.haImageSchemeVersion. */}}
+        {{- $pgConfigMap := include "pg.postgresqlConfigMap" . }}
+        {{- $haImageVer := include "pg.haImageSchemeVersion" . }}
+        {{- if and .Values.pgbackrest.enabled (or (not $haImageVer) (semverCompare ">= 2.8.0" $haImageVer)) }}
+        {{- $pgConfigMap = replace (include "pg.pgbackrestArchiveCommandLine" .) "" $pgConfigMap }}
+        {{- end }}
+        {{- $pgConfigData := (fromYaml $pgConfigMap).data }}
+        {{- if not $pgConfigData }}{{ fail "checksum/postgresql-config: the postgresql ConfigMap rendered no parseable data; refusing a checksum that would never change" }}{{ end }}
+        checksum/postgresql-config: {{ $pgConfigData | toYaml | sha256sum }}
 {{- if .Values.pgbackrest.enabled }}
         # Roll the pod when the pgbackrest config (S3 endpoint/bucket/retention)
         # changes: pgbackrest.conf is a subPath mount, which the kubelet never
         # live-updates, so without this checksum a helm upgrade would silently keep
         # archiving WAL + running backups against the OLD repository (#145).
-        checksum/pgbackrest-config: {{ include (print $.Template.BasePath "/pgbackrest-configmap.yaml") . | sha256sum }}
+        {{- $pgbrConfigData := (include (print $.Template.BasePath "/pgbackrest-configmap.yaml") . | fromYaml).data }}
+        {{- if not $pgbrConfigData }}{{ fail "checksum/pgbackrest-config: the pgbackrest ConfigMap rendered no parseable data; refusing a checksum that would never change" }}{{ end }}
+        checksum/pgbackrest-config: {{ $pgbrConfigData | toYaml | sha256sum }}
 {{- end }}
       {{- with .Values.postgresql.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -879,6 +900,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            {{- /* The agent reloads postgres on a conf.d change only while this equals the
+                   StatefulSet's status.updateRevision: the kubelet updates conf.d on pods the
+                   roll has not reached yet, and a change that comes with a template change (a
+                   new pgbackrest.stanza, TLS off) must wait for the roll. */}}
+            - name: POD_REVISION
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['controller-revision-hash']
             - name: LEASE_NAME
               value: {{ printf "%s-leader" (include "pg.fullname" .) | quote }}
             {{- /* Rendered through pg.haAgentDuration -- the SAME helper the

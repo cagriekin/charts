@@ -1,5 +1,32 @@
 # pg chart changelog
 
+## Unreleased
+
+### Changed
+
+- **A chart change to its own `archive_command` reaches PostgreSQL without restarting the pods.**
+  The pg-ha agent now reloads PostgreSQL when the mounted `conf.d` changes, and the chart's
+  pgBackRest `archive_command` line is left out of the `checksum/postgresql-config` pod
+  annotation. A pod roll terminates the primary; a primary whose WAL archiving had stalled then
+  lost its unarchived backlog, because the standby that promoted in its place had marked the
+  streamed segments as done without archiving them. Changing `pgbackrest.stanza` still rolls
+  the pods (it also changes the pgBackRest config and env), as do `archive_mode`, every other
+  `conf.d` setting and an `archive_command` set in `postgresql.configuration`. The line leaves
+  the checksum only with `ha.image.tag` at pg-ha 2.8.0 or later (or a custom tag); an older
+  image has no reload, so with it the line still rolls the pods. The agent reloads only while
+  its pod runs the StatefulSet's current template (the new `POD_REVISION` env, the pod's
+  `controller-revision-hash`, equals `status.updateRevision`): the kubelet updates `conf.d` on
+  pods the roll has not reached yet, and a change that comes with a template change, such as a
+  new `pgbackrest.stanza` or `postgresql.tls.enabled=false`, waits for the roll instead of
+  stalling archiving or turning `ssl` off on the old primary. The env changes the pod template,
+  which falls inside the one-time roll below.
+- **A chart release alone no longer restarts PostgreSQL.** `checksum/postgresql-config` and
+  `checksum/pgbackrest-config` hash the ConfigMap data only. They hashed the whole rendered
+  ConfigMap, whose labels carry the chart version, so every chart upgrade rolled the pods, the
+  primary included, even when nothing in the configuration changed. A changed image tag or pod
+  setting still rolls them. Upgrading to this release rolls the pods once, because both
+  annotation values change.
+
 ## 2.10.0 - 2026-12-05
 
 ### Upgrade note

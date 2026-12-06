@@ -399,6 +399,10 @@ type agent struct {
 	roleExec pg.StdinExec
 	// confdDir is the postgresql conf.d mount (chartConfdDir in production).
 	confdDir string
+	// confdApplied is the conf.d fingerprint the postmaster last reloaded ("" until the first
+	// reload); confdLastErr dedupes its warnings. Reconcile goroutine only.
+	confdApplied string
+	confdLastErr string
 }
 
 // newDCS builds the leadership backend selected by DCS_BACKEND (validated to
@@ -984,6 +988,7 @@ func (a *agent) tick(ctx context.Context) bool {
 	if obs.Local.Running {
 		a.verifyTLSActive(ctx)
 	}
+	a.reloadOnConfdChange(ctx, obs.Local.Running)
 	// After observe() and the TLS check, before act(): the verdict describes the node as this
 	// tick found it. An act() that promotes or replaces the postmaster swaps it for an explicit
 	// NotReady (beatDuring, #395); one that only waits on it (role provisioning) keeps it fresh

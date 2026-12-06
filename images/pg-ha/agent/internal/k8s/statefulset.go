@@ -31,3 +31,16 @@ func (c *Client) StatefulSetReplicas(ctx context.Context, name string) (int, err
 	}
 	return int(*sts.Spec.Replicas), nil
 }
+
+// StatefulSetUpdateRevision returns status.updateRevision of the named StatefulSet: the
+// controller-revision-hash of the pod template the controller is rolling pods onto. settled is
+// false while the controller has not yet observed the latest spec (status.observedGeneration
+// behind metadata.generation): updateRevision then still names the previous template, so a pod
+// that matches it may be about to roll.
+func (c *Client) StatefulSetUpdateRevision(ctx context.Context, name string) (rev string, settled bool, err error) {
+	sts, err := c.cs.AppsV1().StatefulSets(c.namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return "", false, fmt.Errorf("get statefulset %s: %w", name, err)
+	}
+	return sts.Status.UpdateRevision, sts.Status.ObservedGeneration >= sts.Generation, nil
+}

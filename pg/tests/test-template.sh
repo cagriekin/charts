@@ -1928,6 +1928,45 @@ assert_not_contains "no config HA: setup-config never strips include_dir" "${no_
 # Test: enabled render appends and never strips
 assert_not_contains "config standalone: no include_dir strip when enabled" "${config_standalone}" 'grep -v "include_dir'
 
+# The chart's own pgbackrest archive_command line is sighup-level, and the pg-ha agent reloads
+# postgres when the mounted conf.d changes, so that line is kept out of checksum/postgresql-config:
+# a template edit to it must not roll the pods. A roll terminates the primary, and a primary whose
+# archiving has stalled loses its unarchived backlog when a standby (which marks streamed segments
+# .done) promotes in its place. Edits the line in a copy of the chart and compares the whole
+# StatefulSet render. archive_mode, other conf.d settings and a user archive_command in custom.conf
+# (standalone runs no agent) still roll.
+arch_pgbr=(--set ha.image.tag=2.8.0-pg18 --set pgbackrest.enabled=true --set pgbackrest.s3.endpoint=https://s --set pgbackrest.s3.bucket=b --set pgbackrest.existingSecret.name=sec)
+arch_chart=$(mktemp -d)
+cp -R "${CHART_DIR}/." "${arch_chart}/"
+sed -i.bak "s|archive-push %p'$|archive-push %p; exit \$?'|" "${arch_chart}/templates/_postgresql-config.tpl"
+arch_cm_old=$(helm template test-pg "${CHART_DIR}" "${arch_pgbr[@]}" --show-only templates/postgresql-configmap.yaml 2>&1)
+arch_cm_new=$(helm template test-pg "${arch_chart}" "${arch_pgbr[@]}" --show-only templates/postgresql-configmap.yaml 2>&1)
+assert_not_eq "archive reload: the copied chart really renders a different archive_command" "${arch_cm_old}" "${arch_cm_new}"
+arch_sts_old=$(helm template test-pg "${CHART_DIR}" "${arch_pgbr[@]}" --show-only templates/statefulset.yaml 2>&1)
+arch_sts_new=$(helm template test-pg "${arch_chart}" "${arch_pgbr[@]}" --show-only templates/statefulset.yaml 2>&1)
+assert_contains "archive reload: StatefulSet renders" "${arch_sts_old}" "checksum/postgresql-config"
+assert_contains "archive reload: the agent gets its pod revision to gate the reload on the roll" "${arch_sts_old}" "controller-revision-hash"
+assert_eq "archive reload: editing the chart's archive_command leaves the StatefulSet byte-identical (no roll)" "${arch_sts_old}" "${arch_sts_new}"
+sed -i.bak 's/^version: .*/version: 99.0.0/' "${arch_chart}/Chart.yaml"
+arch_sts_ver=$(helm template test-pg "${arch_chart}" "${arch_pgbr[@]}" --show-only templates/statefulset.yaml 2>&1)
+assert_contains "archive reload: ... the copy really carries the new chart version" "${arch_sts_ver}" "helm.sh/chart: pg-99.0.0"
+assert_eq "archive reload: ... and a chart release with nothing else changed leaves the pod template identical (checksums hash data, not the version label)" "$(printf '%s\n' "${arch_sts_old}" | sed -n '/^  template:/,$p')" "$(printf '%s\n' "${arch_sts_ver}" | sed -n '/^  template:/,$p')"
+arch_old_img=(--set ha.image.tag=2.7.0-pg18 "${arch_pgbr[@]:2}")
+arch_old_a=$(helm template test-pg "${CHART_DIR}" "${arch_old_img[@]}" --show-only templates/statefulset.yaml 2>&1 | grep "checksum/postgresql-config")
+arch_old_b=$(helm template test-pg "${arch_chart}" "${arch_old_img[@]}" --show-only templates/statefulset.yaml 2>&1 | grep "checksum/postgresql-config")
+assert_not_eq "archive reload: an image before 2.8.0 (no conf.d reload) still rolls on an archive_command edit" "${arch_old_a}" "${arch_old_b}"
+rm -rf "${arch_chart}"
+arch_cks() { grep "checksum/postgresql-config" | awk '{print $2}'; }
+arch_on=$(printf '%s\n' "${arch_sts_old}" | arch_cks)
+arch_off=$(helm template test-pg "${CHART_DIR}" --show-only templates/statefulset.yaml 2>&1 | arch_cks)
+assert_not_eq "archive reload: turning archive_mode on still rolls the pods" "${arch_off}" "${arch_on}"
+arch_cfg=$(helm template test-pg "${CHART_DIR}" "${arch_pgbr[@]}" --set postgresql.configuration.work_mem=64MB --show-only templates/statefulset.yaml 2>&1 | arch_cks)
+assert_not_eq "archive reload: other conf.d changes still roll the pods" "${arch_on}" "${arch_cfg}"
+arch_sa=(--set ha.enabled=false --set postgresql.replicaCount=0 --set-string postgresql.configuration.archive_mode=on)
+arch_sa_a=$(helm template test-pg "${CHART_DIR}" "${arch_sa[@]}" --set-string "postgresql.configuration.archive_command=cp %p /x/a" --show-only templates/statefulset.yaml 2>&1 | arch_cks)
+arch_sa_b=$(helm template test-pg "${CHART_DIR}" "${arch_sa[@]}" --set-string "postgresql.configuration.archive_command=cp %p /x/b" --show-only templates/statefulset.yaml 2>&1 | arch_cks)
+assert_not_eq "archive reload: standalone: a user archive_command change still rolls (no agent to reload)" "${arch_sa_a}" "${arch_sa_b}"
+
 # Test: checksum changes when configuration changes
 config_v1=$(helm template test-pg "${CHART_DIR}" \
   --set 'postgresql.configuration.work_mem=32MB' \
