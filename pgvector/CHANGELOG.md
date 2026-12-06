@@ -36,8 +36,7 @@
   it was archived: point-in-time recovery stopped, backups timed out waiting for WAL, and
   `pg_wal` grew until the volume filled. `archive_command` now counts a duplicate `.partial` as
   archived and logs it; recovery never reads a `.partial`. A duplicate full segment still
-  fails archiving. With the reload above, this reaches running pods
-  without a roll.
+  fails archiving. With the reload above, this reaches running pods without a roll.
 
 ## 2.10.0 - 2026-12-05
 

@@ -3725,6 +3725,8 @@ assert_contains "archive .partial: ... and says so in the server log" "${arch_ou
 assert_contains "archive .partial: ... after really invoking pgbackrest with the path" "$(cat "${arch_shim}/calls")" "--stanza=db archive-push pg_wal/0000000E00000002000000FA.partial"
 arch_run pg_wal/0000000E00000002000000FA.partial 1
 assert_eq "archive .partial: any other .partial failure still fails" "1" "${arch_rc}"
+arch_run pg_wal/0000000E00000002000000FA.partial 0
+assert_eq "archive .partial: a .partial pushed cleanly still succeeds" "0" "${arch_rc}"
 arch_run pg_wal/0000000F00000002000000FA 45
 assert_eq "archive .partial: a duplicate segment still fails with 45 (split brain)" "45" "${arch_rc}"
 arch_run pg_wal/0000000F00000002000000FA 0
