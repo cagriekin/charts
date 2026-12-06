@@ -13,8 +13,13 @@
   the pods (it also changes the pgBackRest config and env), as do `archive_mode`, every other
   `conf.d` setting and an `archive_command` set in `postgresql.configuration`. With a pinned
   older `ha.image.tag` there is no reload, so such a chart change applies at the pod's next
-  restart. With `pgbackrest.enabled`, upgrading to this release rolls the pods once, because the
-  annotation's value changes.
+  restart.
+- **A chart release alone no longer restarts PostgreSQL.** `checksum/postgresql-config` and
+  `checksum/pgbackrest-config` hash the ConfigMap data only. They hashed the whole rendered
+  ConfigMap, whose labels carry the chart version, so every chart upgrade rolled the pods, the
+  primary included, even when nothing in the configuration changed. A changed image tag or pod
+  setting still rolls them. Upgrading to this release rolls the pods once, because both
+  annotation values change.
 
 ## 2.10.0 - 2026-12-05
 

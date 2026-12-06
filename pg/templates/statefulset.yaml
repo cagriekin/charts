@@ -271,18 +271,25 @@ spec:
                would terminate the primary, and a primary whose archiving has stalled loses its
                unarchived backlog to the repository when a standby (which marks streamed segments
                .done) promotes in its place. pgbackrest requires ha.enabled, so the agent is there;
-               a user archive_command in custom.conf is a different line and still rolls. */}}
+               a user archive_command in custom.conf is a different line and still rolls. Both
+               checksums hash the ConfigMap data only: the metadata carries the chart-version
+               label, so hashing it rolled the pods on every chart release, even one that changes
+               nothing but this line. */}}
         {{- $pgConfigMap := include "pg.postgresqlConfigMap" . }}
         {{- if .Values.pgbackrest.enabled }}
         {{- $pgConfigMap = replace (include "pg.pgbackrestArchiveCommandLine" .) "" $pgConfigMap }}
         {{- end }}
-        checksum/postgresql-config: {{ $pgConfigMap | sha256sum }}
+        {{- $pgConfigData := (fromYaml $pgConfigMap).data }}
+        {{- if not $pgConfigData }}{{ fail "checksum/postgresql-config: the postgresql ConfigMap rendered no parseable data; refusing a checksum that would never change" }}{{ end }}
+        checksum/postgresql-config: {{ $pgConfigData | toYaml | sha256sum }}
 {{- if .Values.pgbackrest.enabled }}
         # Roll the pod when the pgbackrest config (S3 endpoint/bucket/retention)
         # changes: pgbackrest.conf is a subPath mount, which the kubelet never
         # live-updates, so without this checksum a helm upgrade would silently keep
         # archiving WAL + running backups against the OLD repository (#145).
-        checksum/pgbackrest-config: {{ include (print $.Template.BasePath "/pgbackrest-configmap.yaml") . | sha256sum }}
+        {{- $pgbrConfigData := (include (print $.Template.BasePath "/pgbackrest-configmap.yaml") . | fromYaml).data }}
+        {{- if not $pgbrConfigData }}{{ fail "checksum/pgbackrest-config: the pgbackrest ConfigMap rendered no parseable data; refusing a checksum that would never change" }}{{ end }}
+        checksum/pgbackrest-config: {{ $pgbrConfigData | toYaml | sha256sum }}
 {{- end }}
       {{- with .Values.postgresql.podAnnotations }}
         {{- toYaml . | nindent 8 }}

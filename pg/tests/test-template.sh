@@ -1946,6 +1946,10 @@ arch_sts_old=$(helm template test-pg "${CHART_DIR}" "${arch_pgbr[@]}" --show-onl
 arch_sts_new=$(helm template test-pg "${arch_chart}" "${arch_pgbr[@]}" --show-only templates/statefulset.yaml 2>&1)
 assert_contains "archive reload: StatefulSet renders" "${arch_sts_old}" "checksum/postgresql-config"
 assert_eq "archive reload: editing the chart's archive_command leaves the StatefulSet byte-identical (no roll)" "${arch_sts_old}" "${arch_sts_new}"
+sed -i.bak 's/^version: .*/version: 99.0.0/' "${arch_chart}/Chart.yaml"
+arch_sts_ver=$(helm template test-pg "${arch_chart}" "${arch_pgbr[@]}" --show-only templates/statefulset.yaml 2>&1)
+assert_contains "archive reload: ... the copy really carries the new chart version" "${arch_sts_ver}" "helm.sh/chart: pg-99.0.0"
+assert_eq "archive reload: ... and a chart release with nothing else changed leaves the pod template identical (checksums hash data, not the version label)" "$(printf '%s\n' "${arch_sts_old}" | sed -n '/^  template:/,$p')" "$(printf '%s\n' "${arch_sts_ver}" | sed -n '/^  template:/,$p')"
 rm -rf "${arch_chart}"
 arch_cks() { grep "checksum/postgresql-config" | awk '{print $2}'; }
 arch_on=$(printf '%s\n' "${arch_sts_old}" | arch_cks)
