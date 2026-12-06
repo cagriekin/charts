@@ -1,9 +1,11 @@
 # pgvector chart changelog
 
-## Unreleased
+## 2.11.0 - 2026-12-06
 
 ### Changed
 
+- **pg-ha image 2.8.0.** `ha.image.tag` (and `etcd.rbac.bootstrapImage.tag`) default to
+  `2.8.0-pg18`, which carries the agent's conf.d reload from #410.
 - **A chart change to its own `archive_command` reaches PostgreSQL without restarting the pods.**
   The pg-ha agent now reloads PostgreSQL when the mounted `conf.d` changes, and the chart's
   pgBackRest `archive_command` line is left out of the `checksum/postgresql-config` pod
