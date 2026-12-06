@@ -27,6 +27,18 @@
   setting still rolls them. Upgrading to this release rolls the pods once, because both
   annotation values change.
 
+### Fixed
+
+- **WAL archiving no longer stalls on a duplicate `.partial`.** After a failover, the promoted
+  node archives the old timeline's last segment as `<segment>.partial`. If the repository
+  already held that name with different content (an earlier push from a node whose volume
+  then went read-only), pgBackRest refused it with error 45 on every retry, and nothing after
+  it was archived: point-in-time recovery stopped, backups timed out waiting for WAL, and
+  `pg_wal` grew until the volume filled. `archive_command` now counts a duplicate `.partial` as
+  archived and logs it; recovery never reads a `.partial`. A duplicate full segment still
+  fails archiving. With the reload above, this reaches running pods
+  without a roll.
+
 ## 2.10.0 - 2026-12-05
 
 ### Upgrade note
