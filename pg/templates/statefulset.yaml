@@ -900,6 +900,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            {{- /* The agent reloads postgres on a conf.d change only while this equals the
+                   StatefulSet's status.updateRevision: the kubelet updates conf.d on pods the
+                   roll has not reached yet, and a change that comes with a template change (a
+                   new pgbackrest.stanza, TLS off) must wait for the roll. */}}
+            - name: POD_REVISION
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['controller-revision-hash']
             - name: LEASE_NAME
               value: {{ printf "%s-leader" (include "pg.fullname" .) | quote }}
             {{- /* Rendered through pg.haAgentDuration -- the SAME helper the

@@ -1945,6 +1945,7 @@ assert_not_eq "archive reload: the copied chart really renders a different archi
 arch_sts_old=$(helm template test-pg "${CHART_DIR}" "${arch_pgbr[@]}" --show-only templates/statefulset.yaml 2>&1)
 arch_sts_new=$(helm template test-pg "${arch_chart}" "${arch_pgbr[@]}" --show-only templates/statefulset.yaml 2>&1)
 assert_contains "archive reload: StatefulSet renders" "${arch_sts_old}" "checksum/postgresql-config"
+assert_contains "archive reload: the agent gets its pod revision to gate the reload on the roll" "${arch_sts_old}" "controller-revision-hash"
 assert_eq "archive reload: editing the chart's archive_command leaves the StatefulSet byte-identical (no roll)" "${arch_sts_old}" "${arch_sts_new}"
 sed -i.bak 's/^version: .*/version: 99.0.0/' "${arch_chart}/Chart.yaml"
 arch_sts_ver=$(helm template test-pg "${arch_chart}" "${arch_pgbr[@]}" --show-only templates/statefulset.yaml 2>&1)

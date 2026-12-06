@@ -13,7 +13,13 @@
   the pods (it also changes the pgBackRest config and env), as do `archive_mode`, every other
   `conf.d` setting and an `archive_command` set in `postgresql.configuration`. The line leaves
   the checksum only with `ha.image.tag` at pg-ha 2.8.0 or later (or a custom tag); an older
-  image has no reload, so with it the line still rolls the pods.
+  image has no reload, so with it the line still rolls the pods. The agent reloads only while
+  its pod runs the StatefulSet's current template (the new `POD_REVISION` env, the pod's
+  `controller-revision-hash`, equals `status.updateRevision`): the kubelet updates `conf.d` on
+  pods the roll has not reached yet, and a change that comes with a template change, such as a
+  new `pgbackrest.stanza` or `postgresql.tls.enabled=false`, waits for the roll instead of
+  stalling archiving or turning `ssl` off on the old primary. The env changes the pod template,
+  which falls inside the one-time roll below.
 - **A chart release alone no longer restarts PostgreSQL.** `checksum/postgresql-config` and
   `checksum/pgbackrest-config` hash the ConfigMap data only. They hashed the whole rendered
   ConfigMap, whose labels carry the chart version, so every chart upgrade rolled the pods, the

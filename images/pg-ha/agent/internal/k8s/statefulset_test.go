@@ -42,3 +42,25 @@ func TestStatefulSetReplicasMissingIsAnError(t *testing.T) {
 		t.Fatalf("err = %v; want a named get error", err)
 	}
 }
+
+// settled is false while the controller has not observed the latest spec: updateRevision then
+// still names the previous template.
+func TestStatefulSetUpdateRevision(t *testing.T) {
+	mk := func(gen, observed int64) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "pg", Namespace: ns, Generation: gen},
+			Status:     appsv1.StatefulSetStatus{UpdateRevision: "pg-abc", ObservedGeneration: observed},
+		}
+	}
+	rev, settled, err := NewWithClient(fake.NewSimpleClientset(mk(2, 2)), ns).StatefulSetUpdateRevision(context.Background(), "pg")
+	if err != nil || rev != "pg-abc" || !settled {
+		t.Fatalf("got %q, %t, %v; want pg-abc, true", rev, settled, err)
+	}
+	_, settled, err = NewWithClient(fake.NewSimpleClientset(mk(3, 2)), ns).StatefulSetUpdateRevision(context.Background(), "pg")
+	if err != nil || settled {
+		t.Fatalf("got settled=%t, %v; want false while observedGeneration lags", settled, err)
+	}
+	if _, _, err := NewWithClient(fake.NewSimpleClientset(), ns).StatefulSetUpdateRevision(context.Background(), "pg"); err == nil {
+		t.Fatal("a missing StatefulSet must be an error")
+	}
+}

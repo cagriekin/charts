@@ -91,7 +91,13 @@ type Config struct {
 	// Presence of TLS_REQUIRE_SSL cannot stand in for it: `require` defaults to false, so an
 	// absent variable and a deliberate `require: false` produce the identical value, and the
 	// agent could not tell "TLS is off" from "TLS is on but not mandatory for clients".
-	TLSEnabled        bool   // TLS_ENABLED: the chart mounted server TLS; `ssl` must end up on
+	TLSEnabled bool // TLS_ENABLED: the chart mounted server TLS; `ssl` must end up on
+	// PodRevision is POD_REVISION, this pod's controller-revision-hash label (downward API).
+	// The conf.d reload runs only while it equals the StatefulSet's status.updateRevision: on a
+	// pod still on an older template, the kubelet's live conf.d may carry settings that only
+	// make sense with the new template (a new pgbackrest stanza, TLS off), which the roll
+	// applies instead. Empty disables the reload.
+	PodRevision       string
 	TLSRequireSSL     bool   // TLS_REQUIRE_SSL: peer-CIDR client rule -> hostssl
 	TLSClientCertAuth bool   // TLS_CLIENT_CERT_AUTH: app users need a client cert (mTLS)
 	PostgresUser      string // POSTGRES_USER: superuser, exempt from clientcert
@@ -391,6 +397,9 @@ func Load(get func(string) string) (*Config, error) {
 	// Client TLS pg_hba inputs (issue #110). Optional -- absent/empty means off, so
 	// existing installs are unchanged; no "missing" error.
 	c.TLSEnabled = boolEnv(get("TLS_ENABLED"))
+	// Optional so a newer image keeps booting under an older chart that does not render it;
+	// unset disables the conf.d reload (logged), it never reloads ungated.
+	c.PodRevision = strings.TrimSpace(get("POD_REVISION"))
 	c.TLSRequireSSL = boolEnv(get("TLS_REQUIRE_SSL"))
 	c.TLSClientCertAuth = boolEnv(get("TLS_CLIENT_CERT_AUTH"))
 	c.PostgresUser = l.trimmedStr("POSTGRES_USER")

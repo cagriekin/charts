@@ -42,6 +42,7 @@ these; `config.Load` fail-fasts at boot if any is missing.
 | Variable | Type | Required | Default / source | Consumer |
 |----------|------|----------|------------------|----------|
 | `POD_NAME` | string | yes | fieldRef `metadata.name` (the Lease holder identity) | agent |
+| `POD_REVISION` | string | no | fieldRef `metadata.labels['controller-revision-hash']` | agent (reloads postgres on a `conf.d` change only while it equals the StatefulSet's `status.updateRevision`; unset disables the reload) |
 | `LEASE_NAME` | string | yes | `<fullname>-leader` | agent (leadership Lease) |
 | `LEASE_DURATION` | duration | yes | `ha.agent.leaseDuration` (15s) | agent (leaderelection) |
 | `RENEW_DEADLINE` | duration | yes | `ha.agent.renewDeadline` (10s) | agent |
