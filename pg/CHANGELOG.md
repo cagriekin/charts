@@ -1,9 +1,11 @@
 # pg chart changelog
 
-## Unreleased
+## 2.12.0 - 2026-12-23
 
 ### Changed
 
+- **pg-ha image 2.9.0.** `ha.image.tag` (and `etcd.rbac.bootstrapImage.tag`) default to
+  `2.9.0-pg18`, which carries the standby memory limit hold below.
 - **A standby whose memory use is above its lower memory limit still gets the standby CPU and
   requests.** With `standbyResources` set, the kubelet refuses to lower a memory limit below the
   memory in use, page cache included, and then applies nothing of the resize. When the refusal
