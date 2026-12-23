@@ -2467,12 +2467,12 @@ assert_contains "#298: PrometheusRule has the replicas-not-streaming alert" "${a
 # mask one genuinely missing replica -- silencing the alert exactly when the topology view has
 # stopped being trustworthy.
 assert_contains "#298: replicas alert discounts the unidentified rows" "${agent_pr}" \
-  "max(pg_ha_agent_replicas_streaming{ ${agent_pr_scope} }) - max(pg_ha_agent_replicas_unidentified{ ${agent_pr_scope} })"
+  "max by (namespace, service) (pg_ha_agent_replicas_streaming{ ${agent_pr_scope} }) - max by (namespace, service) (pg_ha_agent_replicas_unidentified{ ${agent_pr_scope} })"
 assert_contains "#298: replicas alert compares against the expected count" "${agent_pr}" \
-  "< max(pg_ha_agent_replicas_expected{ ${agent_pr_scope} })"
+  "< max by (namespace, service) (pg_ha_agent_replicas_expected{ ${agent_pr_scope} })"
 # max() on both sides, never min(): only the PRIMARY publishes non-zero topology gauges (a
 # demoted node calls ClearTopology), so a min() would take a standby's 0 and fire forever.
-assert_not_contains "#298: replicas alert does not aggregate with min()" "${agent_pr}" "min(pg_ha_agent_replicas"
+assert_not_contains "#298: replicas alert does not aggregate with min()" "${agent_pr}" "min[^{]*(pg_ha_agent_replicas"
 # Under cascadingReplication the agent deliberately leaves replicas_expected unmeasured (0),
 # because a cascaded child streams from a PEER and never appears in this primary's
 # pg_stat_replication. The comparison would then read `N < 0` -- never true. An alert that
@@ -2490,9 +2490,9 @@ assert_contains "#298: the slot-recycle alert is rendered" "${agent_pr}" "- aler
 # #404: once the one automatic re-clone is spent the agent escalates no further; this gauge is
 # the only signal that a node keeps failing to start on its data.
 assert_contains "#404: the unstartable-standby alert is rendered" "${agent_pr}" "- alert: PGHAStandbyUnstartable"
-assert_contains_literal "#404: the unstartable-standby alert reads the agent gauge over a window (no flap reset)" "${agent_pr}" "max by (pod) (max_over_time(pg_ha_agent_standby_unstartable{ ${agent_pr_scope} }[10m])) > 0"
+assert_contains_literal "#404: the unstartable-standby alert reads the agent gauge over a window (no flap reset)" "${agent_pr}" "max by (namespace, service, pod) (max_over_time(pg_ha_agent_standby_unstartable{ ${agent_pr_scope} }[10m])) > 0"
 assert_contains "#404: the kept-copy alert is rendered" "${agent_pr}" "- alert: PGHAUnstartableCopyKept"
-assert_contains_literal "#404: the kept-copy alert reads the agent gauge" "${agent_pr}" "max by (pod) (abs(pg_ha_agent_unstartable_copies_kept{ ${agent_pr_scope} })) > 0"
+assert_contains_literal "#404: the kept-copy alert reads the agent gauge" "${agent_pr}" "max by (namespace, service, pod) (abs(pg_ha_agent_unstartable_copies_kept{ ${agent_pr_scope} })) > 0"
 assert_contains_literal "#298: the recycle alert rates the recycle counter" "${agent_pr}" "rate(pg_ha_agent_replication_slots_recycled_total{ ${agent_pr_scope} }[15m]) > 0"
 # The gauge rule stays: an ACTIVE invalidated slot, or one whose ordinal has no live pod, is
 # never recycled, so both rules have a case only they can catch.

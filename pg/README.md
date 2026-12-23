@@ -1517,6 +1517,8 @@ automatic re-clone is reviewed. The kept copy also sits under the data mount the
 
 The bundled `PrometheusRule` covers leadership/fencing health only; row-level **replication lag** alerts come from the PostgreSQL exporter (`prometheusExporter.enabled`).
 
+Every alert carries the `namespace` and `service` (`<fullname>-headless`) labels of its release, so Alertmanager keeps the alerts of different releases apart and can route, group or inhibit on them. An alert about one pod carries `pod` too. The summary names the same labels.
+
 `PGHAAgentMultipleLeaders` (critical) counts each agent by its newest `pg_ha_agent_is_leader` sample within a window, `last_over_time(...[window])` (#408). Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last `1` would otherwise stay visible for the 5m query lookback after a failover and page as a split-brain. The range selector also skips the staleness marker a single failed scrape writes, so one missed scrape of a live agent does not reset the hold, while `and on(instance, job, pod) up` drops an agent whose scrape target is gone (a deleted pod) at once, so a rolling update that moves leadership twice does not page. The window is `ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds`:
 
 - `0` (default): max(60, 2 x `interval` + `scrapeTimeout` + 1) from the agent ServiceMonitor (`ha.agent.monitoring.serviceMonitor`) when it is enabled with an explicit interval: 71s for the 30s/10s defaults. Without it the chart cannot see the scrape interval, and the rule stays unfiltered with a 1m hold, as in 2.9.0; the same when the derived value reaches 300s, Prometheus's default 5m lookback, where a window filters nothing.

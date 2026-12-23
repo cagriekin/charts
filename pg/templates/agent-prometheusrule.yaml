@@ -7,8 +7,14 @@ the Prometheus Operator stamps on each series. Replication-lag alerts are NOT he
 -- they come from the postgres exporter (prometheusExporter.enabled); the agent
 exposes leadership/fencing health, not row-level replication state. Requires the
 Prometheus Operator CRDs.
+
+Every aggregation keeps `namespace` and `service`, and `pod` too where the alert is about one
+pod. Alertmanager identifies an alert by its labels, so without them the same alert from two
+releases is one alert: one page that names one of them, and no label to route or inhibit on.
 */}}
 {{- $m := printf "namespace=%q,service=%q" .Release.Namespace (printf "%s-headless" (include "pg.fullname" .)) }}
+{{- $release := "{{ $labels.namespace }}/{{ $labels.service }}" }}
+{{- $onePod := printf "%s, pod {{ $labels.pod }}" $release }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -27,12 +33,12 @@ spec:
     - name: {{ include "pg.fullname" . }}-agent
       rules:
         - alert: PGHAAgentNoLeader
-          expr: sum(pg_ha_agent_is_leader{ {{ $m }} }) == 0
+          expr: sum by (namespace, service) (pg_ha_agent_is_leader{ {{ $m }} }) == 0
           for: 2m
           labels:
             severity: critical
           annotations:
-            summary: "No pg-ha-agent holds the leader Lease ({{ include "pg.fullname" . }})"
+            summary: "No pg-ha-agent holds the leader Lease ({{ $release }})"
             description: "No agent has held the Lease for 2m, so there is no writable primary. Check agent logs and the Lease object."
         - alert: PGHAAgentMultipleLeaders
           {{- /* With a cutoff (pg.leaderSampleMaxAge), each agent counts by its newest sample
@@ -54,8 +60,8 @@ spec:
                  reused: a recreated pod that gets a deleted leader's address would otherwise
                  keep that leader's last 1 alive through its own `up` (instance is ip:port).
 
-                 With no cutoff (the scrape interval is not the chart's to know) the rule is the
-                 unfiltered 2.9.0 one, byte for byte.
+                 With no cutoff (the scrape interval is not the chart's to know) the rule sums
+                 the instant samples, unfiltered.
 
                  The hold equals the cutoff (60 to 299s, see pg.leaderSampleMaxAge). The old
                  leader's last sample still counts for up to the cutoff after it was taken, so
@@ -74,15 +80,15 @@ spec:
           {{- $hold := "1m" }}
           {{- if $leaderMaxAge }}
           {{- $hold = printf "%ss" $leaderMaxAge }}
-          expr: sum(last_over_time(pg_ha_agent_is_leader{ {{ $m }} }[{{ $leaderMaxAge }}s]) and on(instance, job, pod) up{ {{ $m }} }) > 1
+          expr: sum by (namespace, service) (last_over_time(pg_ha_agent_is_leader{ {{ $m }} }[{{ $leaderMaxAge }}s]) and on(instance, job, pod) up{ {{ $m }} }) > 1
           {{- else }}
-          expr: sum(pg_ha_agent_is_leader{ {{ $m }} }) > 1
+          expr: sum by (namespace, service) (pg_ha_agent_is_leader{ {{ $m }} }) > 1
           {{- end }}
           for: {{ $hold }}
           labels:
             severity: critical
           annotations:
-            summary: "Multiple pg-ha-agents report leadership ({{ include "pg.fullname" . }})"
+            summary: "Multiple pg-ha-agents report leadership ({{ $release }})"
             description: "More than one agent reports is_leader=1 for {{ $hold }} -- a possible split-brain. The single Lease should permit only one; investigate immediately."
         - alert: PGHAAgentDown
           expr: up{ {{ $m }} } == 0
@@ -90,7 +96,7 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: "pg-ha-agent metrics target down ({{ include "pg.fullname" . }})"
+            summary: "pg-ha-agent metrics target down ({{ $onePod }})"
             description: "An agent's metrics endpoint has been unscrapable for 5m (pod down or reconcile loop wedged)."
         - alert: PGHAAgentLeaseRenewFailing
           expr: rate(pg_ha_agent_renew_failures_total{ {{ $m }} }[5m]) > 0
@@ -98,7 +104,7 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "pg-ha-agent failing to renew its Lease ({{ include "pg.fullname" . }})"
+            summary: "pg-ha-agent failing to renew its Lease ({{ $onePod }})"
             description: "Sustained lease-renew failures (apiserver reachability) -- the primary will self-demote if it cannot renew within renewDeadline."
         - alert: PGHAAgentReconcileErrors
           expr: rate(pg_ha_agent_reconcile_errors_total{ {{ $m }} }[5m]) > 0
@@ -106,7 +112,7 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "pg-ha-agent reconcile errors ({{ include "pg.fullname" . }})"
+            summary: "pg-ha-agent reconcile errors ({{ $onePod }})"
             description: "The agent has been failing to apply its decided action for 10m. Check agent logs."
         - alert: PGHAAgentFlapping
           expr: increase(pg_ha_agent_fences_total{ {{ $m }} }[15m]) > 2
@@ -114,31 +120,31 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "pg-ha-agent fencing repeatedly ({{ include "pg.fullname" . }})"
+            summary: "pg-ha-agent fencing repeatedly ({{ $onePod }})"
             description: "More than 2 fences in 15m suggests instability (intermittent apiserver/node slowness or a flapping primary)."
         {{- /* #404: a node whose starts in recovery keep PANICking on its data is re-cloned
                once automatically, keeping the old copy beside PGDATA. Past that (a kept copy
                still there, a refused or failed re-clone) the agent keeps retrying the start and
                the cluster runs a replica short. The gauge is the only signal. */}}
         - alert: PGHAStandbyUnstartable
-          expr: max by (pod) (max_over_time(pg_ha_agent_standby_unstartable{ {{ $m }} }[10m])) > 0
+          expr: max by (namespace, service, pod) (max_over_time(pg_ha_agent_standby_unstartable{ {{ $m }} }[10m])) > 0
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: "pg-ha node {{ "{{" }} $labels.pod {{ "}}" }} keeps failing to start in recovery and is not being re-cloned ({{ include "pg.fullname" . }})"
+            summary: "pg-ha node {{ "{{" }} $labels.pod {{ "}}" }} keeps failing to start in recovery and is not being re-cloned ({{ $release }})"
             description: "A node's starts in recovery keep failing on its data (a PANIC such as 'could not locate a valid checkpoint record') and no automatic re-clone (#404) is running: a copy kept by an earlier re-clone is still beside PGDATA, the volume has no room for a second copy or has user tablespaces, a re-clone failed (its retried clone keeps this firing), or no leader is reachable. The agent's log says which. Before deleting anything, confirm the leader has everything this volume holds, including any kept <PGDATA>.unstartable-* copy: an old primary's WAL past its last checkpoint can hold commits acknowledged to clients. Then remove the kept copy, or re-clone by hand (delete its PVC and pod), or fix the cause and the node recovers on its next start."
         {{- /* #404: every automatic re-clone keeps the data it replaced beside PGDATA, so this pages
                after the fact whatever the agent's guards decided: the copy is the only record of
                what the node held, and while it exists no further automatic re-clone runs. -1 means the
                agent could not list the copies (fail closed). */}}
         - alert: PGHAUnstartableCopyKept
-          expr: max by (pod) (abs(pg_ha_agent_unstartable_copies_kept{ {{ $m }} })) > 0
+          expr: max by (namespace, service, pod) (abs(pg_ha_agent_unstartable_copies_kept{ {{ $m }} })) > 0
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: "pg-ha node {{ "{{" }} $labels.pod {{ "}}" }} was re-cloned automatically and kept its old data ({{ include "pg.fullname" . }})"
+            summary: "pg-ha node {{ "{{" }} $labels.pod {{ "}}" }} was re-cloned automatically and kept its old data ({{ $release }})"
             description: "An automatic re-clone (#404) moved this node's data aside to <PGDATA>.unstartable-* on its volume and re-cloned from the lease holder. Check that the leader has everything the kept copy holds (it can hold WAL the leader never had, for example an old primary's acknowledged commits), then remove it: it uses the volume's space, and no further automatic re-clone runs while it exists."
         {{- /* #273: the lag gate refused an automatic promotion. The counter advances once per
                refusal (each lease acquisition a lagging standby ends by releasing) and stops
@@ -151,7 +157,7 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: "pg-ha-agent refused to promote: standby lag exceeds ha.agent.maximumLagOnFailover ({{ include "pg.fullname" . }})"
+            summary: "pg-ha-agent refused to promote: standby lag exceeds ha.agent.maximumLagOnFailover ({{ $onePod }})"
             description: "The lease-holding standby is further behind the primary's last recorded position than ha.agent.maximumLagOnFailover allows, so it released the lease instead of promoting (#273). There is no primary. Either wait for the primary to return, accept the loss with `kubectl annotate configmap {{ include "pg.fullname" . }}-primary pg-ha/accept-failover-lag=<pod>`, or lower the limit. Inspect the marker's data.lsn if the lag looks implausible: it is the recorded reference."
         {{- /* #298 security review. The primary marker is a ConfigMap any namespace writer
                can forge, and unsafeToServe trusts its recorded timeline: an implausibly high
@@ -172,7 +178,7 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: "pg-ha-agent primary marker looks forged or corrupt ({{ include "pg.fullname" . }})"
+            summary: "pg-ha-agent primary marker looks forged or corrupt ({{ $onePod }})"
             description: "An agent has judged the primary marker's recorded timeline impossible (implausibly high, or unparseable) on every tick for 5m. AUTOMATIC FAILOVER IS FROZEN while this holds: the cluster keeps serving, but no standby will be promoted if the primary dies. Inspect the marker with: kubectl get configmap {{ include "pg.fullname" . }}-primary -o yaml; and compare its timeline against the real one: kubectl exec <primary-pod> -c postgresql -- psql -U postgres -tAc 'SELECT timeline_id FROM pg_control_checkpoint()'. The agent rewrites the marker itself once a node legitimately serves, so correcting the ConfigMap clears this -- but review who can write ConfigMaps in this namespace first, because a forged value is the case this alert exists for."
         {{- /* #289: the slot alerts. A neglected physical replication slot fails silently
                in one of two ways, and nothing else in the stack reports either.
@@ -197,12 +203,12 @@ spec:
                exceeded the default 10Gi data volume: an alert that cannot fire reads as
                coverage while providing none. */}}
         - alert: PGHAReplicationSlotInvalidated
-          expr: max(pg_ha_agent_replication_slots_invalidated{ {{ $m }} }) > 0
+          expr: max by (namespace, service) (pg_ha_agent_replication_slots_invalidated{ {{ $m }} }) > 0
           for: 5m
           labels:
             severity: critical
           annotations:
-            summary: "A replication slot was invalidated ({{ include "pg.fullname" . }})"
+            summary: "A replication slot was invalidated ({{ $release }})"
             description: "PostgreSQL dropped a physical replication slot's WAL reservation because it exceeded max_slot_wal_keep_size (4GB in this image). The WAL the standby behind it needs is gone, so that standby cannot resume streaming and requires a full re-clone -- delete its PVC and let the agent re-clone it, or trigger a rejoin. Identify it with: SELECT slot_name, active, wal_status, restart_lsn FROM pg_replication_slots WHERE wal_status = 'lost'; -- note the retained-WAL gauge reads ZERO for these, because invalidation nulls restart_lsn."
         {{- /* #298 review. The gauge above cannot catch a slot the AGENT repairs: since the
                invalidated-slot recycle, slotsTick observes wal_status='lost' and drops+recreates
@@ -226,23 +232,23 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "A replication slot was invalidated and recycled ({{ include "pg.fullname" . }})"
+            summary: "A replication slot was invalidated and recycled ({{ $onePod }})"
             description: "PostgreSQL invalidated a physical replication slot for exceeding max_slot_wal_keep_size (4GB in this image) and the agent dropped and re-created it so the ordinal has a usable slot again. THE STANDBY BEHIND IT STILL NEEDS A FULL RE-CLONE: the WAL it was missing is gone regardless, and the recycle only removes the dead slot that would have made the re-clone itself fail. Watch that the standby comes back -- see PGHAReplicasNotStreaming -- and if it does not, delete its PVC and let the agent re-clone it. This alert exists because the recycle clears pg_ha_agent_replication_slots_invalidated in the same tick that observes it, so PGHAReplicationSlotInvalidated cannot fire for a slot the agent repairs."
         - alert: PGHAReplicationSlotRetainingWAL
-          expr: max(pg_ha_agent_replication_slot_max_retained_wal_bytes{ {{ $m }} }) > {{ int64 (dig "prometheusRule" "slotRetainedWALBytes" 3221225472 (.Values.ha.agent.monitoring | default dict)) }}
+          expr: max by (namespace, service) (pg_ha_agent_replication_slot_max_retained_wal_bytes{ {{ $m }} }) > {{ int64 (dig "prometheusRule" "slotRetainedWALBytes" 3221225472 (.Values.ha.agent.monitoring | default dict)) }}
           for: 15m
           labels:
             severity: critical
           annotations:
-            summary: "A replication slot is retaining too much WAL ({{ include "pg.fullname" . }})"
+            summary: "A replication slot is retaining too much WAL ({{ $release }})"
             description: "Some physical replication slot has held back more than {{ int64 (dig "prometheusRule" "slotRetainedWALBytes" 3221225472 (.Values.ha.agent.monitoring | default dict)) }} bytes of WAL for 15m. This is the early warning before max_slot_wal_keep_size (4GB) is reached: past that PostgreSQL invalidates the slot, this gauge drops back to zero, and the standby behind it needs a full re-clone. Find it with: SELECT slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) FROM pg_replication_slots ORDER BY 4 DESC; -- then reattach its consumer, or drop the slot if that consumer is gone for good (pg_drop_replication_slot)."
         - alert: PGHAReplicationSlotInactive
-          expr: max(pg_ha_agent_replication_slots_inactive{ {{ $m }} }) > 0
+          expr: max by (namespace, service) (pg_ha_agent_replication_slots_inactive{ {{ $m }} }) > 0
           for: 1h
           labels:
             severity: warning
           annotations:
-            summary: "A replication slot has no consumer ({{ include "pg.fullname" . }})"
+            summary: "A replication slot has no consumer ({{ $release }})"
             description: "At least one physical replication slot has been reserving WAL with no active consumer for 1h. Slots that have reserved nothing yet (a slot minted ahead of its standby) are not counted, so this really is accumulation. Expected briefly while a standby restarts or re-clones; sustained means a standby is down or the slot is orphaned. The agent reclaims slots it owns automatically, so a persistent one is an operator-created slot, or a standby that needs attention."
 {{- if not .Values.ha.agent.cascadingReplication }}
         {{- /* #288 topology. Rendered ONLY in a star topology, deliberately: under
@@ -269,36 +275,36 @@ spec:
                blip cannot fire this either: when the live-pod LIST fails, topologyTick leaves
                the gauges at their previous values rather than publishing a zero. */}}
         - alert: PGHAReplicasNotStreaming
-          expr: (max(pg_ha_agent_replicas_streaming{ {{ $m }} }) - max(pg_ha_agent_replicas_unidentified{ {{ $m }} })) < max(pg_ha_agent_replicas_expected{ {{ $m }} })
+          expr: (max by (namespace, service) (pg_ha_agent_replicas_streaming{ {{ $m }} }) - max by (namespace, service) (pg_ha_agent_replicas_unidentified{ {{ $m }} })) < max by (namespace, service) (pg_ha_agent_replicas_expected{ {{ $m }} })
           for: 15m
           labels:
             severity: warning
           annotations:
-            summary: "Fewer standbys are streaming than this cluster has pods ({{ include "pg.fullname" . }})"
+            summary: "Fewer standbys are streaming than this cluster has pods ({{ $release }})"
             description: "For 15m the primary has seen fewer identified streaming standbys than there are live peer pods. Redundancy is reduced -- a failover now has fewer candidates, or none -- and synchronous commit will block if synchronous replication is configured against a standby that is not there. Expected briefly during a rolling restart or while a standby re-clones; sustained means a standby is down, wedged, or was invalidated behind a lost replication slot (see PGHAReplicationSlotInvalidated). Check with: kubectl exec <primary-pod> -c postgresql -- psql -U postgres -c 'SELECT application_name, client_addr, state, sync_state FROM pg_stat_replication'; then read the agent log on whichever pod is missing from that list."
 {{- end }}
         - alert: PGHAAgentPausedTooLong
-          expr: max(pg_ha_agent_is_paused{ {{ $m }} }) == 1
+          expr: max by (namespace, service) (pg_ha_agent_is_paused{ {{ $m }} }) == 1
           for: 1h
           labels:
             severity: warning
           annotations:
-            summary: "pg-ha-agent left in maintenance mode ({{ include "pg.fullname" . }})"
+            summary: "pg-ha-agent left in maintenance mode ({{ $release }})"
             description: "Maintenance mode (pg-ha/pause) has been active for 1h -- automatic failover is suspended. Resume with: kubectl annotate configmap {{ include "pg.fullname" . }}-primary pg-ha/pause-"
 {{- if eq (include "pg.standbyResize" .) "true" }}
         {{- /* #386: only rendered with standbyResources set, where a primary can end up at the
                standby size. Nothing else surfaces it: the primary keeps serving, every probe
                stays green, and only its ceiling is lower than the operator sized it for. The
                gauge is per pod and only ever 1 on a pod whose role calls for a size the node
-               cannot fit, so max() across the release is the right aggregation. */}}
+               cannot fit, so the alert is per pod and names it. */}}
         - alert: PGHAPodResizeInfeasible
-          expr: max(pg_ha_agent_pod_resize_infeasible{ {{ $m }} }) == 1
+          expr: max by (namespace, service, pod) (pg_ha_agent_pod_resize_infeasible{ {{ $m }} }) == 1
           for: 10m
           labels:
             severity: warning
           annotations:
-            summary: "A pg pod cannot be resized for its role ({{ include "pg.fullname" . }})"
-            description: "For 10m a pod's role size has been Infeasible on its node (the kubelet's PodResizePending reason Infeasible, or the apiserver refusing the resize for lack of node allocatable). On the primary this means it serves at postgresql.standbyResources / pgbackrest.standbyResources instead of postgresql.resources / pgbackrest.resources. The pod is the one whose pg_ha_agent_pod_resize_infeasible is 1; its agent log names the requested size and the reason (grep 'cannot be raised to the primary size'). Then free room on its node, lower the primary size, or move the pod (a switchover onto a standby on a roomier node)."
+            summary: "A pg pod cannot be resized for its role ({{ $onePod }})"
+            description: "For 10m a pod's role size has been Infeasible on its node (the kubelet's PodResizePending reason Infeasible, or the apiserver refusing the resize for lack of node allocatable). On the primary this means it serves at postgresql.standbyResources / pgbackrest.standbyResources instead of postgresql.resources / pgbackrest.resources. The pod's agent log names the requested size and the reason (grep 'cannot be raised to the primary size'). Then free room on its node, lower the primary size, or move the pod (a switchover onto a standby on a roomier node)."
         {{- /* #386: every resize that stays pending for a reason other than Infeasible (which the
                alert above owns, so one pod never pages twice). Deferred is the kubelet waiting
                for room that other pods hold -- it retries on its own, but a primary can sit at
@@ -306,17 +312,17 @@ spec:
                refuses because of the memory in use is held at the limit in effect after 3
                minutes, which sets pending to 0, so it gets here only if the hold cannot be
                applied; an apiserver refusal (anything but the allocatable check) is retried every minute and
-               never lands. Per pod, then max(): pending and infeasible share their labels, so the
+               never lands. Per pod: pending and infeasible share their labels, so the
                subtraction pairs each pod with itself. 15m, not 10m: a Deferred raise right after
                a failover routinely clears once the old primary's pod is gone or lowered. */}}
         - alert: PGHAPodResizeStuck
-          expr: max(pg_ha_agent_pod_resize_pending{ {{ $m }} } - pg_ha_agent_pod_resize_infeasible{ {{ $m }} }) == 1
+          expr: max by (namespace, service, pod) (pg_ha_agent_pod_resize_pending{ {{ $m }} } - pg_ha_agent_pod_resize_infeasible{ {{ $m }} }) == 1
           for: 15m
           labels:
             severity: warning
           annotations:
-            summary: "A pg pod's in-place resize has not taken effect ({{ include "pg.fullname" . }})"
-            description: "For 15m a pod's role size has been requested but not in effect, for a reason other than Infeasible: the kubelet reports it Deferred (the node has the capacity but other pods hold it), is still applying it, or the apiserver keeps refusing the patch. A lowered memory limit that the kubelet refuses because the standby uses more than it is held at the limit in effect after 3 minutes, while cpu and requests still go down (pg_ha_agent_pod_resize_memory_held is 1 and pending is 0), so that case fires this alert only if the hold cannot be applied. A primary in this state serves at postgresql.standbyResources / pgbackrest.standbyResources; a standby keeps reserving the primary size. The pod is the one whose pg_ha_agent_pod_resize_pending is 1; read its agent log (grep 'in-place pod resize') and kubectl get pod <pod> -o jsonpath='{.status.conditions}' for the PodResizePending / PodResizeInProgress message. Then free room on its node, or move the pod (a switchover onto a standby on a roomier node)."
+            summary: "A pg pod's in-place resize has not taken effect ({{ $onePod }})"
+            description: "For 15m a pod's role size has been requested but not in effect, for a reason other than Infeasible: the kubelet reports it Deferred (the node has the capacity but other pods hold it), is still applying it, or the apiserver keeps refusing the patch. A lowered memory limit that the kubelet refuses because the standby uses more than it is held at the limit in effect after 3 minutes, while cpu and requests still go down (pg_ha_agent_pod_resize_memory_held is 1 and pending is 0), so that case fires this alert only if the hold cannot be applied. A primary in this state serves at postgresql.standbyResources / pgbackrest.standbyResources; a standby keeps reserving the primary size. Read the pod's agent log (grep 'in-place pod resize') and kubectl get pod <pod> -o jsonpath='{.status.conditions}' for the PodResizePending / PodResizeInProgress message. Then free room on its node, or move the pod (a switchover onto a standby on a roomier node)."
 {{- end }}
 {{- if .Values.postgresql.tls.enabled }}
         {{- /* #335: only rendered where TLS was actually requested. The gauge is 0 on a
@@ -324,12 +330,12 @@ spec:
                inert alert in a rule file is a thing an operator has to reason about, and
                this one's whole purpose is to remove exactly that kind of noise. */}}
         - alert: PGHAServerTLSInactive
-          expr: max(pg_ha_agent_tls_inactive{ {{ $m }} }) == 1
+          expr: max by (namespace, service, pod) (pg_ha_agent_tls_inactive{ {{ $m }} }) == 1
           for: 5m
           labels:
             severity: critical
           annotations:
-            summary: "PostgreSQL is serving plaintext although TLS is enabled ({{ include "pg.fullname" . }})"
+            summary: "PostgreSQL is serving plaintext although TLS is enabled ({{ $onePod }})"
             description: "postgresql.tls.enabled is set, but the running postmaster reports ssl = off, so clients are connecting in the clear -- while the rendered ConfigMap, the mounted Secret and the values file all still say TLS is on (#335). The pod is failing its readiness probe, so it serves no client traffic until this clears. Check with: kubectl exec <pod> -c postgresql -- psql -U postgres -tAc 'SHOW ssl'; then confirm PGDATA/postgresql.conf ends with include_dir = '/etc/postgresql/conf.d' (SHOW config_file gives the path) and that nothing in postgresql.configuration or ALTER SYSTEM sets ssl. ssl is a sighup parameter, so a reload is enough once the config is right."
 {{- end }}
 {{- end }}

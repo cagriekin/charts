@@ -14,6 +14,18 @@
   expression and fires for a refused lower limit only if the hold cannot be applied. Needs
   `ha.image.tag` at pg-ha 2.9.0 or later.
 
+### Fixed
+
+- **Agent alerts of different releases are separate alerts in Alertmanager.** The rules that
+  aggregate the agent's metrics with `sum()` or `max()` dropped every label, so the same alert
+  from two releases had identical labels: Alertmanager merged them into one page, which named
+  one of the releases, and no route or inhibit rule could match on the namespace. Every
+  alert in the agent `PrometheusRule` now carries `namespace` and `service`, and its summary
+  names them. `PGHAPodResizeInfeasible`, `PGHAPodResizeStuck` and `PGHAServerTLSInactive` also
+  carry `pod`: they fire once per affected pod, and each pod has its own hold. Thresholds and
+  `for` durations are unchanged. An alert whose labels change and that is firing during the
+  upgrade resolves and fires again under its new labels, after its hold.
+
 ## 2.11.0 - 2026-12-06
 
 ### Changed

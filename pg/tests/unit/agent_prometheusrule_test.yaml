@@ -19,7 +19,7 @@ tests:
       # This suite is shared with pgvector (symlinked), whose fullname adds -pgvector.
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '^sum\(last_over_time\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[71s\]\) and on\(instance, job, pod\) up\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 1$'
+          pattern: '^sum by \(namespace, service\) \(last_over_time\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[71s\]\) and on\(instance, job, pod\) up\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 1$'
       - equal:
           path: spec.groups[0].rules[1].for
           value: 71s
@@ -59,21 +59,21 @@ tests:
     asserts:
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '^sum\(pg_ha_agent_is_leader\{ [^}]* \}\) > 1$'
+          pattern: '^sum by \(namespace, service\) \(pg_ha_agent_is_leader\{ [^}]* \}\) > 1$'
       - equal:
           path: spec.groups[0].rules[1].for
           value: 1m
 
   # Without the chart's ServiceMonitor the scrape interval belongs to an operator-owned
-  # PodMonitor or scrape config the chart cannot see, so the rule stays the 2.9.0 one rather
+  # PodMonitor or scrape config the chart cannot see, so the rule stays unfiltered rather
   # than guess: a guessed cutoff below the real interval is an alert that can never fire.
-  - it: without the agent ServiceMonitor the default rule is the unfiltered 2.9.0 one
+  - it: without the agent ServiceMonitor the default rule is unfiltered
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
     asserts:
       - matchRegex:
           path: spec.groups[0].rules[1].expr
-          pattern: '^sum\(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 1$'
+          pattern: '^sum by \(namespace, service\) \(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 1$'
       - equal:
           path: spec.groups[0].rules[1].for
           value: 1m
@@ -233,7 +233,7 @@ tests:
       - failedTemplate: {}
 
   # The #367 rule (no hidden copy of the default) applies where the value is used; with the
-  # interval unknown the rule is the 2.9.0 one either way, so --reuse-values from 2.9.0 renders.
+  # interval unknown the rule is unfiltered either way, so --reuse-values from 2.9.0 renders.
   - it: a missing leaderSampleMaxAgeSeconds fails when the agent ServiceMonitor is enabled
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
@@ -243,7 +243,7 @@ tests:
       - failedTemplate:
           errorPattern: 'leaderSampleMaxAgeSeconds is missing'
 
-  - it: a missing leaderSampleMaxAgeSeconds renders the 2.9.0 rule without the agent ServiceMonitor
+  - it: a missing leaderSampleMaxAgeSeconds renders the unfiltered rule without the agent ServiceMonitor
     set:
       ha.agent.monitoring.prometheusRule.enabled: true
       ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds: null
@@ -251,3 +251,251 @@ tests:
       - equal:
           path: spec.groups[0].rules[1].for
           value: 1m
+
+  # Alertmanager identifies an alert by its labels. An aggregation that drops `namespace` and
+  # `service` makes two releases' alerts identical, so one page covers both and names one. An
+  # alert about one pod keeps `pod` too. The full rule list, so a new rule has to be added here.
+  - it: every alert keeps namespace and service, and names them
+    capabilities:
+      majorVersion: 1
+      minorVersion: 35
+    set:
+      ha.agent.monitoring.prometheusRule.enabled: true
+      postgresql.replicaCount: 2
+      postgresql.tls.enabled: true
+      postgresql.tls.existingSecret: pg-tls
+      postgresql.standbyResources:
+        requests: {cpu: 50m, memory: 256Mi}
+        limits: {cpu: 500m, memory: 512Mi}
+    asserts:
+      - lengthEqual:
+          path: spec.groups[0].rules
+          count: 19
+      - equal:
+          path: spec.groups[0].rules[0].alert
+          value: PGHAAgentNoLeader
+      - matchRegex:
+          path: spec.groups[0].rules[0].expr
+          pattern: '^sum by \(namespace, service\) \(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) == 0$'
+      - equal:
+          path: spec.groups[0].rules[0].for
+          value: 2m
+      - matchRegex:
+          path: spec.groups[0].rules[0].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[1].alert
+          value: PGHAAgentMultipleLeaders
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: '^sum by \(namespace, service\) \(pg_ha_agent_is_leader\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 1$'
+      - equal:
+          path: spec.groups[0].rules[1].for
+          value: 1m
+      - matchRegex:
+          path: spec.groups[0].rules[1].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[2].alert
+          value: PGHAAgentDown
+      - matchRegex:
+          path: spec.groups[0].rules[2].expr
+          pattern: '^up\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \} == 0$'
+      - equal:
+          path: spec.groups[0].rules[2].for
+          value: 5m
+      - matchRegex:
+          path: spec.groups[0].rules[2].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[3].alert
+          value: PGHAAgentLeaseRenewFailing
+      - matchRegex:
+          path: spec.groups[0].rules[3].expr
+          pattern: '^rate\(pg_ha_agent_renew_failures_total\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[5m\]\) > 0$'
+      - equal:
+          path: spec.groups[0].rules[3].for
+          value: 5m
+      - matchRegex:
+          path: spec.groups[0].rules[3].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[4].alert
+          value: PGHAAgentReconcileErrors
+      - matchRegex:
+          path: spec.groups[0].rules[4].expr
+          pattern: '^rate\(pg_ha_agent_reconcile_errors_total\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[5m\]\) > 0$'
+      - equal:
+          path: spec.groups[0].rules[4].for
+          value: 10m
+      - matchRegex:
+          path: spec.groups[0].rules[4].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[5].alert
+          value: PGHAAgentFlapping
+      - matchRegex:
+          path: spec.groups[0].rules[5].expr
+          pattern: '^increase\(pg_ha_agent_fences_total\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[15m\]\) > 2$'
+      - equal:
+          path: spec.groups[0].rules[5].for
+          value: 0m
+      - matchRegex:
+          path: spec.groups[0].rules[5].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[6].alert
+          value: PGHAStandbyUnstartable
+      - matchRegex:
+          path: spec.groups[0].rules[6].expr
+          pattern: '^max by \(namespace, service, pod\) \(max_over_time\(pg_ha_agent_standby_unstartable\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[10m\]\)\) > 0$'
+      - equal:
+          path: spec.groups[0].rules[6].for
+          value: 5m
+      - matchRegex:
+          path: spec.groups[0].rules[6].annotations.summary
+          pattern: '^pg-ha node \{\{ \$labels\.pod \}\} keeps failing.*\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[7].alert
+          value: PGHAUnstartableCopyKept
+      - matchRegex:
+          path: spec.groups[0].rules[7].expr
+          pattern: '^max by \(namespace, service, pod\) \(abs\(pg_ha_agent_unstartable_copies_kept\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\)\) > 0$'
+      - equal:
+          path: spec.groups[0].rules[7].for
+          value: 5m
+      - matchRegex:
+          path: spec.groups[0].rules[7].annotations.summary
+          pattern: '^pg-ha node \{\{ \$labels\.pod \}\} was re-cloned.*\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[8].alert
+          value: PGHAAgentPromotionRefusedLag
+      - matchRegex:
+          path: spec.groups[0].rules[8].expr
+          pattern: '^increase\(pg_ha_agent_promotions_refused_lag_total\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[5m\]\) > 0$'
+      - equal:
+          path: spec.groups[0].rules[8].for
+          value: 0m
+      - matchRegex:
+          path: spec.groups[0].rules[8].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[9].alert
+          value: PGHAAgentMarkerTamperSuspected
+      - matchRegex:
+          path: spec.groups[0].rules[9].expr
+          pattern: '^rate\(pg_ha_agent_marker_tamper_suspected_total\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[5m\]\) > 0$'
+      - equal:
+          path: spec.groups[0].rules[9].for
+          value: 5m
+      - matchRegex:
+          path: spec.groups[0].rules[9].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[10].alert
+          value: PGHAReplicationSlotInvalidated
+      - matchRegex:
+          path: spec.groups[0].rules[10].expr
+          pattern: '^max by \(namespace, service\) \(pg_ha_agent_replication_slots_invalidated\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 0$'
+      - equal:
+          path: spec.groups[0].rules[10].for
+          value: 5m
+      - matchRegex:
+          path: spec.groups[0].rules[10].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[11].alert
+          value: PGHAReplicationSlotRecycled
+      - matchRegex:
+          path: spec.groups[0].rules[11].expr
+          pattern: '^rate\(pg_ha_agent_replication_slots_recycled_total\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\[15m\]\) > 0$'
+      - equal:
+          path: spec.groups[0].rules[11].for
+          value: 5m
+      - matchRegex:
+          path: spec.groups[0].rules[11].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[12].alert
+          value: PGHAReplicationSlotRetainingWAL
+      - matchRegex:
+          path: spec.groups[0].rules[12].expr
+          pattern: '^max by \(namespace, service\) \(pg_ha_agent_replication_slot_max_retained_wal_bytes\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 3221225472$'
+      - equal:
+          path: spec.groups[0].rules[12].for
+          value: 15m
+      - matchRegex:
+          path: spec.groups[0].rules[12].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[13].alert
+          value: PGHAReplicationSlotInactive
+      - matchRegex:
+          path: spec.groups[0].rules[13].expr
+          pattern: '^max by \(namespace, service\) \(pg_ha_agent_replication_slots_inactive\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) > 0$'
+      - equal:
+          path: spec.groups[0].rules[13].for
+          value: 1h
+      - matchRegex:
+          path: spec.groups[0].rules[13].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[14].alert
+          value: PGHAReplicasNotStreaming
+      - matchRegex:
+          path: spec.groups[0].rules[14].expr
+          pattern: '^\(max by \(namespace, service\) \(pg_ha_agent_replicas_streaming\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) - max by \(namespace, service\) \(pg_ha_agent_replicas_unidentified\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\)\) < max by \(namespace, service\) \(pg_ha_agent_replicas_expected\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\)$'
+      - equal:
+          path: spec.groups[0].rules[14].for
+          value: 15m
+      - matchRegex:
+          path: spec.groups[0].rules[14].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[15].alert
+          value: PGHAAgentPausedTooLong
+      - matchRegex:
+          path: spec.groups[0].rules[15].expr
+          pattern: '^max by \(namespace, service\) \(pg_ha_agent_is_paused\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) == 1$'
+      - equal:
+          path: spec.groups[0].rules[15].for
+          value: 1h
+      - matchRegex:
+          path: spec.groups[0].rules[15].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[16].alert
+          value: PGHAPodResizeInfeasible
+      - matchRegex:
+          path: spec.groups[0].rules[16].expr
+          pattern: '^max by \(namespace, service, pod\) \(pg_ha_agent_pod_resize_infeasible\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) == 1$'
+      - equal:
+          path: spec.groups[0].rules[16].for
+          value: 10m
+      - matchRegex:
+          path: spec.groups[0].rules[16].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[17].alert
+          value: PGHAPodResizeStuck
+      - matchRegex:
+          path: spec.groups[0].rules[17].expr
+          pattern: '^max by \(namespace, service, pod\) \(pg_ha_agent_pod_resize_pending\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \} - pg_ha_agent_pod_resize_infeasible\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) == 1$'
+      - equal:
+          path: spec.groups[0].rules[17].for
+          value: 15m
+      - matchRegex:
+          path: spec.groups[0].rules[17].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
+      - equal:
+          path: spec.groups[0].rules[18].alert
+          value: PGHAServerTLSInactive
+      - matchRegex:
+          path: spec.groups[0].rules[18].expr
+          pattern: '^max by \(namespace, service, pod\) \(pg_ha_agent_tls_inactive\{ namespace="NAMESPACE",service="test-pg(-pgvector)?-headless" \}\) == 1$'
+      - equal:
+          path: spec.groups[0].rules[18].for
+          value: 5m
+      - matchRegex:
+          path: spec.groups[0].rules[18].annotations.summary
+          pattern: '\(\{\{ \$labels\.namespace \}\}/\{\{ \$labels\.service \}\}, pod \{\{ \$labels\.pod \}\}\)$'
