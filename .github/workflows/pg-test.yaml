@@ -315,10 +315,10 @@ jobs:
         include:
           - { suite: migrate-native, timeout_minutes: 50, no_retry: "1" }
           - { suite: migrate-repmgrd, timeout_minutes: 50, no_retry: "1" }
-          # #389: one attempt runs ~23 minutes (initial switchover, three handoff rounds, a
-          # failover, then the infeasible-resize upgrade), so on the 30-minute default the
-          # retry the job promises could never finish: it was cancelled mid-run instead.
-          - { suite: agent-standby-resize, timeout_minutes: 55 }
+          # #389: one attempt runs up to ~21 minutes (initial switchover, three handoff rounds,
+          # the held memory limit, a failover, then the infeasible-resize upgrade), plus ~5
+          # minutes of job setup. The budget covers both attempts, so the retry can finish.
+          - { suite: agent-standby-resize, timeout_minutes: 60 }
     steps:
       - name: Free up runner disk space
         run: |

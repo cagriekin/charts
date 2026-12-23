@@ -984,7 +984,14 @@ How it works:
   promotes, without waiting for the kubelet, and whenever it finds itself serving read-write
   with the lease, which covers a primary recreated small by a rollout. It lowers the pod to
   `standbyResources` once it runs as a standby again. A demoted primary is lowered only after its
-  server has restarted as a standby, so its memory use fits under the lower limit.
+  server has restarted as a standby, which releases the old server's memory.
+- The kubelet refuses to lower a memory limit below the memory in use, page cache included, and
+  a standby can use more than its lower limit. When that refusal has lasted 3 minutes, the agent
+  holds the memory limits at the ones in effect. The CPU limit and the requests still go down, so
+  the scheduler gets the room back. The agent retries the lower limit after 30 minutes, then at
+  doubling intervals up to 8 hours. A promotion ends the hold and raises the pod on the same tick.
+  While a limit is held, `pg_ha_agent_pod_resize_memory_held` is 1 and
+  `pg_ha_agent_pod_resize_pending` is 0. Needs the pg-ha image at 2.9.0 or later.
 - postgresql and pgbackrest move together, in one resize. A container without `standbyResources`
   keeps one size and the agent never touches it.
 - After a rolling update the primary runs at the standby size until its agent's next tick, a few
@@ -1001,8 +1008,9 @@ When a raise does not fit:
   publishes `pg_ha_agent_pod_resize_pending` and `pg_ha_agent_pod_resize_infeasible` on port
   9200. With `ha.agent.monitoring.prometheusRule.enabled`, `PGHAPodResizeInfeasible` (warning,
   10m) fires on the latter, and `PGHAPodResizeStuck` (warning, 15m) on any other resize that
-  stays pending: `Deferred` on a full node, a kubelet still applying it, or a lowered memory limit
-  the kubelet will not apply while usage is above it.
+  stays pending: `Deferred` on a full node, a kubelet still applying it, or a patch the apiserver
+  keeps refusing. A lowered memory limit the kubelet refuses fires it only if the hold described
+  above cannot be applied.
 - Scheduling uses requests, so a primary request larger than any node's free room is exactly the
   `Infeasible` case. Size the primary for the nodes the pods land on, or switch over onto a
   standby on a roomier node.
@@ -1478,7 +1486,7 @@ Progress, honestly:
 
 ### Monitoring the agent (agent mode)
 
-The agent serves read-only Prometheus metrics on port `9200` (`pg_ha_agent_is_leader`, `_is_paused`, `_renew_failures_total`, `_promotions_total`, `_demotes_total`, `_fences_total`, `_reconcile_errors_total`, `_recovery_starts_total`, `_marker_tamper_suspected_total`, `_standby_unstartable`, `_unstartable_copies_kept` (#404), the `_replicas_*` topology gauges, the `_replication_slot*` gauges, and with `standbyResources` set the `_pod_sized_as_primary` / `_pod_resize_pending` / `_pod_resize_infeasible` resize gauges). With the Prometheus Operator installed:
+The agent serves read-only Prometheus metrics on port `9200` (`pg_ha_agent_is_leader`, `_is_paused`, `_renew_failures_total`, `_promotions_total`, `_demotes_total`, `_fences_total`, `_reconcile_errors_total`, `_recovery_starts_total`, `_marker_tamper_suspected_total`, `_standby_unstartable`, `_unstartable_copies_kept` (#404), the `_replicas_*` topology gauges, the `_replication_slot*` gauges, and with `standbyResources` set the `_pod_sized_as_primary` / `_pod_resize_pending` / `_pod_resize_infeasible` / `_pod_resize_memory_held` resize gauges). With the Prometheus Operator installed:
 
 ```yaml
 ha:

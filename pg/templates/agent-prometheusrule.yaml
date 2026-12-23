@@ -302,9 +302,10 @@ spec:
         {{- /* #386: every resize that stays pending for a reason other than Infeasible (which the
                alert above owns, so one pod never pages twice). Deferred is the kubelet waiting
                for room that other pods hold -- it retries on its own, but a primary can sit at
-               the standby size behind it indefinitely; a lowered memory limit the kubelet will
-               not apply while usage is above it leaves a standby reserving the primary size; an
-               apiserver refusal (anything but the allocatable check) is retried every minute and
+               the standby size behind it indefinitely; a lowered memory limit the kubelet
+               refuses because of the memory in use is held at the limit in effect after 3
+               minutes, which sets pending to 0, so it gets here only if the hold cannot be
+               applied; an apiserver refusal (anything but the allocatable check) is retried every minute and
                never lands. Per pod, then max(): pending and infeasible share their labels, so the
                subtraction pairs each pod with itself. 15m, not 10m: a Deferred raise right after
                a failover routinely clears once the old primary's pod is gone or lowered. */}}
@@ -315,7 +316,7 @@ spec:
             severity: warning
           annotations:
             summary: "A pg pod's in-place resize has not taken effect ({{ include "pg.fullname" . }})"
-            description: "For 15m a pod's role size has been requested but not in effect, for a reason other than Infeasible: the kubelet reports it Deferred (the node has the capacity but other pods hold it), is still applying it, will not lower a memory limit below current usage, or the apiserver keeps refusing the patch. A primary in this state serves at postgresql.standbyResources / pgbackrest.standbyResources; a standby keeps reserving the primary size. The pod is the one whose pg_ha_agent_pod_resize_pending is 1; read its agent log (grep 'in-place pod resize') and kubectl get pod <pod> -o jsonpath='{.status.conditions}' for the PodResizePending / PodResizeInProgress message. Then free room on its node, or move the pod (a switchover onto a standby on a roomier node)."
+            description: "For 15m a pod's role size has been requested but not in effect, for a reason other than Infeasible: the kubelet reports it Deferred (the node has the capacity but other pods hold it), is still applying it, or the apiserver keeps refusing the patch. A lowered memory limit that the kubelet refuses because the standby uses more than it is held at the limit in effect after 3 minutes, while cpu and requests still go down (pg_ha_agent_pod_resize_memory_held is 1 and pending is 0), so that case fires this alert only if the hold cannot be applied. A primary in this state serves at postgresql.standbyResources / pgbackrest.standbyResources; a standby keeps reserving the primary size. The pod is the one whose pg_ha_agent_pod_resize_pending is 1; read its agent log (grep 'in-place pod resize') and kubectl get pod <pod> -o jsonpath='{.status.conditions}' for the PodResizePending / PodResizeInProgress message. Then free room on its node, or move the pod (a switchover onto a standby on a roomier node)."
 {{- end }}
 {{- if .Values.postgresql.tls.enabled }}
         {{- /* #335: only rendered where TLS was actually requested. The gauge is 0 on a

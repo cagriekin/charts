@@ -96,7 +96,7 @@ func TestResizePodPatchesResizeSubresourceWithBothContainers(t *testing.T) {
 func TestResizePatchCarriesOnlyCPUAndMemory(t *testing.T) {
 	w := size("1", "1Gi", "1", "1Gi")
 	w.Limits[corev1.ResourceEphemeralStorage] = resource.MustParse("2Gi")
-	b, err := resizePatch(map[string]corev1.ResourceRequirements{"postgresql": w}, []string{"postgresql"})
+	b, err := resizePatch(map[string]corev1.ResourceRequirements{"postgresql": w}, []string{"postgresql"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,99 @@ func TestResizeStateOfMissingContainer(t *testing.T) {
 
 func TestResizePatchRefusesAContainerOutsideThePod(t *testing.T) {
 	w := size("1", "1Gi", "1", "1Gi")
-	if _, err := resizePatch(map[string]corev1.ResourceRequirements{"pgbackrest": w}, []string{"postgresql"}); err == nil {
+	if _, err := resizePatch(map[string]corev1.ResourceRequirements{"pgbackrest": w}, []string{"postgresql"}, ""); err == nil {
 		t.Fatal("want an error for a container the pod does not have")
+	}
+}
+
+// The kubelet's refusal to lower a memory limit is told apart from a resize it is applying
+// and from its other resize errors, which share the condition type.
+func TestResizeStateOfMemoryDecreaseRefused(t *testing.T) {
+	small, big := size("50m", "256Mi", "500m", "512Mi"), size("200m", "1Gi", "2", "4Gi")
+	for _, tc := range []struct {
+		name, reason, message string
+		status                corev1.ConditionStatus
+		want                  bool
+	}{
+		{"refused", "Error", `cannot decrease memory limits: attempting to set container "postgresql" memory limit (536870912) below current usage (4617089843)`, corev1.ConditionTrue, true},
+		{"applying", "", "", corev1.ConditionTrue, false},
+		{"another error", "Error", "unable to get pod cgroup memory config", corev1.ConditionTrue, false},
+		{"cleared", "Error", "cannot decrease memory limits: x", corev1.ConditionFalse, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := resizePod(small, small, corev1.PodCondition{Type: condResizeInProgress, Status: tc.status, Reason: tc.reason, Message: tc.message})
+			p.Status.ContainerStatuses[0].Resources = &big
+			st, err := resizeStateOf(p, map[string]corev1.ResourceRequirements{"postgresql": small})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.MemoryDecreaseRefused != tc.want || !st.SpecMatches || st.Actuated {
+				t.Errorf("got %+v, want MemoryDecreaseRefused=%v, SpecMatches, not Actuated", st, tc.want)
+			}
+		})
+	}
+}
+
+// The held size is the standby's with each memory limit in effect that is above it, taken
+// from the status: the spec already carries the refused limit.
+func TestHoldMemoryLimits(t *testing.T) {
+	pg, br := size("50m", "256Mi", "500m", "512Mi"), size("10m", "32Mi", "100m", "64Mi")
+	want := map[string]corev1.ResourceRequirements{"postgresql": pg, "pgbackrest": br}
+	p := resizePod(pg, br)
+	big, tiny := size("200m", "1Gi", "2", "4Gi"), size("10m", "32Mi", "100m", "48Mi")
+	p.Status.ContainerStatuses[0].Resources, p.Status.ContainerStatuses[1].Resources = &big, &tiny
+	st, err := resizeStateOf(p, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.HoldMemoryLimits(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := size("50m", "256Mi", "500m", "4Gi"); !sameSize(got["postgresql"], h) {
+		t.Errorf("postgresql = %+v, want the standby size with the 4Gi limit in effect", got["postgresql"])
+	}
+	if !sameSize(got["pgbackrest"], br) {
+		t.Errorf("pgbackrest = %+v, want the standby size: its limit is not being lowered", got["pgbackrest"])
+	}
+	if !sameSize(want["postgresql"], pg) {
+		t.Error("the wanted size was modified")
+	}
+	p.Status.ContainerStatuses[1].Resources = nil
+	if st, err = resizeStateOf(p, want); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.HoldMemoryLimits(want); err == nil {
+		t.Error("want an error for a container whose limit in effect is unknown")
+	}
+}
+
+func TestResizePodIfUnchangedCarriesTheResourceVersion(t *testing.T) {
+	small := size("50m", "256Mi", "500m", "512Mi")
+	want := map[string]corev1.ResourceRequirements{"postgresql": small}
+	p := resizePod(small, small)
+	p.ResourceVersion = "42"
+	cs := fake.NewSimpleClientset(p)
+	var body string
+	cs.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		body = string(a.(k8stesting.PatchAction).GetPatch())
+		return true, nil, nil
+	})
+	c := NewWithClient(cs, ns)
+	st, err := c.PodResizeStatus(context.Background(), "pg-0", want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ResizePodIfUnchanged(context.Background(), "pg-0", want, st); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, `"metadata":{"resourceVersion":"42"}`) {
+		t.Errorf("patch = %s, want it conditional on resourceVersion 42", body)
+	}
+	if err := c.ResizePod(context.Background(), "pg-0", want, st.Containers); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(body, "resourceVersion") {
+		t.Errorf("ResizePod patch = %s, want it unconditional", body)
 	}
 }

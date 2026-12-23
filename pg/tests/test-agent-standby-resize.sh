@@ -6,6 +6,9 @@
 #     no container restart anywhere;
 #   - a backup runs in the raised primary's pgbackrest sidecar;
 #   - after a switchover the new primary is raised and the old one lowered once it rejoins;
+#   - an old primary whose memory in use (page cache included) is above the standby limit, which
+#     the kubelet then refuses to lower to, gets the standby requests and cpu and keeps its
+#     memory limits; the refusals stop, and a switchover back raises it at once;
 #   - after the primary pod is deleted the promoted standby is raised, and the recreated pod
 #     comes back at the standby size (the template's) and stays there;
 #   - a primary size no node can fit leaves the primary serving at the standby size, with
@@ -105,6 +108,25 @@ assert_sizes() { # assert_sizes <label> <pod> <pg-mem> <br-mem>
     || fail "$1" "$(sizes_of "$2") (want postgresql=$3 pgbackrest=$4)"
 }
 
+# A missed switchover leaves nothing behind once the namespace is torn down, and the cause
+# (the primary refusing the target vs. the target never taking the freed lease) is only in
+# the agents' own logs. Dump just what tells them apart, bounded so a CI log stays readable.
+dump_switchover_diag() {
+  echo "  --- #389 diagnostics: $1 ---"
+  echo "  lease holder: $(holder)"
+  echo "  minio restarts: $(kubectl get pods -n "${NAMESPACE}" -l app=minio -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}' 2>/dev/null || echo unknown)"
+  kubectl get configmap "${MARKER}" -n "${NAMESPACE}" -o jsonpath='{.metadata.annotations}{"\n"}' 2>/dev/null | sed 's/^/  marker: /' || true
+  local p
+  for p in "${PODS[@]}"; do
+    echo "  ${p}: $(pg_exec "${NAMESPACE}" "${p}" "SELECT pg_is_in_recovery()::text || ' tli=' || (SELECT timeline_id FROM pg_control_checkpoint()) || ' replay=' || coalesce(pg_last_wal_replay_lsn()::text,'-') || ' receive=' || coalesce(pg_last_wal_receive_lsn()::text,'-') || ' current=' || CASE WHEN pg_is_in_recovery() THEN '-' ELSE pg_current_wal_lsn()::text END" "testuser" "testdb" 2>/dev/null || echo unreachable)"
+  done
+  for p in "${PODS[@]}"; do
+    echo "  --- ${p} agent log (switchover/handoff/lease/decide, last 3m) ---"
+    kubectl logs -n "${NAMESPACE}" "${p}" -c postgresql --since=3m 2>/dev/null \
+      | grep -iE 'switchover|handoff|lease|decid|promot|demot|release|timeline|candida' | tail -n 60 | sed 's/^/    /' || true
+  done
+}
+
 echo "Waiting for the roles to settle..."
 if settle_roles 300; then
   pass "install: one primary holds the lease (${PRIMARY}), two standbys (${STANDBYS[*]})"
@@ -163,25 +185,6 @@ for p in "${TARGET}" "${OLD_PRIMARY}"; do
   assert_eq "#386: switchover: no container of ${p} restarted across both resizes" "${RESTARTS[${p}]}" "$(restarts "${p}")"
 done
 
-# A missed #389 round leaves nothing behind once the namespace is torn down, and the cause
-# (the primary refusing the target vs. the target never taking the freed lease) is only in
-# the agents' own logs. Dump just what tells them apart, bounded so a CI log stays readable.
-dump_switchover_diag() {
-  echo "  --- #389 diagnostics: $1 ---"
-  echo "  lease holder: $(holder)"
-  echo "  minio restarts: $(kubectl get pods -n "${NAMESPACE}" -l app=minio -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}' 2>/dev/null || echo unknown)"
-  kubectl get configmap "${MARKER}" -n "${NAMESPACE}" -o jsonpath='{.metadata.annotations}{"\n"}' 2>/dev/null | sed 's/^/  marker: /' || true
-  local p
-  for p in "${PODS[@]}"; do
-    echo "  ${p}: $(pg_exec "${NAMESPACE}" "${p}" "SELECT pg_is_in_recovery()::text || ' tli=' || (SELECT timeline_id FROM pg_control_checkpoint()) || ' replay=' || coalesce(pg_last_wal_replay_lsn()::text,'-') || ' receive=' || coalesce(pg_last_wal_receive_lsn()::text,'-') || ' current=' || CASE WHEN pg_is_in_recovery() THEN '-' ELSE pg_current_wal_lsn()::text END" "testuser" "testdb" 2>/dev/null || echo unreachable)"
-  done
-  for p in "${PODS[@]}"; do
-    echo "  --- ${p} agent log (switchover/handoff/lease/decide, last 3m) ---"
-    kubectl logs -n "${NAMESPACE}" "${p}" -c postgresql --since=3m 2>/dev/null \
-      | grep -iE 'switchover|handoff|lease|decid|promot|demot|release|timeline|candida' | tail -n 60 | sed 's/^/    /' || true
-  done
-}
-
 # --- #389: repeated switchovers on three nodes, each onto the named standby ---
 # Each round names the other standby than the last, so a lease that went to whichever standby
 # contended first would miss the target about half the time; three rounds all landing on the
@@ -214,6 +217,84 @@ for round in 1 2 3; do
   done
   assert_eq "#389 round ${round}: the new primary removes the handoff stamp" "" "${handoff}"
 done
+
+# --- memory in use above the standby limit: the limit in effect is held ---
+# The kubelet refuses a memory limit at or below the usage, whatever the usage is made of. On a
+# real standby it is mostly page cache, which a node short of memory drops; the test holds process
+# memory instead (tail keeps its whole input until the input ends), so the refusal is certain.
+# The process ends when the file is removed. The file sits beside PGDATA, not in it: pg_rewind
+# must not see it.
+HOLD_BUDGET=360 # the agent holds after the refusal has lasted 3 minutes
+BALLAST=/var/lib/postgresql/data/resize-ballast
+
+# switch_to <label> <pod>: a switchover onto <pod>, with the roles settled after it.
+switch_to() {
+  kubectl annotate configmap "${MARKER}" -n "${NAMESPACE}" pg-ha/switchover-target="$2" --overwrite >/dev/null
+  local e=0
+  while [[ ${e} -lt ${FAILOVER_BUDGET} ]]; do
+    [[ "$(holder)" == "$2" && "$(in_recovery "$2")" == "f" ]] && break
+    sleep 3; e=$((e + 3))
+  done
+  settle_roles 300 || true
+  assert_eq "$1" "$2" "${PRIMARY}"
+  [[ "${PRIMARY}" == "$2" ]] || dump_switchover_diag "$1"
+}
+# resize_error <pod>: reason and message of its PodResizeInProgress condition, empty without one.
+resize_error() {
+  kubectl get pod "$1" -n "${NAMESPACE}" \
+    -o jsonpath='{range .status.conditions[?(@.type=="PodResizeInProgress")]}{.reason}: {.message}{end}' 2>/dev/null || echo ""
+}
+# spec_of <pod>: the postgresql container's requests and limits in the spec.
+spec_of() {
+  kubectl get pod "$1" -n "${NAMESPACE}" \
+    -o jsonpath='{range .spec.containers[?(@.name=="postgresql")].resources}{.requests.cpu} {.requests.memory} {.limits.cpu} {.limits.memory}{end}' 2>/dev/null || echo ""
+}
+
+settle_roles 300 || true
+FULL="${PRIMARY}"
+TARGET="${STANDBYS[0]}"
+assert_sizes "hold: ${FULL} starts at the primary size" "${FULL}" "${PG_PRIMARY_MEM}" "${BR_PRIMARY_MEM}"
+full_restarts=$(restarts "${FULL}"); full_spec=$(spec_of "${FULL}")
+kubectl exec -n "${NAMESPACE}" "${FULL}" -c postgresql -- \
+  sh -c "touch ${BALLAST}
+    nohup setsid sh -c '{ head -c 560M /dev/zero; while [ -e ${BALLAST} ]; do sleep 2; done; } | tail -c 560M' >/dev/null 2>&1 </dev/null &"
+echo "Switching over ${FULL} (memory in use above the standby limit) -> ${TARGET}..."
+switch_to "hold: the switchover lands on ${TARGET}" "${TARGET}"
+
+refused=""; held=""; e=0
+while [[ ${e} -lt ${HOLD_BUDGET} ]]; do
+  c=$(resize_error "${FULL}")
+  if [[ -z "${refused}" && "${c}" == "Error: cannot decrease memory limits"* ]]; then
+    refused="${c}"; echo "  the kubelet refuses after ${e}s: ${c}"
+  fi
+  held=$(metric "${FULL}" pg_ha_agent_pod_resize_memory_held)
+  [[ "${held}" == "1" && "$(metric "${FULL}" pg_ha_agent_pod_resize_pending)" == "0" ]] && { echo "  held after ${e}s"; break; }
+  sleep 5; e=$((e + 5))
+done
+assert_contains "hold: the kubelet refuses to lower the memory limit" "${refused}" "cannot decrease memory limits"
+assert_eq "hold: pg_ha_agent_pod_resize_memory_held=1 on ${FULL}" "1" "${held}"
+assert_eq "hold: ... and pg_ha_agent_pod_resize_pending=0" "0" "$(metric "${FULL}" pg_ha_agent_pod_resize_pending)"
+assert_eq "hold: ${FULL} has the standby requests and cpu, and the primary memory limit" \
+  "50m 256Mi 500m ${PG_PRIMARY_MEM}" "$(spec_of "${FULL}")"
+assert_eq "hold: ... actuated" "postgresql=${PG_PRIMARY_MEM} pgbackrest=${BR_PRIMARY_MEM}" "$(sizes_of "${FULL}")"
+# A refusal sets the condition again at the pod's next sync. The ResizeError events are no measure
+# of it: the kubelet drops a pod's Warning events after a burst of 25.
+again=""; e=0
+while [[ ${e} -lt 150 && -z "${again}" ]]; do again=$(resize_error "${FULL}"); sleep 5; e=$((e + 5)); done
+assert_eq "hold: the kubelet has no resize left to apply, over more than a pod sync period" "" "${again}"
+assert_eq "hold: ... and still held" "1" "$(metric "${FULL}" pg_ha_agent_pod_resize_memory_held)"
+
+echo "Switching back over ${TARGET} -> ${FULL}..."
+switch_to "hold: the switchover back lands on ${FULL}" "${FULL}"
+assert_sizes "hold: ${FULL} is raised to the primary size" "${FULL}" "${PG_PRIMARY_MEM}" "${BR_PRIMARY_MEM}"
+e=0
+while [[ ${e} -lt ${RESIZE_BUDGET} && "$(metric "${FULL}" pg_ha_agent_pod_resize_pending)" != "0" ]]; do sleep 3; e=$((e + 3)); done
+assert_eq "hold: ... with no resize pending" "0" "$(metric "${FULL}" pg_ha_agent_pod_resize_pending)"
+assert_eq "hold: ... and its earlier requests and cpu back" "${full_spec}" "$(spec_of "${FULL}")"
+assert_eq "hold: ... and nothing held" "0" "$(metric "${FULL}" pg_ha_agent_pod_resize_memory_held)"
+assert_eq "hold: no container of ${FULL} restarted" "${full_restarts}" "$(restarts "${FULL}")"
+kubectl exec -n "${NAMESPACE}" "${FULL}" -c postgresql -- rm -f "${BALLAST}"
+TARGET="${FULL}"
 
 # --- failover: the promoted standby is raised, the recreated pod comes back small ---
 PRIMARY="${TARGET}"

@@ -104,6 +104,7 @@ func TestEveryMetricIsWiredToItsOwnSetter(t *testing.T) {
 		{"pg_ha_agent_pod_sized_as_primary", "1", func(m *Metrics) { m.SetResize(ResizeStats{SizedAsPrimary: true}) }},
 		{"pg_ha_agent_pod_resize_pending", "1", func(m *Metrics) { m.SetResize(ResizeStats{Pending: true}) }},
 		{"pg_ha_agent_pod_resize_infeasible", "1", func(m *Metrics) { m.SetResize(ResizeStats{Infeasible: true}) }},
+		{"pg_ha_agent_pod_resize_memory_held", "1", func(m *Metrics) { m.SetResize(ResizeStats{MemoryHeld: true}) }},
 	} {
 		m := New()
 		before := scrape(m)

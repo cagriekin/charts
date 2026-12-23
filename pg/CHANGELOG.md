@@ -1,5 +1,19 @@
 # pg chart changelog
 
+## Unreleased
+
+### Changed
+
+- **A standby whose memory use is above its lower memory limit still gets the standby CPU and
+  requests.** With `standbyResources` set, the kubelet refuses to lower a memory limit below the
+  memory in use, page cache included, and then applies nothing of the resize. When the refusal
+  has lasted 3 minutes, the pg-ha agent keeps the memory limits in effect and lowers the CPU
+  limit and the requests. It retries the lower limit after 30 minutes, then at doubling intervals
+  up to 8 hours. A promotion ends the hold and raises the pod on the same tick. The new gauge
+  `pg_ha_agent_pod_resize_memory_held` is 1 while a limit is held. `PGHAPodResizeStuck` keeps its
+  expression and fires for a refused lower limit only if the hold cannot be applied. Needs
+  `ha.image.tag` at pg-ha 2.9.0 or later.
+
 ## 2.11.0 - 2026-12-06
 
 ### Changed
