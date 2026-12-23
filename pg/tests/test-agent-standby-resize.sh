@@ -258,6 +258,16 @@ full_restarts=$(restarts "${FULL}"); full_spec=$(spec_of "${FULL}")
 kubectl exec -n "${NAMESPACE}" "${FULL}" -c postgresql -- \
   sh -c "touch ${BALLAST}
     nohup setsid sh -c '{ head -c 560M /dev/zero; while [ -e ${BALLAST} ]; do sleep 2; done; } | tail -c 560M' >/dev/null 2>&1 </dev/null &"
+anon=0; e=0
+while [[ ${e} -lt 120 ]]; do
+  anon=$(kubectl exec -n "${NAMESPACE}" "${FULL}" -c postgresql -- \
+    awk '$1 == "anon" { print int($2 / 1048576) }' /sys/fs/cgroup/memory.stat 2>/dev/null || echo 0)
+  [[ "${anon:-0}" -gt "${PG_STANDBY_MEM%Mi}" ]] && break
+  sleep 2; e=$((e + 2))
+done
+echo "  ${anon:-0}Mi of anonymous memory in use after ${e}s"
+assert_eq "hold: ${FULL} uses more memory than the standby limit" "yes" \
+  "$([[ "${anon:-0}" -gt "${PG_STANDBY_MEM%Mi}" ]] && echo yes || echo no)"
 echo "Switching over ${FULL} (memory in use above the standby limit) -> ${TARGET}..."
 switch_to "hold: the switchover lands on ${TARGET}" "${TARGET}"
 
@@ -288,7 +298,13 @@ echo "Switching back over ${TARGET} -> ${FULL}..."
 switch_to "hold: the switchover back lands on ${FULL}" "${FULL}"
 assert_sizes "hold: ${FULL} is raised to the primary size" "${FULL}" "${PG_PRIMARY_MEM}" "${BR_PRIMARY_MEM}"
 e=0
-while [[ ${e} -lt ${RESIZE_BUDGET} && "$(metric "${FULL}" pg_ha_agent_pod_resize_pending)" != "0" ]]; do sleep 3; e=$((e + 3)); done
+# The held pod already has the primary limits and nothing pending, so wait for all three.
+while [[ ${e} -lt ${RESIZE_BUDGET} ]]; do
+  [[ "$(spec_of "${FULL}")" == "${full_spec}" \
+    && "$(metric "${FULL}" pg_ha_agent_pod_resize_pending)" == "0" \
+    && "$(metric "${FULL}" pg_ha_agent_pod_resize_memory_held)" == "0" ]] && break
+  sleep 3; e=$((e + 3))
+done
 assert_eq "hold: ... with no resize pending" "0" "$(metric "${FULL}" pg_ha_agent_pod_resize_pending)"
 assert_eq "hold: ... and its earlier requests and cpu back" "${full_spec}" "$(spec_of "${FULL}")"
 assert_eq "hold: ... and nothing held" "0" "$(metric "${FULL}" pg_ha_agent_pod_resize_memory_held)"

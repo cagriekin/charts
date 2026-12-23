@@ -6,6 +6,8 @@
 
 - **pg-ha image 2.9.0.** `ha.image.tag` (and `etcd.rbac.bootstrapImage.tag`) default to
   `2.9.0-pg18`, which carries the standby memory limit hold below.
+- **The pg-ha image builds the agent with Go 1.26.12 and golang.org/x/net 0.64.0**, fixing
+  GO-2026-7037, 7039, 7049, 7051 and 7052 (net/http, mime/multipart).
 - **A standby whose memory use is above its lower memory limit still gets the standby CPU and
   requests.** With `standbyResources` set, the kubelet refuses to lower a memory limit below the
   memory in use, page cache included, and then applies nothing of the resize. When the refusal

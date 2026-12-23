@@ -992,6 +992,8 @@ How it works:
   doubling intervals up to 8 hours. A promotion ends the hold and raises the pod on the same tick.
   While a limit is held, `pg_ha_agent_pod_resize_memory_held` is 1 and
   `pg_ha_agent_pod_resize_pending` is 0. Needs the pg-ha image at 2.9.0 or later.
+  A held standby can use more memory than it requests. Size the node for the standby's working
+  set, or raise its memory request, if node pressure must not evict it.
 - postgresql and pgbackrest move together, in one resize. A container without `standbyResources`
   keeps one size and the agent never touches it.
 - After a rolling update the primary runs at the standby size until its agent's next tick, a few
