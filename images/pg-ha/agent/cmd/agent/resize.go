@@ -62,8 +62,9 @@ const resizeRecheck = time.Minute
 // every tick and push the lease holder's tick past the /healthz staleness threshold (#298).
 const resizeRetry = 15 * time.Second
 
-// resizeRetryMax caps the doubling of resizeRetry on a standby whose failures repeat. A primary
-// keeps the short retry: it is short of the size it needs, a standby only holds room.
+// resizeRetryMax caps the doubling of resizeRetry when a hold keeps failing, or anything fails on
+// a standby already lowered once. Otherwise a primary, and an ex-primary not lowered yet, keep the
+// short retry: the one is short of the size it needs, the other holds room the new primary may need.
 const resizeRetryMax = 10 * time.Minute
 
 // resizeRefusedFor is how long the kubelet's refusal to lower the memory limit has to last
@@ -84,7 +85,8 @@ type resizeState struct {
 	settled   bool             // target was actuated, or is in a state only time or an operator changes
 	checkedAt time.Time        // last GET of the pod
 	retryAt   time.Time        // after a transient failure for target: no apiserver call before this
-	fails     int              // consecutive failures for target, for the back-off
+	fails     int              // consecutive failures for target that lengthen the back-off
+	lowered   bool             // the standby size, or a hold, was in effect since the pod last was a primary
 	keepSince time.Time        // first tick of the current run of sizeKeep ticks; zero outside one
 	logged    string           // last logged state, so the log carries one line per change
 	now       func() time.Time // nil = time.Now; tests set it
@@ -111,19 +113,20 @@ func (rs *resizeState) startHold(hold map[string]corev1.ResourceRequirements, no
 	rs.hold, rs.holdUnknown, rs.refusedSince = hold, nil, time.Time{}
 }
 
-// failed records a failure for want and sets when it is tried again.
-func (rs *resizeState) failed(want podSize, now time.Time) {
+// failed records a failure for want and sets when it is tried again: after resizeRetry, or with
+// grow after a wait that doubles with every such failure.
+func (rs *resizeState) failed(want podSize, now time.Time, grow bool) {
 	if want != rs.target {
 		rs.fails = 0
 	}
 	wait := resizeRetry
-	if want == sizeStandby {
+	if grow {
 		for i := 0; i < rs.fails && wait < resizeRetryMax; i++ {
 			wait *= 2
 		}
 		wait = min(wait, resizeRetryMax)
+		rs.fails++
 	}
-	rs.fails++
 	rs.target, rs.settled, rs.retryAt = want, false, now.Add(wait)
 }
 
@@ -205,6 +208,7 @@ func (a *agent) resizeTick(ctx context.Context, dec reconcile.Decision, obs reco
 	rs.keepSince = time.Time{}
 	if want == sizePrimary {
 		rs.endHold()
+		rs.lowered = false
 	}
 	if want == rs.target && rs.settled && now.Sub(rs.checkedAt) < resizeRecheck {
 		return
@@ -230,7 +234,7 @@ func (a *agent) resizeTick(ctx context.Context, dec reconcile.Decision, obs reco
 	}
 	st, err := a.kube.PodResizeStatus(rctx, a.cfg.PodName, sizes)
 	if err != nil {
-		rs.failed(want, now)
+		rs.failed(want, now, rs.lowered)
 		a.logResize(want, "unreadable", fmt.Sprintf("read pod for resize: %v", err), false)
 		return
 	}
@@ -244,7 +248,7 @@ func (a *agent) resizeTick(ctx context.Context, dec reconcile.Decision, obs reco
 	if rs.holdUnknown != nil {
 		asked, err := st.Against(rs.holdUnknown)
 		if err != nil {
-			rs.failed(want, now)
+			rs.failed(want, now, rs.lowered)
 			a.logResize(want, "unreadable", fmt.Sprintf("read pod for resize: %v", err), false)
 			return
 		}
@@ -276,7 +280,7 @@ func (a *agent) resizeTick(ctx context.Context, dec reconcile.Decision, obs reco
 		}
 		asked, err := st.Against(standby)
 		if err != nil {
-			rs.failed(want, now)
+			rs.failed(want, now, rs.lowered)
 			a.logResize(want, "unreadable", fmt.Sprintf("read pod for resize: %v", err), false)
 			return
 		}
@@ -298,13 +302,16 @@ func (a *agent) resizeTick(ctx context.Context, dec reconcile.Decision, obs reco
 			// A timeout, 5xx, throttle or conflict says nothing about the size: retry after
 			// resizeRetry rather than settle on it for a whole resizeRecheck, which would leave
 			// a fresh primary at the standby size for a minute over one apiserver blip.
-			rs.failed(want, now)
+			rs.failed(want, now, rs.lowered)
 			a.metr.SetResize(observe.ResizeStats{Pending: true, MemoryHeld: rs.holdFor > 0})
 			a.logResize(want, "retrying", refused.Error(), false)
 			return
 		}
 	}
 	rs.target, rs.checkedAt, rs.fails = want, now, 0
+	if want == sizeStandby && st.Actuated {
+		rs.lowered = true
+	}
 	if st.Actuated && rs.hold == nil {
 		rs.endHold()
 	}
@@ -354,7 +361,7 @@ func (a *agent) holdMemory(ctx context.Context, now time.Time, standby map[strin
 	if err != nil {
 		// A timeout or a 5xx can follow a patch the apiserver did commit.
 		rs.holdUnknown = hold
-		rs.failed(sizeStandby, now)
+		rs.failed(sizeStandby, now, true)
 		a.metr.SetResize(observe.ResizeStats{Pending: true, MemoryHeld: rs.holdFor > 0})
 		a.logResize(sizeStandby, "memory hold failed", err.Error(), false)
 		return

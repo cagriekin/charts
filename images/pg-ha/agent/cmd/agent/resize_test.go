@@ -708,6 +708,7 @@ func TestResizeTickUnreadablePodBacksOff(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newResizeHarness(t)
+			tc.tick(h)
 			h.cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 				return true, nil, errors.New("dial tcp: i/o timeout")
 			})
@@ -718,6 +719,35 @@ func TestResizeTickUnreadablePodBacksOff(t *testing.T) {
 			if n := h.count("get"); n < tc.min || n > tc.max {
 				t.Errorf("%d reads in an hour, want %d to %d", n, tc.min, tc.max)
 			}
+		})
+	}
+}
+
+// An ex-primary not lowered yet holds room the new primary's raise may be waiting for, so it is
+// lowered soon after an apiserver outage ends, however long the outage was.
+func TestResizeTickLowersAnExPrimarySoonAfterAnOutage(t *testing.T) {
+	for _, verb := range []string{"get", "patch"} {
+		t.Run(verb, func(t *testing.T) {
+			// A standby already lowered once, then promoted: the raise has to bring the short retry back.
+			h := newResizeHarness(t)
+			h.runStandby(t, time.Minute)
+			h.a.dcs = &fakeDCS{leader: true}
+			h.tickAsPrimary()
+			h.syncKubelet(t)
+			h.tickAsPrimary()
+			h.usage = 3 << 30
+			down := true
+			h.cs.PrependReactor(verb, "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return down, nil, apierrors.NewInternalError(errors.New("etcdserver: no leader"))
+			})
+			for i := 0; i < 96; i++ {
+				h.tickAsStandby()
+				h.clock = h.clock.Add(5 * time.Second)
+			}
+			down = false
+			h.wantSpec(t, "during the outage", h.big)
+			h.runStandby(t, resizeRetry+5*time.Second)
+			h.wantSpec(t, "after the outage", h.small)
 		})
 	}
 }
