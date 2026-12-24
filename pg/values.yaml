@@ -49,8 +49,11 @@ postgresql:
   #   - the pg-ha agent resizes its own pod IN PLACE (the pods/resize subresource, no
   #     restart) to `resources` when it becomes the primary -- on the promotion tick, without
   #     waiting for the kubelet -- and back to this size once it runs as a standby again. A
-  #     demoted primary is lowered only after its server has restarted as a standby, so its
-  #     memory use fits under the lower limit;
+  #     demoted primary is lowered only after its server has restarted as a standby;
+  #   - a lower memory limit the kubelet refuses because the standby uses more than it (page
+  #     cache included) is held at the limit in effect after 3 minutes. The CPU limit and the
+  #     requests still go down. The lower limit is retried after 30 minutes, doubling to 8
+  #     hours, and pg_ha_agent_pod_resize_memory_held=1 while held (pg-ha image >= 2.9.0);
   #   - a raise the node cannot fit (Deferred / Infeasible) never blocks a promotion: the
   #     primary keeps serving at the size it has, the agent logs an Error and publishes
   #     pg_ha_agent_pod_resize_infeasible=1 (and _pending=1 until it takes effect).
@@ -593,7 +596,7 @@ postgresql:
 ha:
   image:
     repository: cagriekin/pg-ha
-    tag: 2.8.0-pg18
+    tag: 2.9.0-pg18
     # Optional digest pin (e.g. "sha256:..."). When set it is appended as
     # repository:tag@digest, so the cosign-signed / provenance-attested image is
     # pinned at deploy time and a mutable-tag repush cannot silently change it.
@@ -1555,7 +1558,7 @@ pgbackrest:
   # on a standby it runs `sleep infinity`. When set, the agent resizes this container
   # together with postgresql (one pods/resize patch), so it follows the same rules as
   # postgresql.standbyResources: cpu and memory under requests and limits, and it requires
-  # pgbackrest.enabled. A backup that was running on
+  # pgbackrest.enabled. A held memory limit is held on both containers. A backup that was running on
   # a primary that is demoted fails with the demotion either way; the lower size is applied
   # once the pod runs as a standby. The bootstrap init container, the restore Job and the
   # validation CronJob have their own sizes and do not change.
@@ -1810,4 +1813,4 @@ etcd:
   rbac:
     bootstrapImage:
       repository: cagriekin/pg-ha
-      tag: 2.8.0-pg18
+      tag: 2.9.0-pg18

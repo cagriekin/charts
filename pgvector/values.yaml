@@ -50,6 +50,9 @@ postgresql:
 
   # Size of every non-primary pod (#386). Empty = one size. When set, the pg-ha agent
   # resizes its own pod in place to `resources` on promotion and back on demotion.
+  # A lower memory limit the kubelet refuses because the standby uses more than it is held at
+  # the limit in effect after 3 minutes; CPU and requests still go down, and the lower limit is
+  # retried after 30 minutes, doubling to 8 hours (pg-ha image >= 2.9.0).
   # Opt in only when standbys serve no reads. See the pg chart README "Standby sizing".
   standbyResources: {}
   # Required to combine standbyResources with pgpool, which load-balances reads to the
@@ -387,7 +390,7 @@ postgresql:
 ha:
   image:
     repository: cagriekin/pg-ha
-    tag: 2.8.0-pg18
+    tag: 2.9.0-pg18
     # Optional digest pin (e.g. "sha256:..."). When set it is appended as
     # repository:tag@digest, so the cosign-signed / provenance-attested image is
     # pinned at deploy time and a mutable-tag repush cannot silently change it.
@@ -1160,7 +1163,7 @@ pgbackrest:
       cpu: 1000m
       memory: 1Gi
 
-  # Sidecar size on every non-primary pod (#386); resized with postgresql. Empty = one size.
+  # Sidecar size on every non-primary pod (#386); resized with postgresql, a held memory limit included. Empty = one size.
   standbyResources: {}
 
   # CronJob runner: schedules backups via Kubernetes-native CronJobs. Each job
@@ -1407,4 +1410,4 @@ etcd:
   rbac:
     bootstrapImage:
       repository: cagriekin/pg-ha
-      tag: 2.8.0-pg18
+      tag: 2.9.0-pg18

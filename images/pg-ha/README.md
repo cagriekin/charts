@@ -96,6 +96,12 @@ later and `patch` on `pods/resize`, which the chart grants only with the feature
 node cannot fit never blocks a promotion: the agent logs it and publishes
 `pg_ha_agent_pod_resize_pending` / `pg_ha_agent_pod_resize_infeasible`.
 
+Since 2.9.0 the agent holds a standby's memory limits at the ones in effect when the kubelet has
+refused the lower limit for 3 minutes because the standby uses more memory than it, page cache
+included. The CPU limit and the requests still go down. The agent retries the lower limit after 30
+minutes, then at doubling intervals up to 8 hours, and a promotion ends the hold.
+`pg_ha_agent_pod_resize_memory_held` is 1 while a limit is held.
+
 Since 2.6.0 the agent's `/readyz` on the metrics port (9200) answers with readiness instead of
 "process up" (#395): 200 for a primary, or a standby whose walreceiver is streaming; 503 while
 postgres does not answer on 127.0.0.1, while it refuses the agent's own redial with

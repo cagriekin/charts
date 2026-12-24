@@ -8,6 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -15,7 +16,7 @@ import (
 // In-place pod resize (#386). The pod condition types and reasons below are the
 // Kubernetes 1.33+ resize status (KEP-1287); they are spelled out rather than taken from
 // k8s.io/api because the vendored v0.31 predates the constants, and bumping client-go for
-// four strings would move every other API this agent calls.
+// a few strings would move every other API this agent calls.
 const (
 	condResizePending    = "PodResizePending"
 	condResizeInProgress = "PodResizeInProgress"
@@ -24,6 +25,13 @@ const (
 	ResizeDeferred = "Deferred"
 	// ResizeInfeasible: the size can never fit this node (above its allocatable).
 	ResizeInfeasible = "Infeasible"
+
+	// The kubelet (Kubernetes 1.34+, validateMemoryResizeAction) will not lower a memory limit
+	// to or below current usage, page cache included. It then applies nothing of the resize,
+	// CPU and requests included, reports PodResizeInProgress with this reason and message
+	// prefix, and tries the same resize again on every pod sync.
+	reasonResizeError       = "Error"
+	msgMemoryLimitsNotLower = "cannot decrease memory limits"
 )
 
 // ResizeRefusedInfeasible reports whether err is the apiserver refusing a resize because the
@@ -65,13 +73,62 @@ type PodResize struct {
 	Actuated bool
 	// Pending is the PodResizePending reason (ResizeDeferred / ResizeInfeasible), "" if none.
 	Pending string
-	// InProgress: the kubelet has accepted the resize and is applying it.
+	// InProgress: the kubelet has accepted the resize and is applying it, or failing to.
 	InProgress bool
+	// MemoryDecreaseRefused: the kubelet will not apply the resize because it lowers a memory
+	// limit to or below current usage. It lasts for as long as the usage does.
+	MemoryDecreaseRefused bool
 	// Message is the kubelet's message on whichever resize condition is set, for the log.
 	Message string
 	// Containers is the pod's spec container order, which ResizePod's patch must follow;
 	// carried from this read so a resize costs one GET, not two.
 	Containers []string
+	// ResourceVersion is the pod's at this read, for ResizePodIfUnchanged.
+	ResourceVersion string
+	// memoryLimits is the memory limit in effect per container, as the kubelet reports it.
+	memoryLimits map[string]resource.Quantity
+	pod          *corev1.Pod
+}
+
+// Against is the same read of the pod compared with another wanted size.
+func (st PodResize) Against(want map[string]corev1.ResourceRequirements) (PodResize, error) {
+	return resizeStateOf(st.pod, want)
+}
+
+// MemoryLimitsAbove reports whether a container's memory limit in effect is above want's, or not
+// reported.
+func (st PodResize) MemoryLimitsAbove(want map[string]corev1.ResourceRequirements) bool {
+	for name, w := range want {
+		cur, ok := st.memoryLimits[name]
+		if !ok {
+			return true
+		}
+		if lim, ok := w.Limits[corev1.ResourceMemory]; ok && cur.Cmp(lim) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// HoldMemoryLimits is want with each memory limit kept where it is now when want would lower
+// it: a size the kubelet can apply whatever the memory usage. All containers are held, not
+// only one the kubelet named, because it checks the pod's total as well. Requests at or below
+// want's limits stay below the held ones, so a Burstable pod stays Burstable, which the
+// apiserver requires of a resize.
+func (st PodResize) HoldMemoryLimits(want map[string]corev1.ResourceRequirements) (map[string]corev1.ResourceRequirements, error) {
+	out := make(map[string]corev1.ResourceRequirements, len(want))
+	for name, w := range want {
+		cur, ok := st.memoryLimits[name]
+		if !ok {
+			return nil, fmt.Errorf("the kubelet reports no memory limit in effect for container %q", name)
+		}
+		r := *w.DeepCopy()
+		if lim, ok := r.Limits[corev1.ResourceMemory]; ok && cur.Cmp(lim) > 0 {
+			r.Limits[corev1.ResourceMemory] = cur
+		}
+		out[name] = r
+	}
+	return out, nil
 }
 
 // PodResizeStatus reads pod and compares it with want, keyed by container name (#386).
@@ -84,7 +141,7 @@ func (c *Client) PodResizeStatus(ctx context.Context, pod string, want map[strin
 }
 
 func resizeStateOf(p *corev1.Pod, want map[string]corev1.ResourceRequirements) (PodResize, error) {
-	var st PodResize
+	st := PodResize{pod: p, ResourceVersion: p.ResourceVersion, memoryLimits: map[string]resource.Quantity{}}
 	for _, cond := range p.Status.Conditions {
 		if cond.Status != corev1.ConditionTrue {
 			continue
@@ -95,6 +152,7 @@ func resizeStateOf(p *corev1.Pod, want map[string]corev1.ResourceRequirements) (
 			st.Message = cond.Message
 		case condResizeInProgress:
 			st.InProgress = true
+			st.MemoryDecreaseRefused = cond.Reason == reasonResizeError && strings.HasPrefix(cond.Message, msgMemoryLimitsNotLower)
 			if st.Message == "" {
 				st.Message = cond.Message
 			}
@@ -108,6 +166,11 @@ func resizeStateOf(p *corev1.Pod, want map[string]corev1.ResourceRequirements) (
 	status := map[string]*corev1.ResourceRequirements{}
 	for _, cs := range p.Status.ContainerStatuses {
 		status[cs.Name] = cs.Resources
+		if cs.Resources != nil {
+			if q, ok := cs.Resources.Limits[corev1.ResourceMemory]; ok {
+				st.memoryLimits[cs.Name] = q
+			}
+		}
 	}
 	st.SpecMatches, st.Actuated = true, true
 	for name, w := range want {
@@ -163,7 +226,20 @@ func sameQty(a, b corev1.ResourceList, r corev1.ResourceName) bool {
 //
 // order is the pod's spec container order, as PodResizeStatus read it (PodResize.Containers).
 func (c *Client) ResizePod(ctx context.Context, pod string, want map[string]corev1.ResourceRequirements, order []string) error {
-	body, err := resizePatch(want, order)
+	return c.resizePod(ctx, pod, want, order, "")
+}
+
+// ResizePodIfUnchanged is ResizePod for a size computed from the pod as st read it: the
+// apiserver answers a conflict if the pod has changed since.
+func (c *Client) ResizePodIfUnchanged(ctx context.Context, pod string, want map[string]corev1.ResourceRequirements, st PodResize) error {
+	if st.ResourceVersion == "" {
+		return fmt.Errorf("resize pod %s: the read carries no resourceVersion", pod)
+	}
+	return c.resizePod(ctx, pod, want, st.Containers, st.ResourceVersion)
+}
+
+func (c *Client) resizePod(ctx context.Context, pod string, want map[string]corev1.ResourceRequirements, order []string, resourceVersion string) error {
+	body, err := resizePatch(want, order, resourceVersion)
 	if err != nil {
 		return err
 	}
@@ -175,8 +251,8 @@ func (c *Client) ResizePod(ctx context.Context, pod string, want map[string]core
 
 // resizePatch builds the resize body, its containers in order (the pod's spec order). A
 // wanted container missing from order is an error: the patch would otherwise append it and
-// the apiserver would refuse the rename.
-func resizePatch(want map[string]corev1.ResourceRequirements, order []string) ([]byte, error) {
+// the apiserver would refuse the rename. A resourceVersion makes the patch conditional on it.
+func resizePatch(want map[string]corev1.ResourceRequirements, order []string, resourceVersion string) ([]byte, error) {
 	type res struct {
 		Requests corev1.ResourceList `json:"requests"`
 		Limits   corev1.ResourceList `json:"limits"`
@@ -205,5 +281,9 @@ func resizePatch(want map[string]corev1.ResourceRequirements, order []string) ([
 	if len(ctrs) != len(want) {
 		return nil, fmt.Errorf("resize names a container the pod does not have (want %d, pod has %v)", len(want), order)
 	}
-	return json.Marshal(map[string]any{"spec": map[string]any{"containers": ctrs}})
+	patch := map[string]any{"spec": map[string]any{"containers": ctrs}}
+	if resourceVersion != "" {
+		patch["metadata"] = map[string]any{"resourceVersion": resourceVersion}
+	}
+	return json.Marshal(patch)
 }

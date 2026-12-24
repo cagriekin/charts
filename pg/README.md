@@ -539,7 +539,7 @@ These three values are validated at render time, so a mistake fails `helm instal
 |-----------|-------------|---------|
 | `ha.enabled` | Enable HA (the lease-based agent + replication). `false` is standalone: one stock-postgres pod, `replicaCount` must be `0` | `true` |
 | `ha.image.repository` | HA image repository — the PostgreSQL + failover-agent image. `cagriekin/pg-ha` since 2.0.0 (#290); `cagriekin/repmgr` stays published and frozen at its last `trixie-` tag so existing 1.x pins keep resolving | `cagriekin/pg-ha` |
-| `ha.image.tag` | HA image tag. The PostgreSQL major is in the tag (`-pg18` / `-pg17`, no unsuffixed alias since #290); move it together with both `majorVersion` values | `2.8.0-pg18` |
+| `ha.image.tag` | HA image tag. The PostgreSQL major is in the tag (`-pg18` / `-pg17`, no unsuffixed alias since #290); move it together with both `majorVersion` values | `2.9.0-pg18` |
 | `ha.image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `ha.image.majorVersion` | PostgreSQL major bundled in the HA image. With `ha.enabled` the server always runs this major; `postgresql.majorVersion` must match or the chart fails to render. Move it together with `ha.image.tag` (`17` ⇄ `-pg17`) — see [Choosing the PostgreSQL major](#choosing-the-postgresql-major). | `"18"` |
 | `ha.username` | PostgreSQL role the agent authenticates as for probes, `pg_basebackup`, and `primary_conninfo`. Still named `repmgr` for continuity: renaming it rewrites a live cluster's role, so it is out of scope for #291 | `repmgr` |
@@ -602,7 +602,7 @@ postgresql:
     tag: 17.10-trixie      # only used in standalone mode / for the extension copy
 ha:
   image:
-    tag: 2.8.0-pg17
+    tag: 2.9.0-pg17
     majorVersion: "17"
 # ONLY when the bundled etcd is enabled (etcd.enabled=true): its RBAC-bootstrap Job runs
 # `pg-ha-agent rbac-bootstrap` from the HA image, so pg.validateEtcdBootstrapImage FAILS THE
@@ -613,7 +613,7 @@ etcd:
   rbac:
     bootstrapImage:
       repository: cagriekin/pg-ha
-      tag: 2.8.0-pg17
+      tag: 2.9.0-pg17
 ```
 
 The chart checks the claim rather than trusting it: a `-pgNN` tag that disagrees with `ha.image.majorVersion` **fails the render**, and `PG_MAJOR` is passed to every container running the HA image — so if the majors are moved while the tag is left on a private-mirror tag that carries no `-pgNN` suffix to compare, the entrypoint and the agent refuse to start, naming both the requested and the bundled major. (There is no *published* unsuffixed tag since #290; a 1.x-shaped `trixie-` tag, or a repository still ending in `/repmgr`, is refused outright by `pg.validateHaImageGeneration`.) A wrong-major cluster is therefore a loud failure at install time, not a discovery months later.
@@ -984,7 +984,16 @@ How it works:
   promotes, without waiting for the kubelet, and whenever it finds itself serving read-write
   with the lease, which covers a primary recreated small by a rollout. It lowers the pod to
   `standbyResources` once it runs as a standby again. A demoted primary is lowered only after its
-  server has restarted as a standby, so its memory use fits under the lower limit.
+  server has restarted as a standby, which releases the old server's memory.
+- The kubelet refuses to lower a memory limit below the memory in use, page cache included, and
+  a standby can use more than its lower limit. When that refusal has lasted 3 minutes, the agent
+  holds the memory limits at the ones in effect. The CPU limit and the requests still go down, so
+  the scheduler gets the room back. The agent retries the lower limit after 30 minutes, then at
+  doubling intervals up to 8 hours. A promotion ends the hold and raises the pod on the same tick.
+  While a limit is held, `pg_ha_agent_pod_resize_memory_held` is 1 and
+  `pg_ha_agent_pod_resize_pending` is 0. Needs the pg-ha image at 2.9.0 or later.
+  A held standby can use more memory than it requests. Size the node for the standby's working
+  set, or raise its memory request, if node pressure must not evict it.
 - postgresql and pgbackrest move together, in one resize. A container without `standbyResources`
   keeps one size and the agent never touches it.
 - After a rolling update the primary runs at the standby size until its agent's next tick, a few
@@ -1001,8 +1010,9 @@ When a raise does not fit:
   publishes `pg_ha_agent_pod_resize_pending` and `pg_ha_agent_pod_resize_infeasible` on port
   9200. With `ha.agent.monitoring.prometheusRule.enabled`, `PGHAPodResizeInfeasible` (warning,
   10m) fires on the latter, and `PGHAPodResizeStuck` (warning, 15m) on any other resize that
-  stays pending: `Deferred` on a full node, a kubelet still applying it, or a lowered memory limit
-  the kubelet will not apply while usage is above it.
+  stays pending: `Deferred` on a full node, a kubelet still applying it, or a patch the apiserver
+  keeps refusing. A lowered memory limit the kubelet refuses fires it only if the hold described
+  above cannot be applied.
 - Scheduling uses requests, so a primary request larger than any node's free room is exactly the
   `Infeasible` case. Size the primary for the nodes the pods land on, or switch over onto a
   standby on a roomier node.
@@ -1478,7 +1488,7 @@ Progress, honestly:
 
 ### Monitoring the agent (agent mode)
 
-The agent serves read-only Prometheus metrics on port `9200` (`pg_ha_agent_is_leader`, `_is_paused`, `_renew_failures_total`, `_promotions_total`, `_demotes_total`, `_fences_total`, `_reconcile_errors_total`, `_recovery_starts_total`, `_marker_tamper_suspected_total`, `_standby_unstartable`, `_unstartable_copies_kept` (#404), the `_replicas_*` topology gauges, the `_replication_slot*` gauges, and with `standbyResources` set the `_pod_sized_as_primary` / `_pod_resize_pending` / `_pod_resize_infeasible` resize gauges). With the Prometheus Operator installed:
+The agent serves read-only Prometheus metrics on port `9200` (`pg_ha_agent_is_leader`, `_is_paused`, `_renew_failures_total`, `_promotions_total`, `_demotes_total`, `_fences_total`, `_reconcile_errors_total`, `_recovery_starts_total`, `_marker_tamper_suspected_total`, `_standby_unstartable`, `_unstartable_copies_kept` (#404), the `_replicas_*` topology gauges, the `_replication_slot*` gauges, and with `standbyResources` set the `_pod_sized_as_primary` / `_pod_resize_pending` / `_pod_resize_infeasible` / `_pod_resize_memory_held` resize gauges). With the Prometheus Operator installed:
 
 ```yaml
 ha:
@@ -1508,6 +1518,8 @@ automatic re-clone is reviewed. The kept copy also sits under the data mount the
 `chown -R`s on every pod start, which slows that step for a large copy until it is removed.
 
 The bundled `PrometheusRule` covers leadership/fencing health only; row-level **replication lag** alerts come from the PostgreSQL exporter (`prometheusExporter.enabled`).
+
+Every alert carries the `namespace` and `service` (`<fullname>-headless`) labels of its release, so Alertmanager keeps the alerts of different releases apart and can route, group or inhibit on them. An alert about one pod carries `pod` too. The summary names the same labels.
 
 `PGHAAgentMultipleLeaders` (critical) counts each agent by its newest `pg_ha_agent_is_leader` sample within a window, `last_over_time(...[window])` (#408). Prometheus writes no staleness marker for a target it lost while it was itself down, so the old leader's last `1` would otherwise stay visible for the 5m query lookback after a failover and page as a split-brain. The range selector also skips the staleness marker a single failed scrape writes, so one missed scrape of a live agent does not reset the hold, while `and on(instance, job, pod) up` drops an agent whose scrape target is gone (a deleted pod) at once, so a rolling update that moves leadership twice does not page. The window is `ha.agent.monitoring.prometheusRule.leaderSampleMaxAgeSeconds`:
 
@@ -3142,7 +3154,8 @@ replaces `cagriekin/repmgr:trixie-<repmgr>-<n>`. Rows at 1.x keep the old scheme
 
 | `pg` / `pgvector` | HA image | PostgreSQL | Kubernetes |
 |-------------------|----------|-----------|-----------|
-| 2.11.0 *(current)* | `cagriekin/pg-ha:2.8.0-pg18` / `:2.8.0-pg17` (2.6.0+ required in agent mode; 2.8.0 for the #410 conf.d reload) | 18.x (default) or 17.x | as below |
+| 2.12.0 *(current)* | `cagriekin/pg-ha:2.9.0-pg18` / `:2.9.0-pg17` (2.6.0+ required in agent mode; 2.9.0 for the standby memory limit hold) | 18.x (default) or 17.x | as below |
+| 2.11.0 | `cagriekin/pg-ha:2.8.0-pg18` / `:2.8.0-pg17` (2.6.0+ required in agent mode; 2.8.0 for the #410 conf.d reload) | 18.x (default) or 17.x | as below |
 | 2.10.0 | `cagriekin/pg-ha:2.7.0-pg18` / `:2.7.0-pg17` (2.6.0+ required in agent mode; 2.7.0 for the #401, #404 and #406 agent fixes) | 18.x (default) or 17.x | as below |
 | 2.9.0 | `cagriekin/pg-ha:2.6.0-pg18` / `:2.6.0-pg17` (2.6.0+ required in agent mode) | 18.x (default) or 17.x | as below |
 | 2.8.0 | `cagriekin/pg-ha:2.6.0-pg18` / `:2.6.0-pg17` (2.6.0+ required in agent mode: readiness is served by the agent's `/readyz`, #395) | 18.x (default) or 17.x | as below |

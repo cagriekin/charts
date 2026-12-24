@@ -240,7 +240,7 @@ When `ha.enabled` is true, `additionalCommands` automatically discover the curre
 |-----------|-------------|---------|
 | `ha.enabled` | Enable HA (the lease-based agent + replication). `false` is standalone: one stock-postgres pod, `replicaCount` must be `0` | `true` |
 | `ha.image.repository` | HA image repository — the PostgreSQL + failover-agent image. `cagriekin/pg-ha` since 2.0.0 (#290); `cagriekin/repmgr` stays published and frozen at its last `trixie-` tag so existing 1.x pins keep resolving | `cagriekin/pg-ha` |
-| `ha.image.tag` | HA image tag. The PostgreSQL major is in the tag (`-pg18` / `-pg17`, no unsuffixed alias since #290); move it together with both `majorVersion` values | `2.8.0-pg18` |
+| `ha.image.tag` | HA image tag. The PostgreSQL major is in the tag (`-pg18` / `-pg17`, no unsuffixed alias since #290); move it together with both `majorVersion` values | `2.9.0-pg18` |
 | `ha.image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `ha.image.majorVersion` | PostgreSQL major bundled in the HA image. With `ha.enabled` the server always runs this major; `postgresql.majorVersion` must match or the chart fails to render. Move it together with `ha.image.tag` (`17` ⇄ `-pg17`) — see [Choosing the PostgreSQL major](#choosing-the-postgresql-major). | `"18"` |
 | `ha.username` | PostgreSQL role the agent authenticates as for probes, `pg_basebackup`, and `primary_conninfo`. Still named `repmgr` for continuity: renaming it rewrites a live cluster's role, so it is out of scope for #291 | `repmgr` |
@@ -272,7 +272,7 @@ postgresql:
     tag: pg17-trixie           # the pgvector image for the SAME major
 ha:
   image:
-    tag: 2.8.0-pg17
+    tag: 2.9.0-pg17
     majorVersion: "17"
 # ONLY when the bundled etcd is enabled (etcd.enabled=true): its RBAC-bootstrap Job runs the
 # HA image, and the render FAILS unless this reference matches ha.image exactly -- see the pg
@@ -281,7 +281,7 @@ etcd:
   rbac:
     bootstrapImage:
       repository: cagriekin/pg-ha
-      tag: 2.8.0-pg17
+      tag: 2.9.0-pg17
 ```
 
 **`postgresql.image.tag` matters here even with `ha.enabled`** — unlike in the `pg` chart. This chart ships `postgresql.extensions.enabled=true`, and the `copy-ext` init container copies `/usr/lib/postgresql/<major>/lib` and `/usr/share/postgresql/<major>/extension` **out of the pgvector image** into the server container, which is how `vector` reaches a server that runs from the HA image. Those paths are built from `postgresql.majorVersion`, so the pgvector image must be the matching major (`pgvector/pgvector:pg17-trixie`) or the copy finds nothing and `CREATE EXTENSION vector` fails.
@@ -309,7 +309,7 @@ Must satisfy `leaseDuration > renewDeadline > retryPeriod` — **enforced at ren
 
 **Member tags (#275).** `pg-ha/nofailover=<pod>[,<pod>...]` on the `<fullname>-primary` ConfigMap keeps those pods from ever being promoted automatically or chosen as a switchover target. A tagged node that is already the primary keeps the role. `pg-ha/noloadbalance=<pod>[,...]` relabels those standbys `pg-role=standby-noloadbalance`, so they drop out of the `-readonly` Service and pgpool's read backend. The tags persist on the marker across pod restarts and chart upgrades, and need the pg-ha image at 2.5.0 or later. See the [pg chart README](../pg/README.md#member-tags-nofailover--noloadbalance-275).
 
-**Standby sizing (#386).** `postgresql.standbyResources` (and optionally `pgbackrest.standbyResources`) sizes every pod that is not the primary. The StatefulSet template carries that size, and the pg-ha agent resizes its own pod in place (`pods/resize`, no restart) to `resources` on promotion and back on demotion. Opt in only when standbys serve no reads; with pgpool enabled the render also needs `postgresql.standbyResourcesAcknowledgeReads: true`. Needs Kubernetes 1.34 or later and the pg-ha image at 2.5.0 or later. See the [pg chart README](../pg/README.md#standby-sizing-386).
+**Standby sizing (#386).** `postgresql.standbyResources` (and optionally `pgbackrest.standbyResources`) sizes every pod that is not the primary. The StatefulSet template carries that size, and the pg-ha agent resizes its own pod in place (`pods/resize`, no restart) to `resources` on promotion and back on demotion. If the kubelet refuses the lower memory limit because the standby uses more than it, the agent holds the limit in effect after 3 minutes, still lowers the CPU limit and the requests, and retries the lower limit after 30 minutes, doubling to 8 hours (pg-ha image 2.9.0 or later). Opt in only when standbys serve no reads; with pgpool enabled the render also needs `postgresql.standbyResourcesAcknowledgeReads: true`. Needs Kubernetes 1.34 or later and the pg-ha image at 2.5.0 or later. See the [pg chart README](../pg/README.md#standby-sizing-386).
 
 ### Routing the agent's apiserver traffic — `KUBECONFIG` (#317)
 

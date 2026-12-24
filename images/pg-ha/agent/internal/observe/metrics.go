@@ -94,10 +94,13 @@ type Metrics struct {
 	// the size this pod's role calls for is not yet in effect (patch refused, Deferred, Infeasible or in
 	// progress); resizeInfeasible is 1 while the kubelet reports the requested size cannot fit
 	// the node at all. An Infeasible raise leaves a promoted primary serving at the standby
-	// size, which nothing else surfaces -- hence the gauge an alert can key on.
+	// size, which nothing else surfaces -- hence the gauge an alert can key on. resizeMemoryHeld
+	// is 1 while a standby runs the standby size except for its memory limits, which the kubelet
+	// will not lower below the memory in use; that is a settled state, so resizePending is 0.
 	sizedAsPrimary   atomic.Int64
 	resizePending    atomic.Int64
 	resizeInfeasible atomic.Int64
+	resizeMemoryHeld atomic.Int64
 	// readiness is the reconcile loop's last readiness verdict, served by /readyz (#395).
 	// nil until the first tick has observed the local postmaster.
 	readiness atomic.Pointer[readinessStamp]
@@ -227,6 +230,7 @@ type ResizeStats struct {
 	SizedAsPrimary bool
 	Pending        bool
 	Infeasible     bool
+	MemoryHeld     bool
 }
 
 // SetResize publishes this pod's in-place resize state (#386).
@@ -234,6 +238,7 @@ func (m *Metrics) SetResize(r ResizeStats) {
 	m.sizedAsPrimary.Store(b2i(r.SizedAsPrimary))
 	m.resizePending.Store(b2i(r.Pending))
 	m.resizeInfeasible.Store(b2i(r.Infeasible))
+	m.resizeMemoryHeld.Store(b2i(r.MemoryHeld))
 }
 
 // SetReadiness records this tick's readiness verdict (#395).
@@ -344,8 +349,9 @@ func (m *Metrics) write(w io.Writer) {
 		{"pg_ha_agent_replication_slots_invalidated", "Physical replication slots PostgreSQL invalidated for exceeding max_slot_wal_keep_size; the standby behind each needs a full re-clone.", "gauge", m.slotsInvalidated.Load()},
 		{"pg_ha_agent_replication_slots_recycled_total", "Invalidated replication slots the agent dropped and re-created for a live standby. The slot is usable again; the standby behind it still needs a full re-clone.", "counter", m.slotsRecycled.Load()},
 		{"pg_ha_agent_pod_sized_as_primary", "1 while this pod is the primary and the kubelet has actuated the primary size (postgresql/pgbackrest resources) on it (#386). Always 0 when standbyResources is unset.", "gauge", m.sizedAsPrimary.Load()},
-		{"pg_ha_agent_pod_resize_pending", "1 while the size this pod's role calls for is not yet in effect: the resize was refused, Deferred, Infeasible or is still in progress (#386).", "gauge", m.resizePending.Load()},
+		{"pg_ha_agent_pod_resize_pending", "1 while the size this pod's role calls for is not yet in effect: the resize was refused, Deferred, Infeasible or is still in progress (#386). 0 while a standby's memory limit is held (pg_ha_agent_pod_resize_memory_held).", "gauge", m.resizePending.Load()},
 		{"pg_ha_agent_pod_resize_infeasible", "1 while the kubelet reports the size this pod's role calls for cannot fit its node (PodResizePending reason Infeasible). A primary in this state serves at the standby size (#386).", "gauge", m.resizeInfeasible.Load()},
+		{"pg_ha_agent_pod_resize_memory_held", "1 while this standby runs the standby cpu and requests but keeps a higher memory limit, because the kubelet will not lower a limit below the memory in use (page cache included). The lower limit is tried again on a growing interval.", "gauge", m.resizeMemoryHeld.Load()},
 		{"pg_ha_agent_replication_slot_max_retained_wal_bytes", "Largest WAL volume retained by any one physical replication slot.", "gauge", m.slotMaxRetainedWALBytes.Load()},
 	} {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", x.name, x.help, x.name, x.typ, x.name, x.val)

@@ -1886,7 +1886,7 @@ The bounds, in seconds:
 
 leaderSampleMaxAgeSeconds 0 (the default) = derive max(60, 2 x interval + scrapeTimeout + 1s) from
   the agent ServiceMonitor. With the interval unknown, or a derived value at or past the ceiling,
-  there is nothing safe to derive, and the rule renders UNFILTERED with a 1m hold, exactly as in
+  there is nothing safe to derive, and the rule renders UNFILTERED with a 1m hold, as in
   2.9.0 -- never a guessed cutoff for an operator-owned PodMonitor or scrape config.
 leaderSampleMaxAgeSeconds > 0 = an explicit cutoff, held to the bounds above. It needs a known
   interval: with the interval unknown (ServiceMonitor off, or a zero interval) the floor cannot be
@@ -1895,7 +1895,7 @@ leaderSampleMaxAgeSeconds > 0 = an explicit cutoff, held to the bounds above. It
 
 An absent or nulled key fails only where the value is used (an explicit cutoff cannot be absent,
 so: the interval is known), per the #367 rule against a hidden copy of the default; with the
-interval unknown the rule is the 2.9.0 one either way, so `--reuse-values` from 2.9.0 renders.
+interval unknown the rule is unfiltered either way, so `--reuse-values` from 2.9.0 renders.
 */ -}}
 {{- define "pg.leaderSampleMaxAge" -}}
 {{- $rule := (.Values.ha.agent.monitoring | default dict).prometheusRule | default dict -}}
